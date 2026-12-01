@@ -1,3 +1,5 @@
+> **已过时（2026-12-02）。** 这是三席接通之前的离线验收记录，其中“真实调用为零”的结论已不再成立。当前状态见 [p1/live/README.md](./live/README.md) 和 [p1/live/acceptance.json](./live/acceptance.json)。
+
 # AI Room 离线验收与 Claude 单发结果
 
 2026 年 12 月 1 日，Mac 本机。Claude 单发终态为**未发**，业务消息 0 条。离线状态机与协议测试 173 项通过，浏览器检查 54 项通过。测试只使用临时 Chrome 配置和合成消息。
