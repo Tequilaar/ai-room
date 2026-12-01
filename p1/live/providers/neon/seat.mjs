@@ -3,7 +3,7 @@
 // setting useG1Credits, so whether AI Credits may be used after the plan quota runs out is decided
 // here and not by whatever the interactive CLI was last set to. agy reports the conversation and the
 // model before it has read any message; nothing is sent unless that model equals the manual choice.
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { constants } from 'node:fs'
 import { access, mkdir, readdir, writeFile } from 'node:fs/promises'
 import { userInfo } from 'node:os'
@@ -149,11 +149,11 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
     return {
       provider: 'neon', taskId, opId, model: selection.model, effort: selection.effort, nativeSessionId: conversationId,
       selectionEvidence: { model: 'session', effort: 'session' }, resumed: facts.resumed,
-      execute: ({ text, handoffs, context, signal }) => {
+      execute: ({ text, handoffs, context, onText, signal }) => {
         const reply = { taskId, opId, nativeSessionId: conversationId }
         if (used) return { ...reply, stopped: '同一许可不能发送两次' }
         used = true
-        return runTurn({ link, conversationId, prompt: compose({ seat: 'neon', scope, text, handoffs, context, fresh: !facts.resumed }), signal, facts }).then(turn => turn.ok
+        return runTurn({ link, conversationId, prompt: compose({ seat: 'neon', scope, text, handoffs, context, fresh: !facts.resumed }), signal, facts, onText }).then(turn => turn.ok
           ? { ...reply, model: selection.model, effort: selection.effort, text: turn.text, route: turn.route,
             selectionEvidence: { model: 'session', effort: 'session' } }
           : { ...reply, stopped: turn.reason, route: turn.route })
@@ -161,9 +161,9 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
     }
   }
 
-  function runTurn({ link, conversationId, prompt, signal, facts }) {
+  function runTurn({ link, conversationId, prompt, signal, facts, onText }) {
     return new Promise(resolve => {
-      let settled = false
+      let settled = false, liveStep = null, liveText = ''
       const route = { login: 'google', useCredits: facts.useCredits, permissionMode: facts.permissionMode }
       const finish = (reason, text) => {
         if (settled) return
@@ -185,6 +185,11 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
           if (body.state === 'ERROR') return finish('官方 agy 报告本轮出错')
           if (body.tool_name !== undefined && body.tool_name !== 'finish') return finish('回复过程中出现了工具调用（' + String(body.tool_name) + '）')
           if (!plainSteps.includes(body.step_type)) return finish('回复过程中出现了未识别的步骤（' + String(body.step_type) + '），可能是工具调用')
+          if (body.step_type === 'agent_response' && typeof body.text_delta === 'string') {
+            if (body.step_index !== liveStep) { liveStep = body.step_index; liveText = '' }
+            liveText += body.text_delta
+            onText?.(liveText)
+          }
           return
         }
         if (body.status !== 'SUCCESS' || body.error) return finish('官方 agy 报告本轮未成功')
@@ -200,5 +205,21 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
       link.write(userMessage(prompt))
     })
   }
-  return { inspect, probe }
+  // The models this Google login offers, as listed by `agy models`. Only IDs that carry their reasoning
+  // tier (gemini-4-neon-high) can be chosen, because the seat requires the two halves of a choice to agree.
+  async function catalog({ signal } = {}) {
+    if (offline()) return null
+    await mkdir(cwd, { recursive: true, mode: 0o700 })
+    const stdout = await new Promise((resolve, reject) => execFile(binary, ['models'],
+      { cwd, env: cleanEnvironment(), timeout: 30000, maxBuffer: 256 * 1024, signal }, (error, out) => error ? reject(error) : resolve(out)))
+    const items = []
+    for (const line of String(stdout).split('\n')) {
+      const [model, label] = line.split('\t').map(part => part?.trim())
+      const tier = efforts.find(effort => model?.endsWith('-' + effort))
+      if (!tier || !validSelection({ model, effort: tier })) continue
+      items.push({ model, label: label || model, efforts: [tier] })
+    }
+    return items
+  }
+  return { inspect, probe, catalog }
 }

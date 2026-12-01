@@ -38,7 +38,8 @@ function fakeServer(changes = {}) {
           case 'account/read': reply({ requiresOpenaiAuth: true, account: changes.account ?? { type: 'chatgpt', planType: 'plus', email: 'not-kept@example.invalid' } }); break
           case 'account/rateLimits/read':
             reply(limitReads++ === 0 ? (changes.limits ?? limits(40)) : (changes.limitsAfter ?? changes.limits ?? limits(41))); break
-          case 'model/list': reply({ data: [{ model: 'fixture-codex', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }] }], nextCursor: null }); break
+          case 'model/list': reply({ data: [{ model: 'fixture-codex', displayName: 'Fixture Codex', defaultReasoningEffort: 'medium',
+            supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }] }, { model: 'no-efforts', supportedReasoningEfforts: [] }], nextCursor: null }); break
           case 'thread/resume':
             if (changes.threadLost) { send({ id: message.id, error: { code: -32000, message: 'not found' } }); break }
             reply({ thread: { id: message.params.threadId }, model: changes.resumeModel ?? message.params.model,
@@ -57,7 +58,10 @@ function fakeServer(changes = {}) {
               if (method === 'server/request') send({ id: 'srv-1', method: params.method, params: base })
               else note(method, { ...base, ...params })
             }
+            note('item/agentMessage/delta', { ...base, itemId: 'm1', delta: '思考' })
             note('item/completed', { ...base, item: { type: 'agentMessage', id: 'm1', phase: 'commentary', text: '思考中' } })
+            note('item/agentMessage/delta', { ...base, itemId: 'm2', delta: '收' })
+            note('item/agentMessage/delta', { ...base, itemId: 'm2', delta: '到' })
             note('item/completed', { ...base, item: { type: 'agentMessage', id: 'm2', phase: 'final_answer', text: changes.answer ?? '收到' } })
             note('turn/completed', { threadId: 'thread-1', turn: { id: 'turn-1', status: changes.turnStatus ?? 'completed', error: null } })
             break
@@ -103,7 +107,7 @@ test('inspect starts nothing; probe reads account, usage window and catalogue wi
   assert.equal(server.log.spawns.length, 0)
   const report = await seat.probe({ selection })
   assert.deepEqual(report.facts, { loginChecked: true, login: 'chatgpt', plan: 'plus', primaryUsedPercent: 40,
-    secondaryUsedPercent: null, limitReached: false, hasCredits: true, useCredits: false })
+    secondaryUsedPercent: null, limitReached: false, hasCredits: true, useCredits: false, quota: '额度窗口已用 40%' })
   assert.equal(JSON.stringify(report.facts).includes('example.invalid'), false)
   assert.deepEqual(server.log.methods, ['initialize', 'initialized', 'account/read', 'account/rateLimits/read', 'model/list'])
   assert.equal(server.log.spawns[0].options.env.OPENAI_API_KEY, undefined)
@@ -138,11 +142,26 @@ test('one turn returns the final answer with model and effort echoed by the sess
   assert.deepEqual(permit.selectionEvidence, { model: 'session', effort: 'session' })
   assert.equal(result.text, '收到')
   assert.deepEqual([result.model, result.effort, result.nativeSessionId], ['fixture-codex', 'medium', 'thread-1'])
-  assert.deepEqual(result.route, { login: 'chatgpt', plan: 'plus', limitUsedBefore: '40%', limitUsedAfter: '41%',
+  assert.deepEqual(result.route, { quota: '额度窗口已用 41%', login: 'chatgpt', plan: 'plus', limitUsedBefore: '40%', limitUsedAfter: '41%',
     hasCredits: true, creditsBalanceChanged: false, useCredits: false })
   assert.equal(server.log.turnInput.input[0].text, '测试')
   assert.deepEqual([server.log.turnInput.approvalPolicy, server.log.turnInput.sandboxPolicy.type], ['never', 'readOnly'])
   assert.equal((await permit.execute({ text: '再来', handoffs: [] })).stopped, '同一许可不能发送两次')
+})
+
+test('reply text is passed on while generated, and the model list is read without a thread', async t => {
+  const server = fakeServer()
+  const seat = await seatWith(t, server)
+  const report = await seat.probe({ selection })
+  const permit = await report.authorize({ taskId: 'T', opId: 'T/codex', selection })
+  const seen = []
+  await permit.execute({ text: '测试', handoffs: [], onText: text => seen.push(text) })
+  await report.dispose()
+  assert.deepEqual(seen, ['思考', '收', '收到'])
+  const listing = fakeServer()
+  assert.deepEqual(await (await seatWith(t, listing)).catalog(), [{ model: 'fixture-codex', label: 'Fixture Codex', efforts: ['low', 'medium'], defaultEffort: 'medium' }])
+  assert.deepEqual(listing.log.methods, ['initialize', 'initialized', 'model/list'])
+  assert.equal(listing.log.killed, 1)
 })
 
 test('a session that echoes another model or effort never receives the message', async t => {

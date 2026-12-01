@@ -22,7 +22,7 @@ export function cleanEnvironment() {
 }
 
 export function turnArguments({ selection, sessionId, resume = false }) {
-  return ['--print', '--verbose', '--output-format', 'stream-json', ...isolation,
+  return ['--print', '--verbose', '--output-format', 'stream-json', '--include-partial-messages', ...isolation,
     '--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
     '--append-system-prompt', seatNote,
     '--model', selection.model, '--effort', selection.effort, resume ? '--resume' : '--session-id', sessionId]
@@ -54,14 +54,23 @@ function lines(onLine) {
 }
 
 // Reads the frames of exactly one turn. `stop` means the reply must not be used.
-export function createTurnReader({ sessionId, model, allowOverage = false }) {
+const percent = value => Number.isFinite(value) ? Math.round(value * 100) + '%' : null
+// The subscription windows the CLI reported for this turn, as one line for the room.
+export function quotaLine(windows) {
+  const parts = [['five_hour', '5 小时窗口'], ['seven_day', '7 天窗口']]
+    .map(([key, name]) => percent(windows?.[key]?.utilization) && name + '已用 ' + percent(windows[key].utilization)).filter(Boolean)
+  return parts.length ? parts.join('，') : null
+}
+
+export function createTurnReader({ sessionId, model, allowOverage = false, onText }) {
+  let partial = ''
   let stopped = null
   let sessionLost = false
   let initialised = false
   let replied = false
   let result = null
   const route = { apiKeySource: null, provider: null, speed: null, fastMode: null,
-    limitWindow: null, limitStatus: null, usingOverage: null, overageStatus: null, useCredits: allowOverage === true }
+    limitWindow: null, limitStatus: null, usingOverage: null, overageStatus: null, useCredits: allowOverage === true, quota: null }
   const stop = reason => { stopped ??= reason }
 
   function push(frame) {
@@ -83,7 +92,16 @@ export function createTurnReader({ sessionId, model, allowOverage = false }) {
       route.limitStatus = typeof info.status === 'string' ? info.status : null
       route.usingOverage = typeof info.isUsingOverage === 'boolean' ? info.isUsingOverage : null
       route.overageStatus = typeof info.overageStatus === 'string' ? info.overageStatus : null
+      route.quota = quotaLine(info.unifiedWindows) ?? route.quota
       if (info.isUsingOverage === true && allowOverage !== true) stop('本次回复动用了订阅之外的超额用量')
+    } else if (frame.type === 'stream_event') {
+      // Partial text of the reply while it is generated. Only the final, checked reply is ever kept.
+      const event = frame.event
+      if (!frame.parent_tool_use_id && event?.type === 'content_block_delta' && event.delta?.type === 'text_delta' &&
+          typeof event.delta.text === 'string') {
+        partial += event.delta.text
+        onText?.(partial)
+      }
     } else if (frame.type === 'assistant') {
       const message = frame.message
       if (frame.parent_tool_use_id) return stop('收到子任务的回复')
@@ -160,9 +178,9 @@ export function readLogin({ binary = defaultBinary(), spawnFn = spawn, signal, t
 
 // Sends one prompt and resolves with { ok, text | reason, route }. Never rejects and never retries.
 export function runTurn({ binary = defaultBinary(), spawnFn = spawn, cwd, selection, sessionId, prompt,
-  signal, allowOverage = false, resume = false, timeoutMs = 10 * 60 * 1000 }) {
+  signal, allowOverage = false, resume = false, onText, timeoutMs = 10 * 60 * 1000 }) {
   return new Promise(resolve => {
-    const reader = createTurnReader({ sessionId, model: selection.model, allowOverage })
+    const reader = createTurnReader({ sessionId, model: selection.model, allowOverage, onText })
     let child, settled = false, ended = null
     const done = () => {
       if (settled) return
@@ -196,3 +214,51 @@ export function runTurn({ binary = defaultBinary(), spawnFn = spawn, cwd, select
     child.stdin.end(prompt)
   })
 }
+
+// The model list the CLI offers this login. It comes from the SDK initialize handshake, which sends no
+// model request; the child is ended as soon as the list arrives.
+export function readCatalog({ binary = defaultBinary(), spawnFn = spawn, cwd, signal, timeoutMs = 20000 } = {}) {
+  return new Promise(resolve => {
+    let child, settled = false
+    const done = value => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', cancel)
+      if (child) endChild(child)
+      resolve(value)
+    }
+    const cancel = () => done(null)
+    const timer = setTimeout(() => done(null), timeoutMs)
+    if (signal?.aborted) return done(null)
+    signal?.addEventListener('abort', cancel, { once: true })
+    try {
+      child = spawnFn(binary, ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', ...isolation,
+        '--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--no-session-persistence'],
+        { cwd, shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnvironment() })
+    } catch { return done(null) }
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', lines(line => {
+      let frame
+      try { frame = JSON.parse(line) } catch { return }
+      if (frame?.type !== 'control_response' || frame.response?.request_id !== 'airoom-catalog') return
+      const models = frame.response?.response?.models
+      if (!Array.isArray(models)) return done(null)
+      const seen = new Set()
+      const items = []
+      for (const entry of models) {
+        const model = entry?.resolvedModel ?? entry?.value
+        const efforts = Array.isArray(entry?.supportedEffortLevels) ? entry.supportedEffortLevels.filter(e => efforts_.includes(e)) : []
+        if (entry?.value === 'default' || !fullModelId(model) || seen.has(model) || !efforts.length) continue
+        seen.add(model)
+        items.push({ model, label: typeof entry.displayName === 'string' ? entry.displayName : model, efforts })
+      }
+      done(items)
+    }))
+    child.once('error', () => done(null))
+    child.once('close', () => done(null))
+    child.stdin.on('error', () => {})
+    child.stdin.write(JSON.stringify({ type: 'control_request', request_id: 'airoom-catalog', request: { subtype: 'initialize' } }) + '\n')
+  })
+}
+const efforts_ = efforts

@@ -13,7 +13,7 @@ const selection = seat => ({model: 'test-' + seat, effort:'test-high'})
 const inspect = async () => ({state:'ready',code:'fixture',reason:'local test',facts:{}})
 function fake(calls, impl) {
   return Object.fromEntries(seats.map(seat => [seat,{ inspect, async execute(input) {
-    calls.push({seat,...structuredClone({...input,signal:undefined})})
+    calls.push({seat,...structuredClone({...input,signal:undefined,onText:undefined})})
     const output = {taskId:input.taskId,opId:input.opId,...input.selection,text:'artifact '+seat,nativeSessionId:'test-session-'+seat}
     return impl ? impl(seat,input,output) : output
   } }]))
@@ -683,4 +683,127 @@ test('new native seat check keeps its live session private through one receipt a
   assert.deepEqual(calls,['probe','authorize','execute','close'])
   assert.equal(snapshot.events.filter(e=>e.kind==='receipt').length,1)
   assert.equal(snapshot.providers.claude.authorize,undefined)
+})
+
+// ---- discussion rounds, live text, catalogues and quota readings ----
+function liveProviders(replies = {}) {
+  const providers = fake([])
+  const seen = []
+  for (const seat of seats) {
+    providers[seat].probe = async ({selection}) => selection ? {state:'ready',facts:{quota:seat === 'codex' ? '额度窗口已用 50%' : undefined}} : {state:'blocked',code:'selection_required',reason:'未选择'}
+    providers[seat].authorize = async ({taskId,opId,selection,scope}) => ({provider:seat,taskId,opId,...selection,nativeSessionId:'s-'+seat,
+      selectionEvidence:{model:'request',effort:'request'},
+      async execute({text,handoffs,context,onText}) {
+        seen.push({seat,scope,text,handoffs:handoffs.map(h=>h.seat+':'+h.text),context:context?.lines.map(l=>l.author+':'+l.text)})
+        onText('部分')
+        const reply = typeof replies[seat] === 'function' ? replies[seat]() : replies[seat] ?? 'reply from '+seat
+        return {taskId,opId,nativeSessionId:'s-'+seat,model:selection.model,text:reply,selectionEvidence:{model:'response',effort:'request'},
+          route:seat === 'claude' ? {quota:'5 小时窗口已用 30%'} : undefined}
+      }})
+  }
+  return {providers, seen}
+}
+test('with seats set to take part, a room message opens a round among them in seat order; PASS replies stay out of the record',async t=>{
+  const directory=await temporary(t)
+  const {providers,seen}=liveProviders({neon:'PASS',claude:'我补充一点',codex:'**PASS**'})
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  await choose(room)
+  await command(room,{type:'note',text:'只是记录'})
+  assert.equal((await room.snapshot()).events.at(-1).kind,'message')
+  assert.equal(seen.length,0)
+  await assert.rejects(command(room,{type:'auto',seat:'claude',enabled:'yes'}),/主动发言设置/)
+  for (const seat of seats) await command(room,{type:'auto',seat,enabled:true})
+  assert.deepEqual((await room.snapshot()).auto,{neon:true,claude:true,codex:true})
+  await command(room,{type:'note',text:'大家怎么看？'})
+  await room.whenIdle()
+  const state=await room.snapshot()
+  assert.equal(state.task.state,'completed')
+  const original=state.events.findLast(e=>e.kind==='original')
+  assert.deepEqual([original.scope,original.members,original.actor],['round',['neon','claude','codex'],'yan'])
+  assert.deepEqual(seen.map(s=>[s.seat,s.scope]),[['neon','round'],['claude','round'],['codex','round']])
+  assert.deepEqual(seen[2].handoffs,['claude:我补充一点'])
+  assert.deepEqual(state.events.filter(e=>e.kind==='artifact').map(e=>[e.seat,e.passed ?? false]),[['neon',true],['claude',false],['codex',true]])
+  assert.equal(state.events.at(-1).text,'本轮讨论结束。')
+  await command(room,{type:'auto',seat:'neon',enabled:false})
+  await command(room,{type:'ask',seat:'neon',text:'单独问你'}); await room.whenIdle()
+  assert.deepEqual(seen.at(-1).context,['yan:只是记录','yan:大家怎么看？','claude:我补充一点'])
+})
+test('a seat that cannot take part is passed over in a round without stopping the others, and a message during a task is only recorded',async t=>{
+  const directory=await temporary(t)
+  const {providers,seen}=liveProviders()
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  await command(room,{type:'select',seat:'claude',...selection('claude')})
+  for (const seat of ['neon','claude']) await command(room,{type:'auto',seat,enabled:true})
+  await command(room,{type:'note',text:'hi'}); await room.whenIdle()
+  const state=await room.snapshot()
+  assert.equal(state.task.state,'completed')
+  const skipped=state.events.find(e=>e.kind==='skipped')
+  assert.deepEqual([skipped.seat,skipped.code],['neon','selection_required'])
+  assert.match(skipped.text,/^本轮未参与：/)
+  assert.deepEqual(seen.map(s=>s.seat),['claude'])
+  assert.equal(state.events.filter(e=>e.kind==='dispatch').length,1)
+
+  let release
+  providers.claude.authorize=async ({taskId,opId,selection})=>({provider:'claude',taskId,opId,...selection,nativeSessionId:'x',selectionEvidence:{model:'request',effort:'request'},
+    execute:()=>new Promise(resolve=>{release=()=>resolve({taskId,opId,nativeSessionId:'x',model:selection.model,text:'late',selectionEvidence:{model:'response',effort:'request'}})})})
+  await command(room,{type:'ask',seat:'claude',text:'long one'})
+  while(!release) await new Promise(r=>setTimeout(r,5))
+  await command(room,{type:'note',text:'while busy'})
+  assert.equal((await room.snapshot()).events.at(-1).kind,'message')
+  release(); await room.whenIdle()
+})
+test('the reply being generated is shown live and dropped once the turn ends; quota readings are kept per seat',async t=>{
+  const directory=await temporary(t)
+  const {providers}=liveProviders()
+  let resume
+  providers.claude.authorize=async ({taskId,opId,selection})=>({provider:'claude',taskId,opId,...selection,nativeSessionId:'x',selectionEvidence:{model:'request',effort:'request'},
+    async execute({onText}){onText('正在');onText('正在写');await new Promise(r=>{resume=r})
+      return {taskId,opId,nativeSessionId:'x',model:selection.model,text:'正在写完',selectionEvidence:{model:'response',effort:'request'},route:{quota:'5 小时窗口已用 30%'}}}})
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  await choose(room)
+  await command(room,{type:'ask',seat:'claude',text:'x'})
+  while(!resume) await new Promise(r=>setTimeout(r,5))
+  const during=await room.snapshot()
+  assert.deepEqual([during.live.seat,during.live.text,during.live.opId],['claude','正在写',during.task.opId])
+  assert.equal(during.events.some(e=>e.text==='正在写'),false)
+  resume(); await room.whenIdle()
+  const after=await room.snapshot()
+  assert.equal(after.live,null)
+  assert.equal(after.quotas.claude.quota,'5 小时窗口已用 30%')
+  assert.ok(after.events.every(e=>typeof e.at==='string'))
+  await command(room,{type:'ask',seat:'codex',text:'y'}); await room.whenIdle()
+  assert.equal((await room.snapshot()).quotas.codex.quota,'额度窗口已用 50%')
+  await room.close()
+  const reopened=await openRoom({directory,providers})
+  t.after(()=>reopened.close())
+  assert.equal((await reopened.snapshot()).quotas.claude.quota,'5 小时窗口已用 30%')
+})
+test('model catalogues are read on request, cleaned, cached and never written to the ledger',async t=>{
+  const directory=await temporary(t)
+  const providers=fake([])
+  let reads=0
+  providers.claude.catalog=async()=>{reads++;return [{model:'m-1',label:'一号',efforts:['low','high'],defaultEffort:'high'},{model:'',efforts:['x']},{model:'m-2',efforts:[]},{model:'m-3',efforts:['max'],defaultEffort:'low'}]}
+  providers.codex.catalog=async()=>{throw new Error('offline')}
+  providers.neon.catalog=async()=>null
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  assert.deepEqual((await room.snapshot()).catalogs,{neon:null,claude:null,codex:null})
+  const after=await room.dispatch({type:'catalog',seat:'claude',refresh:false,revision:999})
+  assert.deepEqual(after.catalogs.claude.items,[{model:'m-1',label:'一号',efforts:['low','high'],defaultEffort:'high'},{model:'m-3',label:'m-3',efforts:['max']}])
+  await room.dispatch({type:'catalog',seat:'claude',refresh:false,revision:0})
+  assert.equal(reads,1)
+  await room.dispatch({type:'catalog',seat:'claude',refresh:true,revision:0})
+  assert.equal(reads,2)
+  assert.match((await room.dispatch({type:'catalog',seat:'codex',refresh:false,revision:0})).catalogs.codex.error,/没有从官方客户端读到/)
+  assert.match((await room.dispatch({type:'catalog',seat:'neon',refresh:false,revision:0})).catalogs.neon.error,/不读取型号目录/)
+  await assert.rejects(room.dispatch({type:'catalog',seat:'gpt',refresh:false,revision:0}),/请选择席位/)
+  assert.equal((await room.snapshot()).revision,0)
+})
+test('PASS is recognised only when it is the whole reply',async()=>{
+  const {isPass}=await import('./room.mjs')
+  for (const text of ['PASS','pass','  PASS.','**PASS**','`PASS`','“PASS”','PASS。']) assert.equal(isPass(text),true,text)
+  for (const text of ['PASS，不过我想补充','I pass the ball','','通过','PASSING']) assert.equal(isPass(text),false,text)
 })

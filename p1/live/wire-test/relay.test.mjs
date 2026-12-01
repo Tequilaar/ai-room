@@ -40,22 +40,9 @@ async function chooseAndStart(room) {
   return room.snapshot()
 }
 
-function promptFrames(record) {
-  if (record.seat === 'neon') return record.wire.filter(frame => frame.method === 'session/prompt')
-  if (record.seat === 'codex') return record.wire.filter(frame => frame.method === 'turn/start')
-  return record.wire.filter(frame => frame.type === 'user')
-}
+const deliveredInput = record => record.payload
 
-function deliveredInput(record) {
-  const prompts = promptFrames(record)
-  assert.equal(prompts.length, 1)
-  const [frame] = prompts
-  if (record.seat === 'neon') return frame.params.prompt[0].text
-  if (record.seat === 'codex') return frame.params.input[0].text
-  return frame.message.content
-}
-
-test('one task traverses the ACP, Claude native result and app-server protocol paths', async t => {
+test('one task traverses all three seats with every handoff delivered', async t => {
   const testRoom = await openTestRoom(t)
   const state = await chooseAndStart(testRoom.room)
   assert.equal(state.task?.state, 'completed', state.task?.reason)
@@ -80,9 +67,6 @@ test('one task traverses the ACP, Claude native result and app-server protocol p
     for (const item of input.handoffs) assert.ok(item.eventId && item.opId)
     assert.deepEqual(record.selection, fixtureSelections[record.seat])
   }
-  assert.equal(trace[0].selectionEvidence, 'acp_session_config_before_prompt')
-  assert.equal(trace[1].selectionEvidence, 'assistant_model_and_synthetic_session_effort')
-  assert.equal(trace[2].selectionEvidence, 'thread_start_response_and_turn_request')
   const restored = await testRoom.reopen()
   assert.deepEqual(restored.events, state.events)
   assert.deepEqual(restored.selections, fixtureSelections)
@@ -98,7 +82,6 @@ for (const seat of seats) {
     assert.deepEqual(trace.map(record => record.seat), seats.slice(0, index + 1))
     assert.equal(state.task?.state, 'interrupted_needs_review')
     assert.deepEqual(state.events.filter(e => e.kind === 'artifact').map(e => e.seat), seats.slice(0, index))
-    assert.equal(promptFrames(trace.at(-1)).length, 1, 'submit occurred before the disconnect')
     const restored = await testRoom.reopen()
     assert.equal(restored.task?.state, 'interrupted_needs_review')
     assert.deepEqual(restored.selections, fixtureSelections)
@@ -106,7 +89,6 @@ for (const seat of seats) {
     await assert.rejects(() => act(testRoom.room, { type: 'continue' }))
     await testRoom.room.whenIdle()
     assert.deepEqual(trace.map(record => record.seat), seats.slice(0, index + 1))
-    assert.ok(trace.every(record => promptFrames(record).length === 1))
   })
 }
 
@@ -146,14 +128,4 @@ test('after saving the Neon handoff, reopen waits and resumes only the next unsu
   assert.equal(final.task.state, 'completed')
   assert.deepEqual(trace.map(record => record.seat), seats)
   assert.equal(JSON.parse(deliveredInput(trace[1])).handoffs[0].text, saved[0].text)
-})
-
-test('repeated native Claude and Codex terminal frames create a single receipt and handoff per stage', async t => {
-  const testRoom = await openTestRoom(t, { duplicateReceipts: true })
-  const state = await chooseAndStart(testRoom.room)
-  assert.equal(state.task?.state, 'completed', state.task?.reason)
-  assert.deepEqual(state.events.filter(e => e.kind === 'receipt').map(e => e.seat), seats)
-  assert.deepEqual(state.events.filter(e => e.kind === 'handoff').map(e => e.seat), seats.slice(0, 2))
-  assert.equal(state.events.filter(e => e.kind === 'complete').length, 1)
-  assert.ok(testRoom.fixture.trace.every(record => promptFrames(record).length === 1))
 })

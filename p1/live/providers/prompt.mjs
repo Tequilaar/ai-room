@@ -19,10 +19,19 @@ function unread(context, fresh) {
   ].join('\n\n')
 }
 
+export const passInstruction = '你没有被单独点名。只在你能补充新东西时发言：回答还没人答好的问题、纠正错误、补上别人漏掉的要点，' +
+  '或者 Yan 明显在问你。发言要简短，像群聊。如果没有要补充的，只回复 PASS（四个大写字母，不加任何其它内容）。不要为了附和而发言。'
+
 export function compose({ seat, scope, text, handoffs = [], context, fresh = true }) {
   const earlier = handoffs.map(item => '【' + nameOf(item.seat) + ' 的产物】\n' + item.text).join('\n\n')
   const room = unread(context, fresh)
   const who = seats[seat] ? '你在 AI Room 群聊房间里，成员有 Yan（使用者）、基米氖、Claude、Codex。你是 ' + seats[seat].name + ' 席。' : null
+  if (scope === 'round' && seats[seat]) {
+    // A discussion round: Yan spoke to the room, and this seat decides whether it has anything to add.
+    return [...(fresh ? [who] : []), ...(room ? [room] : []), 'Yan 刚在房间里说：\n' + text,
+      ...(handoffs.length ? ['这一轮里其他席已经回应：\n' + handoffs.map(item => '[' + nameOf(item.seat) + ']: ' + item.text).join('\n')] : []),
+      passInstruction].join('\n\n')
+  }
   if (scope !== 'relay' || !seats[seat]) {
     if (!room) return earlier ? text + '\n\n以下是同一任务里前面席位交来的内容：\n\n' + earlier : text
     return [...(fresh && who ? [who] : []), room, '现在 Yan 点名你。请回复下面这条：', text,

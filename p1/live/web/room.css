@@ -50,14 +50,46 @@ h1 { font-size: clamp(26px,3vw,40px); line-height: 1.2; letter-spacing: -.055em;
 .thread { min-height: 165px }
 .empty { padding: 21px 0 12px }
 #events { padding: 0; list-style: none; display: grid }
-.event { display: block; width: 100%; padding: 12px 0; border: 0; border-top: 1px solid #e4e9e1; border-radius: 0; text-align: left; background: transparent; font-weight: 400 }
-#events li:first-child .event { margin-top: 9px }
-.event[aria-pressed=true] { border-left: 3px solid #70987a; padding-left: 9px }
+.event-item { border-top: 1px solid #e4e9e1; padding: 10px 0 12px }
+#events li:first-child { margin-top: 9px }
+.event-item:has(.event[aria-pressed=true]) { border-left: 3px solid #70987a; padding-left: 9px }
+.event { display: block; width: 100%; padding: 0; border: 0; border-radius: 0; text-align: left; background: transparent; font-weight: 400 }
+.event-time { color: var(--muted); font-size: 11px; margin-left: auto }
+.event-body { margin-top: 4px; font-size: 13px; overflow-wrap: anywhere; cursor: default }
+.event-body.plain { white-space: pre-wrap; color: #4b5a51 }
+.event-body.passed { color: var(--muted); font-style: italic }
+.event-item[data-kind=artifact] .event-body.md { background: #f7f9f5; border: 1px solid #e6ebe3; border-radius: 9px; padding: 8px 11px }
+.event-item[data-actor=claude] .event-body.md { background: #fbf6f1; border-color: #f0e2d5 }
+.event-item[data-actor=codex] .event-body.md { background: #f3f7fa; border-color: #dde8ef }
+.event-item[data-actor=neon] .event-body.md { background: #f3f7f0; border-color: #dfe9d8 }
+.md > * + * { margin-top: 7px }
+.md p, .md li { line-height: 1.6 }
+.md .md-h { font-weight: 680; color: #20352b }
+.md .md-h1, .md .md-h2 { font-size: 15px }
+.md .md-h3, .md .md-h4 { font-size: 14px }
+.md ul, .md ol { padding-left: 1.4em }
+.md li + li { margin-top: 2px }
+.md li > ul, .md li > ol, .md li > p + * { margin-top: 3px }
+.md code { font: 12px ui-monospace, Menlo, monospace; background: #eef1eb; border-radius: 4px; padding: 1px 4px }
+.md pre { background: #22312a; color: #e8efe6; border-radius: 7px; padding: 9px 11px; overflow-x: auto }
+.md pre code { background: none; padding: 0; color: inherit; white-space: pre }
+.md blockquote { border-left: 3px solid #cfd9cb; padding-left: 10px; color: #4b5a51 }
+.md hr { border: 0; border-top: 1px solid #dfe5db }
+.md a { color: var(--green) }
+.md-table { overflow-x: auto }
+.md table { border-collapse: collapse; font-size: 12.5px; min-width: 60% }
+.md th, .md td { border: 1px solid #dfe5db; padding: 4px 8px; text-align: left; vertical-align: top }
+.md th { background: #eef2ea; font-weight: 640 }
+.live { border-top: 1px dashed #c9d6c5; padding: 10px 0 4px }
+.live .event-head b::after { content: '…'; }
+.seat-form select { width: 100%; border: 1px solid #cbd5cb; border-radius: 6px; background: white; padding: 6px 7px; font: 12px/1.4 ui-monospace, Menlo, monospace; color: #293d32 }
+.seat-form .quota[data-warn=true] { color: #8a4b23 }
+.catalog-line { align-items: center }
+button.small { padding: 3px 8px; font-size: 11px; font-weight: 560 }
 .event-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-size: 12px }
 .mono,.seq { font-family: ui-monospace, Menlo, monospace; overflow-wrap: anywhere }
 .seq,.event-role { color: var(--muted); font-size: 11px }
-.event-text,.raw { white-space: pre-wrap; overflow-wrap: anywhere }
-.event-text { display: block; margin-top: 4px; font-size: 13px }
+.raw { white-space: pre-wrap; overflow-wrap: anywhere }
 .composer { margin-top: auto; display: grid; gap: 8px }
 .composer label { font-weight: 650; font-size: 14px }
 textarea,input { background: white; border: 1px solid #cbd5cb; border-radius: 6px; min-width: 0; padding: 7px 9px; width: 100% }

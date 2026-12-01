@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { access, mkdir } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
-import { defaultBinary, readLogin, runTurn, subscriptionLogin, validSelection } from './send.mjs'
+import { defaultBinary, readCatalog, readLogin, runTurn, subscriptionLogin, validSelection } from './send.mjs'
 import { compose } from '../prompt.mjs'
 
 const seatDirectory = fileURLToPath(new URL('../../state/seats/claude/', import.meta.url))
@@ -43,13 +43,13 @@ export function createClaudeSeat({ binary = defaultBinary(), spawnFn, cwd = seat
     return {
       provider: 'claude', taskId, opId, model: selection.model, effort: selection.effort,
       nativeSessionId: sessionId, selectionEvidence: { model: 'request', effort: 'request' }, resumed,
-      async execute({ text, handoffs, context, signal }) {
+      async execute({ text, handoffs, context, onText, signal }) {
         const reply = { taskId, opId, nativeSessionId: sessionId }
         if (used) return { ...reply, stopped: '同一许可不能发送两次' }
         used = true
         await mkdir(cwd, { recursive: true, mode: 0o700 })
         const turn = await runTurn({ binary, spawnFn, cwd, selection, sessionId, prompt: compose({ seat: 'claude', scope, text, handoffs, context, fresh: !resumed }), signal,
-          allowOverage: allowCredits === true, resume: resumed })
+          allowOverage: allowCredits === true, resume: resumed, onText })
         if (!turn.ok) return { ...reply, stopped: turn.reason, route: turn.route, ...(turn.sessionLost ? { sessionLost: true } : {}) }
         // The CLI reports the answering model. It does not report the effort, which stays "as requested".
         return { ...reply, model: selection.model, text: turn.text, route: turn.route,
@@ -57,7 +57,14 @@ export function createClaudeSeat({ binary = defaultBinary(), spawnFn, cwd = seat
       },
     }
   }
-  return { inspect, probe, authorize }
+  async function catalog({ signal } = {}) {
+    if (offline()) return null
+    await mkdir(cwd, { recursive: true, mode: 0o700 })
+    const items = await readCatalog({ binary, spawnFn, cwd, signal })
+    if (!items) throw new Error('catalog_unavailable')
+    return items
+  }
+  return { inspect, probe, authorize, catalog }
 }
 
-export const { inspect, probe, authorize } = createClaudeSeat()
+export const { inspect, probe, authorize, catalog } = createClaudeSeat()

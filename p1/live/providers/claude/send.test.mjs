@@ -18,8 +18,11 @@ const frames = (sessionId, changes = {}) => {
       apiKeySource: changes.apiKeySource ?? 'none', tools: changes.tools ?? [], mcp_servers: [], fast_mode_state: 'off' },
     { type: 'assistant', session_id: sessionId, parent_tool_use_id: null,
       message: { id: 'msg-1', model: changes.replyModel ?? model, content: changes.content ?? [{ type: 'text', text: '收到' }] } },
+    { type: 'stream_event', session_id: sessionId, parent_tool_use_id: null, event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '收' } } },
+    { type: 'stream_event', session_id: sessionId, parent_tool_use_id: null, event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '到' } } },
     { type: 'rate_limit_event', session_id: sessionId, rate_limit_info: { status: 'allowed', rateLimitType: 'five_hour',
-      overageStatus: 'rejected', isUsingOverage: changes.overage ?? false } },
+      overageStatus: 'rejected', isUsingOverage: changes.overage ?? false,
+      unifiedWindows: { five_hour: { utilization: 0.27, status: 'allowed' }, seven_day: { utilization: 0.22, status: 'allowed' } } } },
     { type: 'result', subtype: 'success', is_error: false, session_id: sessionId, num_turns: 1, result: '收到',
       fast_mode_state: changes.fast ?? 'off', usage: { speed: 'standard' }, modelUsage: usage },
   ]
@@ -119,12 +122,43 @@ test('one turn returns the reply, the answering model and the observed route', a
   assert.equal(result.nativeSessionId, permit.nativeSessionId)
   assert.deepEqual(result.selectionEvidence, { model: 'response', effort: 'request' })
   assert.deepEqual(result.route, { apiKeySource: 'none', provider: 'firstParty', speed: 'standard', fastMode: 'off',
-    limitWindow: 'five_hour', limitStatus: 'allowed', usingOverage: false, overageStatus: 'rejected', useCredits: false })
+    limitWindow: 'five_hour', limitStatus: 'allowed', usingOverage: false, overageStatus: 'rejected', useCredits: false,
+    quota: '5 小时窗口已用 27%，7 天窗口已用 22%' })
   assert.equal(double.calls.length, 1)
   assert.equal(double.calls[0].input, '测试')
   assert.equal(double.calls[0].options.env.ANTHROPIC_API_KEY, undefined)
   assert.equal((await permit.execute({ text: '再来', handoffs: [] })).stopped, '同一许可不能发送两次')
   assert.equal(double.calls.length, 1)
+})
+
+test('the reply text is passed on while it is generated', async t => {
+  const double = cli()
+  const claude = await seat(t, double)
+  const permit = await claude.authorize({ taskId: 'T', opId: 'T/claude', selection })
+  const seen = []
+  await permit.execute({ text: '测试', handoffs: [], onText: text => seen.push(text) })
+  assert.deepEqual(seen, ['收', '收到'])
+  assert.ok(double.calls[0].args.includes('--include-partial-messages'))
+})
+
+test('the model list comes from the initialize handshake and keeps only full IDs with effort levels', async t => {
+  const double = fakeCli(call => new Promise(resolve => {
+    call.options && setTimeout(() => {
+      const request = JSON.parse(call.input.split('\n')[0])
+      resolve(ndjson([{ type: 'control_response', response: { subtype: 'success', request_id: request.request_id, response: { models: [
+        { value: 'default', resolvedModel: 'claude-sonnet-5-5', displayName: 'Default', supportedEffortLevels: ['high'] },
+        { value: 'sonnet', resolvedModel: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5', supportedEffortLevels: ['low', 'high', 'turbo'] },
+        { value: 'claude-haiku-4-5', resolvedModel: 'claude-haiku-4-5', displayName: 'Haiku 4.5' },
+        { value: 'opus', resolvedModel: 'claude-opus-5-5', displayName: 'Opus 5.5', supportedEffortLevels: ['max'] },
+      ] } } }]))
+    }, 5)
+  }))
+  const claude = await seat(t, double)
+  assert.deepEqual(await claude.catalog(), [
+    { model: 'claude-sonnet-5-5', label: 'Sonnet 5.5', efforts: ['low', 'high'] },
+    { model: 'claude-opus-5-5', label: 'Opus 5.5', efforts: ['max'] }])
+  assert.ok(double.calls[0].args.includes('--no-session-persistence'))
+  assert.equal(JSON.parse(double.calls[0].input.split('\n')[0]).request.subtype, 'initialize')
 })
 
 test('earlier seats are passed along with the original text', async t => {

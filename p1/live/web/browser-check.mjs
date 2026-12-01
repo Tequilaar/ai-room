@@ -16,7 +16,8 @@ process.env.AIROOM_OFFLINE = '1'
 
 const seats = ['neon', 'claude', 'codex']
 const original = '  核对合成原文 <stage> 与 “引号”。\n第二行含保留空格。  '
-const eventButton = (page, kind) => page.locator('#events button[data-kind="' + kind + '"]')
+// One room record: its header button and its body. Clicking anywhere on it selects it.
+const eventButton = (page, kind) => page.locator('#events li[data-kind="' + kind + '"]')
 
 async function openBrowser(profile) {
   const macChrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
@@ -37,14 +38,23 @@ async function visit(page, entry, mode) {
   assert(new URL(page.url()).hash === '', '启动片段应从地址栏移除')
 }
 
-async function chooseAll(page) {
-  for (const seat of seats) {
-    const { model, effort } = fixtureSelections[seat]
-    await page.locator('#model-' + seat).fill(model)
-    await page.locator('#effort-' + seat).fill(effort)
-    await page.locator('#save-' + seat).click()
-    await expect(page.locator('#selected-' + seat)).toHaveText('已保存 · ' + model + ' · ' + effort)
+// With a model catalogue the seat shows lists; without one (the offline production room) it falls back to text fields.
+async function choose(page, seat) {
+  const { model, effort } = fixtureSelections[seat]
+  await expect(page.locator('#catalog-' + seat)).toBeEnabled()
+  if (await page.locator('#model-' + seat).isVisible()) {
+    await page.locator('#model-' + seat).selectOption(model)
+    await page.locator('#effort-' + seat).selectOption(effort)
+  } else {
+    await page.locator('#model-text-' + seat).fill(model)
+    await page.locator('#effort-text-' + seat).fill(effort)
   }
+  await page.locator('#save-' + seat).click()
+  await expect(page.locator('#selected-' + seat)).toHaveText('已保存 · ' + model + ' · ' + effort)
+}
+
+async function chooseAll(page) {
+  for (const seat of seats) await choose(page, seat)
 }
 
 async function start(page, state) {
@@ -79,7 +89,9 @@ async function withSurface(server, profile, body) {
           const fields = {
             select: ['effort','model','revision','seat','type'],
             start: ['revision','text','type'], note: ['revision','text','type'], ask: ['revision','seat','text','type'],
-            continue: ['revision','type'], pause: ['revision','type'], abort: ['revision','type']
+            continue: ['revision','type'], pause: ['revision','type'], abort: ['revision','type'],
+            catalog: ['refresh','revision','seat','type'], auto: ['enabled','revision','seat','type'],
+            credits: ['allow','revision','seat','type'], reset: ['revision','seat','type']
           }[command.type]
           if (!fields || Object.keys(command).sort().join(',') !== fields.join(',') ||
               !Number.isSafeInteger(command.revision)) violations.push('unexpected command fields')
@@ -101,8 +113,9 @@ async function withSurface(server, profile, body) {
   }
 }
 
+// Model catalogues are read automatically when the page opens; they change nothing in the room.
 function uiPosts(calls) {
-  return calls.filter(type => type !== 'GET')
+  return calls.filter(type => type !== 'GET' && type !== 'catalog')
 }
 
 async function checkLocal(directory, profile) {
@@ -113,8 +126,9 @@ async function checkLocal(directory, profile) {
     assert.equal(calls.length, 0, '缺少启动片段不得向房间 API 发请求')
     await visit(page,server.entry,'local')
     for (const seat of seats) {
-      await expect(page.locator('#model-' + seat)).toHaveValue('')
-      await expect(page.locator('#effort-' + seat)).toHaveValue('')
+      await expect(page.locator('#model-text-' + seat)).toHaveValue('')
+      await expect(page.locator('#effort-text-' + seat)).toHaveValue('')
+      await expect(page.locator('#quota-' + seat)).toContainText('额度')
     }
     const note = '@基米氖 这只是上下文。'
     await page.locator('#task-text').fill(note)
@@ -134,7 +148,7 @@ async function checkLocal(directory, profile) {
     await page.reload()
     await expect(page.locator('#mode')).toHaveAttribute('data-mode','local')
     await expect(eventButton(page,'dispatch')).toHaveCount(0)
-    for (const seat of seats) await expect(page.locator('#model-' + seat)).toHaveValue(fixtureSelections[seat].model)
+    for (const seat of seats) await expect(page.locator('#model-text-' + seat)).toHaveValue(fixtureSelections[seat].model)
     assert.deepEqual(uiPosts(calls),['note','start','abort','select','select','select'])
   })
 }
@@ -152,7 +166,7 @@ async function startFixture(directory, options = {}) {
 }
 
 async function checkRelay(directory, profile) {
-  const {fixture,server} = await startFixture(directory, {duplicateReceipts:true})
+  const {fixture,server} = await startFixture(directory)
   await withSurface(server,profile,async (page,calls) => {
     await visit(page,server.entry,'protocol-fixture')
     await chooseAll(page)
@@ -160,6 +174,9 @@ async function checkRelay(directory, profile) {
     await expect(eventButton(page,'artifact')).toHaveCount(3)
     await expect(eventButton(page,'handoff')).toHaveCount(2)
     await expect(eventButton(page,'receipt')).toHaveCount(3)
+    // Replies are shown as Markdown: the synthetic reply starts with a level-two heading.
+    await expect(page.locator('#events li[data-kind=artifact] .md-h2')).toHaveText(['需求清单','执行稿','验收报告'])
+    for (const seat of seats) await expect(page.locator('#model-' + seat)).toBeVisible()
     for (let i=0; i<seats.length; i++) {
       await eventButton(page,'artifact').nth(i).click()
       const result = await page.locator('#inspection-body pre.raw').first().textContent()
@@ -250,11 +267,7 @@ async function checkSingleSeat(directory, profile) {
     // Verify that two seats can work independently while Neon has no selection.
     const order = ['claude','codex','neon']
     for (const [i,seat] of order.entries()) {
-      const {model,effort} = fixtureSelections[seat]
-      await page.locator('#model-' + seat).fill(model)
-      await page.locator('#effort-' + seat).fill(effort)
-      await page.locator('#save-' + seat).click()
-      await expect(page.locator('#selected-' + seat)).toHaveText('已保存 · ' + model + ' · ' + effort)
+      await choose(page, seat)
       await page.locator('#recipient').selectOption(seat)
       if (i === 0) {
         await page.locator('#task-text').fill('@Claude 普通发言依旧只写入上下文')
@@ -280,9 +293,30 @@ async function checkSingleSeat(directory, profile) {
   })
 }
 
+async function checkRound(directory, profile) {
+  const {fixture,room,server} = await startFixture(directory)
+  await withSurface(server,profile,async (page,calls) => {
+    await visit(page,server.entry,'protocol-fixture')
+    await chooseAll(page)
+    await page.locator('#auto-claude').check()
+    await expect(page.locator('#auto-claude')).toBeChecked()
+    await page.locator('#auto-codex').check()
+    await expect(page.locator('#note')).toHaveText('发言 · Claude、Codex 可回应')
+    await page.locator('#task-text').fill('大家看一下这个想法')
+    await page.locator('#note').click()
+    await expect(page.locator('#task-status')).toHaveAttribute('data-state','completed')
+    await expect(page.locator('#events li[data-kind=original] .event-head b').last()).toHaveText('群聊发言')
+    await expect(eventButton(page,'artifact')).toHaveCount(2)
+    assert.deepEqual(fixture.trace.map(record => record.seat),['claude','codex'])
+    const state = await room.snapshot()
+    assert.deepEqual(state.auto,{neon:false,claude:true,codex:true})
+    assert.deepEqual(uiPosts(calls),['select','select','select','auto','auto','note'])
+  })
+}
+
 const root = await mkdtemp(join(tmpdir(),'airoom-browser-check-'))
 try {
-  for (const [label,check] of [['local',checkLocal],['relay',checkRelay],['reopen',checkReopen],['pause',checkPause],['single-seat',checkSingleSeat]]) {
+  for (const [label,check] of [['local',checkLocal],['relay',checkRelay],['reopen',checkReopen],['pause',checkPause],['single-seat',checkSingleSeat],['round',checkRound]]) {
     const directory = join(root,label)
     await mkdir(directory)
     await check(directory,join(root,'profile-' + label))

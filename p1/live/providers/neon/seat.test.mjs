@@ -39,7 +39,8 @@ function fakeAgy(changes = {}) {
         const step = body => send({ event: 'step_update', step_update: { conversation_id: changes.otherConversation ?? conversation, ...body } })
         step({ step_index: 0, state: 'DONE', step_type: 'user_input' })
         for (const extra of changes.steps ?? []) step(extra)
-        step({ step_index: 1, state: 'ACTIVE', step_type: 'agent_response', text_delta: '收到' })
+        step({ step_index: 1, state: 'ACTIVE', step_type: 'agent_response', text_delta: '收' })
+        step({ step_index: 1, state: 'ACTIVE', step_type: 'agent_response', text_delta: '到' })
         step({ step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: '\n' })
         send({ event: 'result', result: { conversation_id: conversation, status: 'SUCCESS', response: '收到\n', num_turns: 1, ...changes.result } })
       }
@@ -177,6 +178,17 @@ test('tools, errors, denied actions, another conversation, failure and silence n
   const controller = new AbortController()
   setTimeout(() => controller.abort(), 20)
   assert.match((await turn(t, { hang: true }, controller.signal)).result.stopped, /已取消/)
+})
+
+test('reply text is passed on while it is generated', async t => {
+  const double = fakeAgy()
+  const { seat } = await seatWith(t, double)
+  const report = await seat.probe({ selection })
+  const permit = await report.authorize({ taskId: 'T', opId: 'T/neon', selection })
+  const seen = []
+  await permit.execute({ text: '测试', handoffs: [], onText: text => seen.push(text) })
+  await report.dispose()
+  assert.deepEqual(seen, ['收', '收到', '收到\n'])
 })
 
 test('the offline switch keeps the seat closed', async t => {

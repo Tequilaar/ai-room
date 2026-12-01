@@ -114,7 +114,9 @@ const limitsOf = reply => {
   }
 }
 // Plain readings only: these go into the room's receipt.
+const quotaOf = limits => limits?.primaryUsedPercent == null ? null : '额度窗口已用 ' + limits.primaryUsedPercent + '%'
 const routeOf = (plan, before, after, extra = {}) => ({
+  quota: quotaOf(after ?? before),
   login: 'chatgpt', plan, limitUsedBefore: before.primaryUsedPercent === null ? null : before.primaryUsedPercent + '%',
   limitUsedAfter: after?.primaryUsedPercent == null ? null : after.primaryUsedPercent + '%',
   hasCredits: before.hasCredits,
@@ -157,7 +159,7 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
       if (!subscriptionPlans.includes(plan)) return stop('codex_plan_unconfirmed', '官方 CLI 报告的不是个人订阅计划，未发送。', { plan })
       const before = limitsOf(await link.call('account/rateLimits/read', {}))
       const { creditsBalance, ...readings } = before
-      const facts = { loginChecked: true, login: 'chatgpt', plan, ...readings, useCredits: credits }
+      const facts = { loginChecked: true, login: 'chatgpt', plan, ...readings, useCredits: credits, quota: quotaOf(before) }
       if (before.limitReached !== false && !credits) {
         return stop('codex_limit_reached', '订阅额度窗口已接近用尽或无法读取，继续发送可能动用 credits，未发送。', facts)
       }
@@ -208,11 +210,11 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
     return {
       provider: 'codex', taskId, opId, model: selection.model, effort: selection.effort, nativeSessionId: threadId,
       selectionEvidence: { model: 'session', effort: 'session' }, resumed,
-      execute: ({ text, handoffs, context, signal }) => {
+      execute: ({ text, handoffs, context, onText, signal }) => {
         const reply = { taskId, opId, nativeSessionId: threadId }
         if (used) return { ...reply, stopped: '同一许可不能发送两次' }
         used = true
-        return runTurn({ link, threadId, selection, prompt: compose({ seat: 'codex', scope, text, handoffs, context, fresh: !resumed }), signal, plan, before, credits }).then(turn => turn.ok
+        return runTurn({ link, threadId, selection, prompt: compose({ seat: 'codex', scope, text, handoffs, context, fresh: !resumed }), signal, plan, before, credits, onText }).then(turn => turn.ok
           ? { ...reply, model: selection.model, effort: selection.effort, text: turn.text, route: turn.route,
             selectionEvidence: { model: 'session', effort: 'session' } }
           : { ...reply, stopped: turn.reason, route: turn.route })
@@ -220,9 +222,9 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
     }
   }
 
-  function runTurn({ link, threadId, selection, prompt, signal, plan, before, credits }) {
+  function runTurn({ link, threadId, selection, prompt, signal, plan, before, credits, onText }) {
     return new Promise(resolve => {
-      let turnId = null, answer = null, settled = false
+      let turnId = null, answer = null, settled = false, liveItem = null, liveText = ''
       const early = []
       const finish = async reason => {
         if (settled) return
@@ -245,6 +247,12 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
         if (!turnId) { if (early.length < 500) early.push([method, params]); return }
         if ((method === 'turn/completed' ? params.turn?.id : params.turnId) !== turnId) return
         if (method === 'model/rerouted') return finish('本轮被改派到其它型号（' + String(params.toModel) + '）')
+        if (method === 'item/agentMessage/delta' && typeof params.delta === 'string') {
+          if (params.itemId !== liveItem) { liveItem = params.itemId; liveText = '' }
+          liveText += params.delta
+          onText?.(liveText)
+          return
+        }
         if (method === 'error' && !params.willRetry) return finish('官方 CLI 报告本轮出错')
         if ((method === 'item/started' || method === 'item/completed') && toolItems.includes(params.item?.type)) {
           return finish('回复过程中出现了工具调用（' + params.item.type + '）')
@@ -269,5 +277,31 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
         }, () => finish('官方 CLI 没有确认收到本轮消息，远端结果未知'))
     })
   }
-  return { inspect, probe }
+  // The model list this ChatGPT login offers, read from the official app-server. No thread is created.
+  async function catalog({ signal } = {}) {
+    if (offline()) return null
+    await mkdir(cwd, { recursive: true, mode: 0o700 })
+    const child = spawnFn(binary, launchArguments, { cwd, shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnvironment() })
+    const link = connect(child, rpcTimeoutMs)
+    signal?.addEventListener('abort', () => link.close(), { once: true })
+    try {
+      await link.call('initialize', { clientInfo: { name: 'ai_room', title: 'AI Room', version: '1' }, capabilities: { experimentalApi: false } })
+      link.notify('initialized')
+      const items = []
+      let cursor
+      for (let page = 0; page < 20; page++) {
+        const list = await link.call('model/list', { limit: 100, includeHidden: false, ...(cursor ? { cursor } : {}) })
+        for (const entry of Array.isArray(list?.data) ? list.data : []) {
+          const efforts = Array.isArray(entry?.supportedReasoningEfforts) ? entry.supportedReasoningEfforts.map(row => row?.reasoningEffort).filter(explicit) : []
+          if (!explicit(entry?.model) || !efforts.length) continue
+          items.push({ model: entry.model, label: typeof entry.displayName === 'string' ? entry.displayName : entry.model, efforts,
+            ...(efforts.includes(entry.defaultReasoningEffort) ? { defaultEffort: entry.defaultReasoningEffort } : {}) })
+        }
+        cursor = list?.nextCursor
+        if (typeof cursor !== 'string' || !cursor) break
+      }
+      return items
+    } finally { link.close() }
+  }
+  return { inspect, probe, catalog }
 }

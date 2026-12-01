@@ -1,3 +1,5 @@
+import { renderMarkdown } from './markdown.js'
+
 const seats = ['neon', 'claude', 'codex']
 const names = { yan: 'Yan', neon: '基米氖', claude: 'Claude', codex: 'Codex', system: '系统' }
 const letters = { yan: 'Y', neon: '氖', claude: 'C', codex: 'X' }
@@ -9,7 +11,7 @@ const states = {
 }
 const kinds = {
   original: '任务原文', note: '发言', message: '发言', select: '席位选择', selection: '席位选择',
-  credits: '额度设置', session: '会话', dispatch: '派发', intent: '派发意图', receipt: '回执', artifact: '产物', handoff: '交接',
+  credits: '额度设置', auto: '主动发言设置', skipped: '本轮未参与', session: '会话', dispatch: '派发', intent: '派发意图', receipt: '回执', artifact: '产物', handoff: '交接',
   blocked: '已阻断', interrupted: '中断', recovered: '恢复核对', resume: '核对后继续', pause: '暂停派发', abort: '中止',
   complete: '完成', completed: '完成', decision: '决定', task_started: '任务开始'
 }
@@ -25,6 +27,8 @@ const creditNotes = {
   claude: '关：动用超额用量的回复不采用。开：照常采用（超额本身需在 Claude 账号里开启）。',
   codex: '关：额度用到 95% 就不再发送。开：继续发送，用完后扣 credits。',
 }
+const autoNote = '开：你在房间里发言时，这一席会看到并决定回应或略过。每次发言最多多用这一席一次额度。'
+const catalogRequested = new Set()
 const seatFields = new Map()
 const rosterLines = new Map()
 let snapshot = null
@@ -106,8 +110,22 @@ function initSeats() {
     selected.id = 'selected-' + seat
     const provider = elt('small')
     provider.id = 'provider-' + seat
-    const [modelLabel, model] = fieldLabel(seat, 'model', '完整型号')
-    const [effortLabel, effort] = fieldLabel(seat, 'effort', '推理档位')
+    const [modelLabel, model] = fieldLabel(seat, 'model-text', '完整型号')
+    const [effortLabel, effort] = fieldLabel(seat, 'effort-text', '推理档位')
+    // Lists from the official client's own model catalogue; the text fields are the fallback when it cannot be read.
+    const modelPick = pickList(seat, 'model', '型号')
+    const effortPick = pickList(seat, 'effort', '推理档位')
+    modelLabel.append(modelPick)
+    effortLabel.append(effortPick)
+    const catalogLine = elt('div', 'seat-foot catalog-line')
+    const catalogNote = elt('small')
+    const reload = elt('button', 'quiet small', '重新读取型号')
+    reload.type = 'button'
+    reload.id = 'catalog-' + seat
+    reload.addEventListener('click', () => loadCatalog(seat, true))
+    catalogLine.append(catalogNote, reload)
+    const quota = elt('small', 'quota')
+    quota.id = 'quota-' + seat
     const save = elt('button', 'quiet', '保存选择')
     save.type = 'submit'
     save.id = 'save-' + seat
@@ -133,24 +151,110 @@ function initSeats() {
     fresh.setAttribute('aria-label', '让' + names[seat] + '下次开新会话')
     fresh.addEventListener('click', () => mutate({ type: 'reset', seat }))
     sessionLine.append(session, fresh)
-    form.append(heading, selected, provider, modelLabel, foot, sessionLine, creditsLine, creditsNote)
+    const autoLine = elt('label', 'credits-line')
+    const autoBox = elt('input')
+    autoBox.type = 'checkbox'
+    autoBox.id = 'auto-' + seat
+    autoBox.disabled = true
+    autoBox.setAttribute('aria-label', names[seat] + ' 群聊发言时主动参与')
+    autoLine.append(autoBox, elt('span', '', '群聊发言时主动参与'))
+    form.append(heading, selected, provider, quota, modelLabel, foot, catalogLine, sessionLine, autoLine, elt('small', '', autoNote), creditsLine, creditsNote)
     byId('settings').append(form)
-    const fields = { model, effort, selected, provider, save, credits, session, fresh, dirty: false }
+    const fields = { model, effort, modelPick, effortPick, catalogNote, reload, quota, auto: autoBox, useList: false,
+      selected, provider, save, credits, session, fresh, dirty: false }
+    autoBox.addEventListener('change', () => mutate({ type: 'auto', seat, enabled: autoBox.checked }))
+    modelPick.addEventListener('change', () => fillEfforts(seat, modelPick.value, effortPick.value))
     seatFields.set(seat, fields)
     credits.addEventListener('change', () => mutate({ type: 'credits', seat, allow: credits.checked }))
     form.addEventListener('input', event => {
-      if (event.target === credits) return
+      if (event.target === credits || event.target === autoBox) return
       fields.dirty = true
       updateButtons()
     })
     form.addEventListener('submit', event => {
       event.preventDefault()
-      if (!model.value.trim() || !effort.value.trim()) return
-      mutate({ type: 'select', seat, model: model.value.trim(), effort: effort.value.trim() }, () => {
+      const choice = chosen(fields)
+      if (!choice.model || !choice.effort) return
+      mutate({ type: 'select', seat, ...choice }, () => {
         fields.dirty = false
       })
     })
   }
+}
+
+function pickList(seat, field, title) {
+  const select = elt('select')
+  select.id = field + '-' + seat
+  select.disabled = true
+  select.setAttribute('aria-label', names[seat] + ' ' + title)
+  return select
+}
+
+function chosen(f) {
+  return f.useList ? { model: f.modelPick.value, effort: f.effortPick.value } : { model: f.model.value.trim(), effort: f.effort.value.trim() }
+}
+
+function option(value, text) {
+  const el = elt('option', '', text)
+  el.value = value
+  return el
+}
+
+// Fill the model list from the catalogue, keeping a saved choice visible even when the catalogue no longer offers it.
+function fillModels(seat, current) {
+  const f = seatFields.get(seat)
+  const items = snapshot?.catalogs?.[seat]?.items ?? []
+  const options = [option('', '选择型号')]
+  if (current?.model && !items.some(item => item.model === current.model)) options.push(option(current.model, current.model + '（已保存，不在当前目录）'))
+  for (const item of items) options.push(option(item.model, item.label === item.model ? item.model : item.label + ' · ' + item.model))
+  f.modelPick.replaceChildren(...options)
+  f.modelPick.value = current?.model ?? ''
+  fillEfforts(seat, f.modelPick.value, current?.effort, true)
+}
+
+function fillEfforts(seat, model, preferred, quiet = false) {
+  const f = seatFields.get(seat)
+  const item = (snapshot?.catalogs?.[seat]?.items ?? []).find(entry => entry.model === model)
+  const saved = snapshot?.selections?.[seat]
+  const efforts = item?.efforts ?? (model && saved?.model === model ? [saved.effort] : [])
+  f.effortPick.replaceChildren(...(efforts.length ? efforts.map(effort => option(effort, effort)) : [option('', '先选型号')]))
+  const pick = [preferred, item?.defaultEffort, 'high', efforts[0]].find(effort => effort && efforts.includes(effort))
+  f.effortPick.value = pick ?? ''
+  if (!quiet) { f.dirty = true; updateButtons() }
+}
+
+async function loadCatalog(seat, refresh = false) {
+  if (!token || !snapshot) return
+  catalogRequested.add(seat)
+  const f = seatFields.get(seat)
+  f.catalogNote.textContent = '正在读取型号目录…'
+  f.reload.disabled = true
+  try {
+    const response = await fetch('/api/room', {
+      method: 'POST', credentials: 'omit', cache: 'no-store', redirect: 'error',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      body: JSON.stringify({ type: 'catalog', seat, refresh, revision: snapshot.revision })
+    })
+    const payload = await readResponse(response)
+    validate(payload)
+    if (!busy) apply(payload, true)
+  } catch (error) {
+    f.catalogNote.textContent = '型号目录：' + (error.message || '读取失败') + '（可手动输入）'
+  } finally { updateButtons() }
+}
+
+function clock(at) {
+  const date = at ? new Date(at) : null
+  return date && !Number.isNaN(date.getTime()) ? date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : ''
+}
+
+function quotaText(seat, data) {
+  const reading = data.quotas?.[seat]
+  if (seat === 'neon' && !reading) return '额度：官方 CLI 不提供读数'
+  if (!reading) return '额度：尚无读数，点名一次后显示'
+  const used = Number(/(\d+)%/.exec(reading.quota)?.[1])
+  const warn = seat === 'codex' && !data.credits?.codex && used >= 85 ? '。到 95% 会在发送前停下，除非开启下方 credits' : ''
+  return '额度：' + reading.quota + (reading.at ? '（' + clock(reading.at) + ' 读取）' : '') + warn
 }
 
 function updateButtons() {
@@ -167,6 +271,8 @@ function updateButtons() {
   byId('start').textContent = single ? '@' + names[recipient] + ' 单席召请' : '@基米氖 开始接力'
   byId('start').disabled = locked || (hasOpenTask && !otherSeat) || blank || (!single && recipient !== 'relay')
   byId('note').disabled = locked || blank
+  const autoSeats = seats.filter(seat => snapshot?.auto?.[seat])
+  byId('note').textContent = autoSeats.length && !hasOpenTask ? '发言 · ' + autoSeats.map(seat => names[seat]).join('、') + ' 可回应' : '发言'
   const canPause = Boolean(task && active.has(task.state))
   byId('pause').hidden = !canPause
   byId('pause').disabled = locked || !canPause
@@ -179,11 +285,15 @@ function updateButtons() {
   for (const [seat, f] of seatFields) {
     f.model.disabled = locked
     f.effort.disabled = locked
+    f.modelPick.disabled = locked
+    f.effortPick.disabled = locked
+    f.auto.disabled = locked
+    f.reload.disabled = !token || !snapshot || f.catalogNote.textContent.startsWith('正在读取')
     f.credits.disabled = locked
     f.fresh.disabled = locked || snapshot?.sessions?.[seat]?.continues !== true
     const saved = snapshot?.selections[seat]
-    f.save.disabled = locked || !f.model.value.trim() || !f.effort.value.trim() ||
-      (saved?.model === f.model.value.trim() && saved?.effort === f.effort.value.trim())
+    const choice = chosen(f)
+    f.save.disabled = locked || !choice.model || !choice.effort || (saved?.model === choice.model && saved?.effort === choice.effort)
   }
 }
 
@@ -235,23 +345,53 @@ function renderInspector(event) {
   target.append(details)
 }
 
+// Replies and what Yan wrote are shown as Markdown; system notes stay plain text.
+function eventBody(event) {
+  if (event.kind === 'artifact' && event.passed) return elt('div', 'event-body passed', '（没有要补充的）')
+  if (['artifact', 'original', 'message'].includes(event.kind)) {
+    const body = elt('div', 'event-body md')
+    body.append(renderMarkdown(document, event.text ?? ''))
+    return body
+  }
+  return elt('div', 'event-body plain', event.text ?? '')
+}
+
+function showLive(data) {
+  const box = byId('live')
+  const live = data.live
+  if (!live) { box.hidden = true; box.replaceChildren(); return }
+  const head = elt('span', 'event-head')
+  head.append(elt('b', '', '正在回复'), elt('span', 'event-role', names[live.seat] ?? live.seat))
+  const body = elt('div', 'event-body md')
+  if (live.text) body.append(renderMarkdown(document, live.text))
+  else body.append(elt('span', 'hint', '等待第一段文字…'))
+  box.replaceChildren(head, body)
+  box.hidden = false
+}
+
 function renderEvents(events) {
   const list = byId('events')
   const last = events.at(-1)
   if (!events.some(event => event.seq === inspectedSeq)) inspectedSeq = last?.seq ?? null
   const rows = document.createDocumentFragment()
   for (const event of events) {
-    const item = elt('li')
+    const item = elt('li', 'event-item')
+    item.dataset.kind = event.kind
+    item.dataset.actor = event.actor ?? ''
     const action = elt('button', 'event')
     action.type = 'button'
     action.dataset.seq = event.seq
     action.dataset.kind = event.kind
     action.setAttribute('aria-pressed', String(inspectedSeq === event.seq))
     const head = elt('span', 'event-head')
-    head.append(elt('span', 'seq', '#' + event.seq), elt('b', '', kinds[event.kind] ?? event.kind),
+    const label = event.kind === 'original' && event.scope === 'round' ? '群聊发言'
+      : event.kind === 'original' && event.scope === 'single' ? '点名 ' + names[event.seat]
+      : event.kind === 'artifact' ? '回复' : kinds[event.kind] ?? event.kind
+    head.append(elt('span', 'seq', '#' + event.seq), elt('b', '', label),
       elt('span', 'event-role', names[event.actor ?? event.seat] ?? event.actor ?? event.seat ?? ''))
-    action.append(head, elt('span', 'event-text', event.text ?? ''))
-    item.append(action)
+    if (event.at) head.append(elt('span', 'event-time', clock(event.at)))
+    action.append(head)
+    item.append(action, eventBody(event))
     rows.append(item)
   }
   list.replaceChildren(rows)
@@ -293,18 +433,32 @@ function apply(data, force = false) {
     f.provider.dataset.code = profile.code ?? ''
     f.selected.textContent = '已保存 · ' + choiceLabel(selection)
     f.credits.checked = data.credits?.[seat] === true
+    f.auto.checked = data.auto?.[seat] === true
+    f.quota.textContent = quotaText(seat, data)
+    f.quota.dataset.warn = String(f.quota.textContent.includes('95%'))
+    const catalog = data.catalogs?.[seat]
+    f.useList = Boolean(catalog?.items?.length)
+    f.modelPick.hidden = f.effortPick.hidden = !f.useList
+    // A hidden field must not be required, or the browser silently refuses to submit the form.
+    f.model.hidden = f.effort.hidden = f.useList
+    f.model.required = f.effort.required = !f.useList
+    f.catalogNote.textContent = catalog?.error ? '型号目录：' + catalog.error + '（可手动输入）'
+      : catalog ? '型号目录：' + catalog.items.length + ' 个，' + clock(catalog.at) + ' 读取' : '正在读取型号目录…'
     f.session.textContent = data.sessions?.[seat]?.continues ? '下次点名：接续上一轮会话，只补发未读发言' : '下次点名：开新会话，附上最近的房间记录'
     rosterLines.get(seat).textContent = roles[seat] + ' · ' + (label ?? '状态未知')
     if (!f.dirty) {
       f.model.value = selection?.model ?? ''
       f.effort.value = selection?.effort ?? ''
+      if (f.useList) fillModels(seat, selection)
     }
+    if (!catalog && !catalogRequested.has(seat)) queueMicrotask(() => loadCatalog(seat))
   }
   showTask(data.task)
   if (changed) renderEvents(data.events)
+  showLive(data)
   clearTimeout(poll)
   if (data.task && active.has(data.task.state) && !document.hidden) {
-    poll = setTimeout(() => refresh(false), 900)
+    poll = setTimeout(() => refresh(false), data.live ? 600 : 900)
   }
 }
 
@@ -405,7 +559,8 @@ byId('pause').addEventListener('click', () => mutate({ type: 'pause' }))
 byId('abort').addEventListener('click', () => mutate({ type: 'abort' }))
 byId('continue').addEventListener('click', () => mutate({ type: 'continue' }))
 byId('events').addEventListener('click', action => {
-  const button = action.target.closest('button[data-seq]')
+  if (action.target.closest('a')) return
+  const button = action.target.closest('li')?.querySelector('button[data-seq]')
   if (!button || !snapshot) return
   inspectedSeq = Number(button.dataset.seq)
   for (const b of byId('events').querySelectorAll('button[data-seq]')) {

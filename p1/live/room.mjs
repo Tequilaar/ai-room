@@ -5,7 +5,15 @@ import { DatabaseSync } from 'node:sqlite'
 
 const seats = ['neon', 'claude', 'codex']
 const bySeat = (value) => Object.fromEntries(seats.map(seat => [seat, value]))
-const followingSeat = task => task.scope === 'single' ? undefined : seats[seats.indexOf(task.seat) + 1]
+// single: one named seat. round: a discussion among the seats that take part on their own, in seat order.
+// Otherwise the three-seat relay.
+const followingSeat = task => task.scope === 'single' ? undefined
+  : task.scope === 'round' ? task.members[task.members.indexOf(task.seat) + 1]
+  : seats[seats.indexOf(task.seat) + 1]
+// In a discussion round a seat may answer only PASS: it has nothing to add.
+export const isPass = text => typeof text === 'string' && /^[\s`*"'“”「」【】（）()]*pass[\s`*"'“”「」【】（）().。!！]*$/i.test(text)
+const validMembers = (members, first) => Array.isArray(members) && members.length > 0 && members[0] === first &&
+  members.every((seat, i) => seats.includes(seat) && (i === 0 || seats.indexOf(members[i - 1]) < seats.indexOf(seat)))
 const active = task => task && !['completed', 'aborted'].includes(task.state)
 const canAskAnotherSeat = (task, seat) => task?.state === 'blocked' && !task.opId && task.seat !== seat
 const textValue = value => typeof value === 'string' && value.trim().length > 0
@@ -68,19 +76,26 @@ function apply(view, event, mode) {
   } else if (kind === 'session') {
     // Marks that this seat's next turn starts a new native session instead of continuing the last one.
     if (!seats.includes(seat) || taskId !== null || opId !== null) throw error('会话记录无效。', 503)
+  } else if (kind === 'auto') {
+    // Per seat: does it take part, unprompted, when Yan says something in the room?
+    if (!seats.includes(seat) || typeof event.enabled !== 'boolean' || taskId !== null) throw error('主动发言设置记录无效。', 503)
+    view.auto[seat] = event.enabled
   } else if (kind === 'credits') {
     // Per seat: may the provider go on with paid credits once the plan's included quota is used up?
     if (!seats.includes(seat) || typeof event.allow !== 'boolean' || taskId !== null) throw error('额度设置记录无效。', 503)
     view.credits[seat] = event.allow
   } else if (kind === 'original') {
     const single = event.scope === 'single'
+    const round = event.scope === 'round'
     const previous = view.task
     const separateAsk = single && canAskAnotherSeat(previous,seat) && event.afterBlockedTask === previous.id
     if ((active(previous) && !separateAsk) || (event.afterBlockedTask && !separateAsk) ||
-        !textValue(taskId) || (single ? !seats.includes(seat) : event.scope !== undefined || seat !== seats[0])) {
+        !textValue(taskId) || (single ? !seats.includes(seat) : round ? !validMembers(event.members, seat)
+          : event.scope !== undefined || seat !== seats[0])) {
       throw error('账本任务顺序无效。', 503)
     }
     view.task = { id: taskId, state: 'ready', seat, opId: null, reason: '', ...(single ? {scope:'single'} : {}),
+      ...(round ? {scope:'round', members:[...event.members]} : {}),
       ...(separateAsk && previous.scope !== 'single' ? {returnTo:previous} : {}) }
   } else {
     if (!active(view.task) || taskId !== view.task.id || seat !== view.task.seat) throw error('账本事件与活跃任务不符。', 503)
@@ -132,6 +147,14 @@ function apply(view, event, mode) {
         else throw error('交接顺序无效。', 503)
         break
       }
+      case 'skipped': {
+        // A seat that cannot take part in a discussion round is passed over; nothing was sent to it.
+        if (task.scope !== 'round' || task.state !== 'ready' || task.opId) throw error('跳过记录无效。', 503)
+        const nextSeat = followingSeat(task)
+        if (nextSeat) task.seat = nextSeat
+        else Object.assign(task, { state: 'completed' })
+        break
+      }
       case 'abort':
         Object.assign(task, { state: 'aborted', reason: event.text }); break
       default: throw error('账本包含不支持的事件。', 503)
@@ -176,12 +199,18 @@ function cancellable(work, signal) {
 export async function openRoom({ directory, providers, mode = 'local' }) {
   if (!['local', 'protocol-fixture'].includes(mode)) throw error('不支持的房间模式。', 400)
   const db = openLedger(directory, mode)
-  let view = { selections: bySeat(null), credits: bySeat(false), events: [], task: null }
+  let view = { selections: bySeat(null), credits: bySeat(false), auto: bySeat(false), events: [], task: null }
   let closing = false
   let fault = false
   let pending = null
   let controller = null
   const lastChecks = new Map()
+  // Not part of the ledger: model catalogues read from the official clients, the text of the reply
+  // that is being generated right now, and the latest quota reading each seat reported.
+  const catalogs = new Map()
+  const catalogLoads = new Map()
+  let live = null
+  const quotas = new Map()
   try {
     for (const row of db.prepare('SELECT seq,body FROM events ORDER BY seq').iterate()) {
       const entry = JSON.parse(row.body)
@@ -189,7 +218,8 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
       apply(view, entry, mode)
       // A later real send supersedes an earlier "stopped before sending" note for that seat.
       if (mode === 'local' && entry.kind === 'dispatch') lastChecks.delete(entry.seat)
-      if (mode === 'local' && entry.kind === 'blocked' && entry.code) {
+      if (entry.kind === 'receipt' && typeof entry.route?.quota === 'string') quotas.set(entry.seat, { quota: entry.route.quota, at: entry.at ?? null })
+      if (mode === 'local' && ['blocked','skipped'].includes(entry.kind) && entry.code) {
         lastChecks.set(entry.seat,{selection:structuredClone(view.selections[entry.seat]),
           report:{...blocked(entry.seat,entry.code,'上次点名：'+entry.text),facts:{lastCheckEvent:entry.event_id}}})
       }
@@ -199,13 +229,14 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
   function revision() { return view.events.length }
   function commit(...changes) {
     const next = { selections: structuredClone(view.selections), credits: structuredClone(view.credits),
-      task: structuredClone(view.task), events: view.events.slice() }
+      auto: structuredClone(view.auto), task: structuredClone(view.task), events: view.events.slice() }
     const batch = []
     for (const change of changes) {
       const seq = next.events.length + 1
       const event = { seq, event_id: 'evt-' + seq, taskId: next.task?.id ?? null,
         seat: next.task?.seat ?? null, opId: next.task?.opId ?? null, ...change }
-      event.actor = ['message','original','selection','credits','resume','abort'].includes(event.kind) ||
+      event.at ??= new Date().toISOString()
+      event.actor = ['message','original','selection','credits','auto','resume','abort'].includes(event.kind) ||
         (event.kind === 'session' && !event.auto) ? 'yan' :
         ['artifact','handoff'].includes(event.kind) ? event.seat : 'system'
       event.task_id = event.taskId
@@ -263,8 +294,8 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
     for (const e of view.events) {
       if (e.seq <= afterSeq || e.taskId === taskId) continue
       if (e.kind === 'message') all.push({ author:'yan', text:e.text })
-      else if (e.kind === 'original') all.push({ author:'yan', to:e.scope === 'single' ? e.seat : 'relay', text:e.text })
-      else if (e.kind === 'artifact' && e.seat !== skipOwnRepliesOf) all.push({ author:e.seat, text:e.text })
+      else if (e.kind === 'original') all.push({ author:'yan', ...(e.scope === 'round' ? {} : { to:e.scope === 'single' ? e.seat : 'relay' }), text:e.text })
+      else if (e.kind === 'artifact' && !e.passed && e.seat !== skipOwnRepliesOf) all.push({ author:e.seat, text:e.text })
     }
     const lines = []
     let size = 0
@@ -289,7 +320,36 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
       return inspected(providers[seat], seat, selection, undefined, state.credits[seat])
     }))
     return { ...state, revision: state.events.length, mode, providers: Object.fromEntries(seats.map((s,i) => [s,reports[i]])),
-      sessions: Object.fromEntries(seats.map(seat => [seat,{ continues: mode === 'local' && Boolean(seatMemory(seat)) }])) }
+      sessions: Object.fromEntries(seats.map(seat => [seat,{ continues: mode === 'local' && Boolean(seatMemory(seat)) }])),
+      catalogs: Object.fromEntries(seats.map(seat => [seat, structuredClone(catalogs.get(seat) ?? null)])),
+      quotas: Object.fromEntries(seats.map(seat => [seat, structuredClone(quotas.get(seat) ?? null)])),
+      live: live && view.task?.opId === live.opId ? { ...live } : null }
+  }
+
+  // Model lists come from the official clients themselves; reading one sends no model request.
+  async function catalog(seat, refresh) {
+    if (!seats.includes(seat)) throw error('请选择席位。',400)
+    const cached = catalogs.get(seat)
+    if (!cached || refresh) {
+      if (!catalogLoads.has(seat)) {
+        catalogLoads.set(seat, (async () => {
+          const provider = providers[seat]
+          let entry
+          try {
+            const items = typeof provider?.catalog === 'function' ? await provider.catalog({}) : null
+            const clean = Array.isArray(items) ? items.slice(0,200).filter(item => textValue(item?.model) && item.model.length <= 128 &&
+              Array.isArray(item.efforts) && item.efforts.length && item.efforts.every(e => textValue(e) && e.length <= 40)).map(item => ({
+                model:item.model, label:textValue(item.label) ? item.label.slice(0,128) : item.model, efforts:item.efforts.slice(0,12),
+                ...(textValue(item.defaultEffort) && item.efforts.includes(item.defaultEffort) ? {defaultEffort:item.defaultEffort} : {}) })) : null
+            entry = clean?.length ? { items:clean, at:new Date().toISOString() }
+              : { error: items === null ? '此席位当前不读取型号目录。' : '型号目录为空或格式无法识别。', at:new Date().toISOString() }
+          } catch { entry = { error:'没有从官方客户端读到型号目录。', at:new Date().toISOString() } }
+          if (!closing) catalogs.set(seat, entry)
+        })().finally(() => catalogLoads.delete(seat)))
+      }
+      await catalogLoads.get(seat)
+    }
+    return snapshot()
   }
 
   async function step(signal) {
@@ -314,7 +374,8 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
     const allowCredits = view.credits[seat] === true
     const memory = mode === 'local' && selection ? seatMemory(seat, selection) : null
     const resumeSessionId = memory?.sessionId ?? null
-    const stop = (text,code) => commit({ kind:'blocked', text, ...(code ? {code} : {}) })
+    const round = view.task.scope === 'round'
+    const stop = (text,code) => commit({ kind: round ? 'skipped' : 'blocked', text: round ? '本轮未参与：' + text : text, ...(code ? {code} : {}) })
     if (!selection && !(mode === 'local' && view.task.scope === 'single' && provider?.probeWithoutSelection)) {
       stop('请为本席位手动选择型号和推理档位。','selection_required'); return
     }
@@ -325,6 +386,7 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
       const {provider:seatName,state,code,reason,facts} = report
       if (state === 'blocked') lastChecks.set(seat,{selection,report:{provider:seatName,state,code,reason,facts}})
       else lastChecks.delete(seat)
+      if (typeof facts?.quota === 'string') quotas.set(seat, { quota:facts.quota, at:new Date().toISOString() })
     }
     if (report.state !== 'ready') { stop(report.reason || '该席位未满足发送条件。', report.code); return }
     if (!selection) { stop('请为本席位手动选择型号和推理档位。','selection_required'); return }
@@ -357,7 +419,8 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
     if (!equalChoice(selection,view.selections[seat]) || allowCredits !== (view.credits[seat] === true)) {
       stop('预检期间选择或额度设置已变更，请核对后继续。'); return
     }
-    const handoffs = events.filter(event => event.kind === 'artifact').map(event => ({
+    // In a round, the earlier seats' replies are what this seat should see; seats that passed said nothing.
+    const handoffs = events.filter(event => event.kind === 'artifact' && !event.passed).map(event => ({
       seat:event.seat, opId:event.opId, nativeSessionId:event.nativeSessionId, text:event.text, eventId:event.event_id,
     }))
     const inputs = [original.event_id, ...handoffs.map(h => h.eventId)]
@@ -367,8 +430,13 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
       ...(resumed ? {resumed} : {}), ...(context?.lines.length ? {contextLines:context.lines.length} : {}),
       ...(boundSession ? {nativeSessionId:boundSession,selectionEvidence:preflightEvidence} : {}) })
     const dispatchId = view.events.at(-1).event_id
-    const result = await cancellable(() => execute({ taskId, opId, text:original.text, handoffs, selection: structuredClone(selection),
-      ...(context ? {context} : {}), signal }), signal)
+    live = { opId, seat, text:'' }
+    const onText = text => { if (live?.opId === opId && typeof text === 'string') live.text = text.slice(-200000) }
+    let result
+    try {
+      result = await cancellable(() => execute({ taskId, opId, text:original.text, handoffs, selection: structuredClone(selection),
+        scope:view.task.scope ?? 'relay', ...(context ? {context} : {}), onText, signal }), signal)
+    } finally { if (live?.opId === opId) live = null }
     signal.throwIfAborted()
     if (result?.taskId !== taskId || result.opId !== opId) {
       interrupt('回执无法关联本任务及原操作。停止交接，禁止补发。'); return
@@ -404,14 +472,17 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
     }
     const output = { opId, selection, selectionEvidence, resultSelectionEvidence, nativeSessionId: result.nativeSessionId }
     const route = routeFacts(result.route)
+    if (typeof route?.quota === 'string') quotas.set(seat, { quota:route.quota, at:new Date().toISOString() })
+    const passed = round && isPass(result.text)
     const artifactId = 'evt-' + (revision()+1)
     const receiptId = 'evt-' + (revision()+2)
     const nextSeat = followingSeat(view.task)
-    commit({ ...output, kind:'artifact', text:result.text, refs:inputs,
+    commit({ ...output, ...(passed ? {passed} : {}), kind:'artifact', text:result.text, refs:inputs,
       attachments:[{id:artifactId + '/text',name:seat+'.txt',text:result.text}] },
       { ...output, ...(route ? {route} : {}), kind:'receipt', text:'已按操作编号与原生会话登记回执；型号与档位的读数来源分别保存。', refs:[dispatchId,artifactId] },
       nextSeat ? { kind:'handoff', opId, toSeat:nextSeat, text:'已把结果交给下一席。', refs:[receiptId], handoff_refs:[artifactId] } :
-        { kind:'complete', opId, text:view.task.scope === 'single' ? '已收到指定席位的回执。' : '三席回执已收齐。', refs:[receiptId], handoff_refs:[artifactId] })
+        { kind:'complete', opId, text:view.task.scope === 'single' ? '已收到指定席位的回执。' : round ? '本轮讨论结束。' : '三席回执已收齐。',
+          refs:[receiptId], handoff_refs:[artifactId] })
   }
 
   function schedule() {
@@ -435,12 +506,21 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
 
   async function dispatch(cmd) {
     if (closing || fault) throw error('房间已停止写入。',503)
+    // Reading a model list changes nothing in the ledger, so it does not depend on the revision.
+    if (cmd?.type === 'catalog') return catalog(cmd.seat, cmd.refresh === true)
     if (!cmd || !Number.isSafeInteger(cmd.revision) || cmd.revision !== revision()) throw error('房间已更新，请刷新读取最新记录。')
     switch (cmd.type) {
       case 'note':
+      {
         if (!textValue(cmd.text)) throw error('请输入群聊原文。',400)
-        commit({kind:'message',taskId:null,seat:null,opId:null,text:cmd.text})
+        // With seats set to take part on their own, a message opens a discussion round among them.
+        const members = seats.filter(seat => view.auto[seat])
+        if (members.length && !active(view.task)) {
+          commit({kind:'original',seat:members[0],opId:null,taskId:randomUUID(),text:cmd.text,scope:'round',members})
+          schedule()
+        } else commit({kind:'message',taskId:null,seat:null,opId:null,text:cmd.text})
         break
+      }
       case 'pause':
         if (!['ready','running'].includes(view.task?.state)) throw error('当前没有可暂停的派发。')
         interrupt(view.task.opId ? '本机已暂停派发，远端取消与原提交结果未确认。禁止补发。' :
@@ -455,6 +535,13 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
       case 'reset':
         if (!seats.includes(cmd.seat)) throw error('请选择要开新会话的席位。',400)
         if (seatMemory(cmd.seat)) commit({ kind:'session', seat:cmd.seat, taskId:null, opId:null, text:'已要求：下次点名这一席时开新会话。' })
+        break
+      case 'auto':
+        if (!seats.includes(cmd.seat) || typeof cmd.enabled !== 'boolean') throw error('请提供有效席位和主动发言设置。',400)
+        if (view.auto[cmd.seat] !== cmd.enabled) {
+          commit({ kind:'auto', seat:cmd.seat, taskId:null, opId:null, enabled:cmd.enabled,
+            text:cmd.enabled ? '已开启：Yan 在房间里发言时，这一席会看到并可主动回应。' : '已关闭：这一席只在被点名或接力时发言。' })
+        }
         break
       case 'credits':
         if (!seats.includes(cmd.seat) || typeof cmd.allow !== 'boolean') throw error('请提供有效席位和额度设置。',400)

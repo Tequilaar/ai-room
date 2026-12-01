@@ -11,6 +11,7 @@ const assets = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/room.js', ['room.js', 'text/javascript; charset=utf-8']],
   ['/room.css', ['room.css', 'text/css; charset=utf-8']],
+  ['/markdown.js', ['markdown.js', 'text/javascript; charset=utf-8']],
 ])
 const headers = {
   'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
@@ -34,6 +35,7 @@ const commands = {
   select: ['type','revision','seat','model','effort'], start: ['type','revision','text'],
   ask: ['type','revision','seat','text'], note: ['type','revision','text'], pause: ['type','revision'],
   continue: ['type','revision'], abort: ['type','revision'], credits: ['type','revision','seat','allow'], reset: ['type','revision','seat'],
+  auto: ['type','revision','seat','enabled'], catalog: ['type','revision','seat','refresh'],
 }
 export function checkCommand(cmd) {
   if (!cmd || Array.isArray(cmd) || !Object.hasOwn(commands, cmd.type) || !Number.isSafeInteger(cmd.revision) || cmd.revision < 0) return false
@@ -41,6 +43,8 @@ export function checkCommand(cmd) {
   if (Object.keys(cmd).length !== allowed.length || !allowed.every(k=>Object.hasOwn(cmd,k))) return false
   if (allowed.includes('seat') && !['neon','claude','codex'].includes(cmd.seat)) return false
   if (cmd.type === 'credits') return typeof cmd.allow === 'boolean'
+  if (cmd.type === 'auto') return typeof cmd.enabled === 'boolean'
+  if (cmd.type === 'catalog') return typeof cmd.refresh === 'boolean'
   if (cmd.type === 'select') return [cmd.model,cmd.effort].every(v=>typeof v==='string' && v.trim().length && v.length<=160 && !/[\x00-\x1f\x7f]/.test(v))
   return !allowed.includes('text') || (typeof cmd.text === 'string' && cmd.text.trim().length > 0 && Buffer.byteLength(cmd.text) <= 48 * 1024)
 }
