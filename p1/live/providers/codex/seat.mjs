@@ -6,19 +6,33 @@ import { spawn } from 'node:child_process'
 import { constants } from 'node:fs'
 import { access, mkdir } from 'node:fs/promises'
 import { userInfo } from 'node:os'
+import { isAbsolute, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { compose } from '../prompt.mjs'
 
 export const defaultBinary = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'
 const seatDirectory = fileURLToPath(new URL('../../state/seats/codex/', import.meta.url))
-const seatNote = '你在 AI Room 群聊里担任 Codex 席位。只用文字回复，不要运行命令、读写文件或调用任何工具。'
-const switchedOff = ['shell_tool', 'unified_exec', 'apps', 'plugins', 'remote_plugin', 'hooks', 'browser_use', 'browser_use_external',
+const seatNotes = {
+  text: '你在 AI Room 群聊里担任 Codex 席位。只用文字回复，不要运行命令、读写文件或调用任何工具。',
+  read: '你在 AI Room 群聊里担任 Codex 席位。你只能在当前工作文件夹里读取文件和运行只读的查看命令，不要修改任何文件，不要访问网络。',
+  write: '你在 AI Room 群聊里担任 Codex 席位。你可以在当前工作文件夹里读取和修改文件、运行必要的命令；不要改动这个文件夹以外的文件，不要访问网络。完成后简要说明你改了什么。',
+}
+// Shell and exec stay off unless the seat may work with files; everything else that reaches beyond the folder stays off.
+const alwaysOff = ['apps', 'plugins', 'remote_plugin', 'hooks', 'browser_use', 'browser_use_external',
   'computer_use', 'in_app_browser', 'image_generation', 'view_image', 'multi_agent', 'memories', 'goals', 'sleep_tool',
   'skill_search', 'tool_suggest', 'fast_mode', 'ultrafast_mode']
-export const launchArguments = Object.freeze([
+export const argumentsFor = (level = 'text') => Object.freeze([
   '-c', 'forced_login_method="chatgpt"', '-c', 'model_provider="openai"', '-c', 'mcp_servers={}', '-c', 'notify=[]',
-  '-c', 'check_for_update_on_startup=false', ...switchedOff.flatMap(name => ['--disable', name]),
+  '-c', 'check_for_update_on_startup=false',
+  ...[...(level === 'text' ? ['shell_tool', 'unified_exec'] : []), ...alwaysOff].flatMap(name => ['--disable', name]),
   'app-server', '--listen', 'stdio://'])
+export const launchArguments = argumentsFor('text')
+// Paths are normalised first, so "folder/../elsewhere" does not count as inside.
+const inside = (path, folder) => {
+  if (typeof path !== 'string' || !isAbsolute(path) || typeof folder !== 'string') return false
+  const target = normalize(path), base = normalize(folder).replace(/\/+$/, '')
+  return target === base || target.startsWith(base + '/')
+}
 export function cleanEnvironment() {
   const account = userInfo()
   return { HOME: account.homedir, USER: account.username, LOGNAME: account.username, PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8' }
@@ -30,6 +44,8 @@ export const validSelection = selection => explicit(selection?.model) && explici
 const subscriptionPlans = ['go', 'plus', 'pro', 'prolite', 'promax']
 const toolItems = ['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'collabAgentToolCall', 'subAgentActivity',
   'webSearch', 'imageView', 'imageGeneration', 'functionCallOutput']
+const allowedItems = level => ({ read: ['commandExecution', 'fileChange'], write: ['commandExecution', 'fileChange'] })[level] ?? []
+const changeVerb = kind => ({ add: '新建', delete: '删除', update: '修改' })[kind?.type] ?? '改动'
 const blocked = (code, reason, facts = {}) => ({ provider: 'codex', state: 'blocked', code, reason, facts })
 
 // Newline-delimited JSON-RPC (without the jsonrpc member) over the child's stdio.
@@ -139,16 +155,17 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
 
   // Called when the seat is addressed. Opens the official app-server, reads the account, the usage
   // window and the model catalogue (no model request), and hands the room authorize() and dispose().
-  async function probe({ selection, signal, allowCredits } = {}) {
+  async function probe({ selection, signal, allowCredits, access = { level: 'text' } } = {}) {
     const report = await inspect({ selection })
     if (report.state !== 'ready') return report
     const credits = allowCredits === true
+    const files = access.level !== 'text' && access.workspace ? { level: access.level, workspace: access.workspace } : { level: 'text' }
     let link
     const stop = (code, reason, facts) => { link?.close(); return blocked(code, reason, facts) }
     try {
       await mkdir(cwd, { recursive: true, mode: 0o700 })
       if (signal?.aborted) return blocked('probe_cancelled', '已中止本机 Codex 检查。')
-      const child = spawnFn(binary, launchArguments, { cwd, shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnvironment() })
+      const child = spawnFn(binary, argumentsFor(files.level), { cwd, shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnvironment() })
       link = connect(child, rpcTimeoutMs)
       signal?.addEventListener('abort', () => link.close(), { once: true })
       await link.call('initialize', { clientInfo: { name: 'ai_room', title: 'AI Room', version: '1' }, capabilities: { experimentalApi: false } })
@@ -175,7 +192,7 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
       if (!efforts.includes(selection.effort)) {
         return stop('codex_effort_unavailable', selection.model + ' 不支持档位 ' + selection.effort + '（可选：' + efforts.join('、') + '），未发送。', facts)
       }
-      return { ...report, facts, authorize: input => authorize(link, plan, before, credits, input), dispose: async () => link.close() }
+      return { ...report, facts, authorize: input => authorize(link, plan, before, credits, files, input), dispose: async () => link.close() }
     } catch {
       return stop(signal?.aborted ? 'probe_cancelled' : 'codex_status_unavailable',
         signal?.aborted ? '已中止本机 Codex 检查。' : '没有从官方 Codex CLI 读到完整的账号状态，未发送。')
@@ -183,10 +200,12 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
   }
 
   // Creates the native thread (still no model request). The CLI must echo the model and effort.
-  async function authorize(link, plan, before, credits, { taskId, opId, selection, scope, resumeSessionId } = {}) {
+  async function authorize(link, plan, before, credits, files, { taskId, opId, selection, scope, resumeSessionId } = {}) {
     if (offline() || !validSelection(selection) || link.closed) return null
-    const session = { model: selection.model, cwd, approvalPolicy: 'never', sandbox: 'read-only',
-      developerInstructions: seatNote, config: { model_reasoning_effort: selection.effort } }
+    // The sandbox is Codex's own: read-only, or writable only inside the room's working folder.
+    const session = { model: selection.model, cwd: files.workspace ?? cwd, approvalPolicy: 'never',
+      sandbox: files.level === 'write' ? 'workspace-write' : 'read-only',
+      developerInstructions: seatNotes[files.level], config: { model_reasoning_effort: selection.effort } }
     let start = null, resumed = false
     if (typeof resumeSessionId === 'string' && resumeSessionId) {
       // Continue the seat's previous thread when the CLI still has it and echoes the same choice; otherwise start anew.
@@ -210,21 +229,24 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
     return {
       provider: 'codex', taskId, opId, model: selection.model, effort: selection.effort, nativeSessionId: threadId,
       selectionEvidence: { model: 'session', effort: 'session' }, resumed,
-      execute: ({ text, handoffs, context, onText, signal }) => {
+      execute: ({ text, handoffs, context, onText, mentions, askedBy, signal }) => {
         const reply = { taskId, opId, nativeSessionId: threadId }
         if (used) return { ...reply, stopped: '同一许可不能发送两次' }
         used = true
-        return runTurn({ link, threadId, selection, prompt: compose({ seat: 'codex', scope, text, handoffs, context, fresh: !resumed }), signal, plan, before, credits, onText }).then(turn => turn.ok
-          ? { ...reply, model: selection.model, effort: selection.effort, text: turn.text, route: turn.route,
+        return runTurn({ link, threadId, selection, prompt: compose({ seat: 'codex', scope, text, handoffs, context, fresh: !resumed, access: files, mentions, askedBy }), signal, plan, before, credits, onText, files })
+          .then(turn => turn.ok
+          ? { ...reply, model: selection.model, effort: selection.effort, text: turn.text, route: turn.route, activity: turn.activity,
             selectionEvidence: { model: 'session', effort: 'session' } }
-          : { ...reply, stopped: turn.reason, route: turn.route })
+          : { ...reply, stopped: turn.reason, route: turn.route, activity: turn.activity })
       },
     }
   }
 
-  function runTurn({ link, threadId, selection, prompt, signal, plan, before, credits, onText }) {
+  function runTurn({ link, threadId, selection, prompt, signal, plan, before, credits, onText, files = { level: 'text' } }) {
     return new Promise(resolve => {
       let turnId = null, answer = null, settled = false, liveItem = null, liveText = ''
+      const activity = []
+      const allowed = allowedItems(files.level)
       const early = []
       const finish = async reason => {
         if (settled) return
@@ -236,7 +258,7 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
         if (!reason) { try { after = limitsOf(await link.call('account/rateLimits/read', {})) } catch {} }
         const route = routeOf(plan, before, after, { useCredits: credits })
         if (!reason && route.creditsBalanceChanged === true && !credits) reason = 'credits 余额在本轮前后发生了变化'
-        resolve(reason ? { ok: false, reason, route } : { ok: true, text: answer, route })
+        resolve(reason ? { ok: false, reason, route, activity } : { ok: true, text: answer, route, activity })
       }
       const cancel = () => finish('本机已取消，远端结果未知')
       const timer = setTimeout(() => finish('等待回复超时，远端结果未知'), turnTimeoutMs)
@@ -254,8 +276,20 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
           return
         }
         if (method === 'error' && !params.willRetry) return finish('官方 CLI 报告本轮出错')
-        if ((method === 'item/started' || method === 'item/completed') && toolItems.includes(params.item?.type)) {
-          return finish('回复过程中出现了工具调用（' + params.item.type + '）')
+        const item = params.item
+        if ((method === 'item/started' || method === 'item/completed') && toolItems.includes(item?.type)) {
+          if (!allowed.includes(item.type)) return finish('回复过程中出现了这一席不允许的工具调用（' + item.type + '）')
+          if (item.type === 'fileChange') {
+            const changes = Array.isArray(item.changes) ? item.changes : []
+            if (changes.some(change => !inside(change?.path, files.workspace))) return finish('Codex 试图改动工作文件夹以外的文件')
+            if (files.level === 'read' && method === 'item/completed' && item.status === 'completed') return finish('只读的席位改动了文件')
+            if (method === 'item/completed') for (const change of changes) {
+              activity.push((changeVerb(change.kind) + ' ' + change.path + (item.status === 'completed' ? '' : '（' + item.status + '）')).slice(0, 300))
+            }
+          } else if (method === 'item/completed') {
+            activity.push(('运行 ' + String(item.command ?? '') + (Number.isInteger(item.exitCode) ? '（退出码 ' + item.exitCode + '）' : '') +
+              (item.status === 'declined' ? '（被拒绝）' : '')).slice(0, 300))
+          }
         }
         if (method === 'item/completed' && params.item?.type === 'agentMessage' && typeof params.item.text === 'string') {
           if (params.item.phase === 'final_answer' || (params.item.phase == null && answer === null)) answer = params.item.text
@@ -269,7 +303,10 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
       if (signal?.aborted) return cancel()
       signal?.addEventListener('abort', cancel, { once: true })
       link.call('turn/start', { threadId, model: selection.model, effort: selection.effort, approvalPolicy: 'never',
-        sandboxPolicy: { type: 'readOnly', networkAccess: false }, input: [{ type: 'text', text: prompt, text_elements: [] }] })
+        sandboxPolicy: files.level === 'write'
+          ? { type: 'workspaceWrite', writableRoots: [files.workspace], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
+          : { type: 'readOnly', networkAccess: false },
+        input: [{ type: 'text', text: prompt, text_elements: [] }] })
         .then(reply => {
           if (typeof reply?.turn?.id !== 'string') return finish('官方 CLI 没有返回轮次编号，远端结果未知')
           turnId = reply.turn.id
@@ -281,7 +318,7 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
   async function catalog({ signal } = {}) {
     if (offline()) return null
     await mkdir(cwd, { recursive: true, mode: 0o700 })
-    const child = spawnFn(binary, launchArguments, { cwd, shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnvironment() })
+    const child = spawnFn(binary, argumentsFor('text'), { cwd, shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnvironment() })
     const link = connect(child, rpcTimeoutMs)
     signal?.addEventListener('abort', () => link.close(), { once: true })
     try {

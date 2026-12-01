@@ -15,6 +15,9 @@
   </header>
   <main class="room">
     <aside class="rail" aria-label="房间席位">
+      <h2>房间</h2>
+      <ul class="room-list" id="room-list"></ul>
+      <form class="new-room" id="new-room"><input id="new-room-name" maxlength="40" placeholder="新房间名称" aria-label="新房间名称" autocomplete="off"><button type="submit" class="quiet small" id="new-room-save">新建</button></form>
       <h2>房间成员</h2>
       <ul class="roster" id="roster"></ul>
       <div class="rail-mode"><span class="eyebrow">运行模式</span><strong id="mode" role="status">读取中</strong></div>
@@ -26,7 +29,8 @@
       <section class="task-panel" aria-label="当前任务">
         <div class="section-head"><h2>当前任务</h2><span class="badge" id="task-status" role="status">读取中</span></div>
         <div id="task-detail"></div><p id="task-reason" hidden></p>
-        <div class="task-actions"><button type="button" class="quiet" id="pause" hidden>暂停派发</button><button type="button" class="quiet" id="continue" hidden>核对后继续</button><button type="button" class="danger" id="abort" hidden>中止任务</button></div>
+        <div class="task-actions"><button type="button" class="quiet" id="pause" hidden>暂停派发</button><button type="button" class="quiet" id="continue" hidden>核对后继续</button><button type="button" class="danger" id="abort" hidden>中止任务</button><button type="button" class="quiet" id="next" hidden>开始排队的下一条</button></div>
+        <ol class="queue" id="queue" aria-label="排队中的请求" hidden></ol>
       </section>
       <section class="thread" aria-labelledby="thread-title">
         <div class="section-head"><h2 id="thread-title">群聊记录</h2><span class="count" id="event-count">—</span></div>
@@ -49,6 +53,13 @@
       </form>
     </section>
     <aside class="inspector" aria-label="设置与事件详情">
+      <section class="room-settings"><h2>房间设置</h2>
+        <form id="workspace-form"><label for="workspace-path">工作文件夹（可读写文件的席位只在这里动手）</label>
+          <input id="workspace-path" autocomplete="off" spellcheck="false">
+          <div class="seat-foot"><small id="workspace-note"></small><span><button type="button" class="quiet small" id="workspace-default">用默认</button> <button type="submit" class="quiet small" id="workspace-save">保存</button></span></div></form>
+        <label class="credits-line"><input type="checkbox" id="mentions" aria-label="允许席位互相点名"><span>允许席位互相点名（每条链最多 3 跳）</span></label>
+        <small class="hint">开：某席回复里单独一行以 @席位 开头时，房间会把那一行转交给对方，并排在队首。</small>
+      </section>
       <section><h2>席位设置</h2><p class="hint">每席沿用上次保存的型号和档位。</p><div id="settings"></div></section>
       <section id="inspection" aria-labelledby="inspection-title"><h2 id="inspection-title">事件详情</h2><div id="inspection-body"><p class="hint">选择一条群聊记录查看原文与交接。</p></div></section>
     </aside>

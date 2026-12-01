@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { constants, closeSync, lstatSync, mkdirSync, openSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { constants, closeSync, lstatSync, mkdirSync, openSync, realpathSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
 const seats = ['neon', 'claude', 'codex']
@@ -12,6 +13,32 @@ const followingSeat = task => task.scope === 'single' ? undefined
   : seats[seats.indexOf(task.seat) + 1]
 // In a discussion round a seat may answer only PASS: it has nothing to add.
 export const isPass = text => typeof text === 'string' && /^[\s`*"'“”「」【】（）()]*pass[\s`*"'“”「」【】（）().。!！]*$/i.test(text)
+// What a seat may do besides answering in text, inside the room's working folder.
+export const accessLevels = Object.freeze(['text', 'read', 'write'])
+const sameAccess = (a, b) => (a?.level ?? 'text') === (b?.level ?? 'text') && (a?.workspace ?? null) === (b?.workspace ?? null)
+const names = { neon: '基米氖', claude: 'Claude', codex: 'Codex' }
+// Seat-to-seat hand-offs: a reply line that starts with @name (outside code) asks that seat next.
+export const mentionLimit = 3
+export function mentionsIn(text, self) {
+  const found = []
+  let fence = false
+  for (const raw of String(text ?? '').split('\n')) {
+    if (/^\s*(```|~~~)/.test(raw)) { fence = !fence; continue }
+    if (fence) continue
+    const line = raw.replace(/^\s*(?:>\s*|[-*+]\s+|\d+[.)]\s+)*/, '').trim()
+    const match = /^[@＠]\s*(基米氖|neon|gemini|claude|codex)(?![A-Za-z0-9_])/i.exec(line)
+    if (!match) continue
+    const word = match[1].toLowerCase()
+    const seat = word === 'claude' ? 'claude' : word === 'codex' ? 'codex' : 'neon'
+    if (seat === self || found.some(item => item.seat === seat)) continue
+    found.push({ seat, line: line.slice(0, 2000) })
+    if (found.length >= 2) break
+  }
+  return found
+}
+const validRequest = request => request && textValue(request.text) && (
+  (request.type === 'ask' && seats.includes(request.seat)) || request.type === 'start' ||
+  (request.type === 'round' && validMembers(request.members, request.members?.[0])))
 const validMembers = (members, first) => Array.isArray(members) && members.length > 0 && members[0] === first &&
   members.every((seat, i) => seats.includes(seat) && (i === 0 || seats.indexOf(members[i - 1]) < seats.indexOf(seat)))
 const active = task => task && !['completed', 'aborted'].includes(task.state)
@@ -80,6 +107,27 @@ function apply(view, event, mode) {
     // Per seat: does it take part, unprompted, when Yan says something in the room?
     if (!seats.includes(seat) || typeof event.enabled !== 'boolean' || taskId !== null) throw error('主动发言设置记录无效。', 503)
     view.auto[seat] = event.enabled
+  } else if (kind === 'access') {
+    if (!seats.includes(seat) || !accessLevels.includes(event.level) || taskId !== null) throw error('席位权限记录无效。', 503)
+    view.access[seat] = event.level
+  } else if (kind === 'workspace') {
+    if (taskId !== null || !textValue(event.path) || !event.path.startsWith('/')) throw error('工作文件夹记录无效。', 503)
+    view.workspace = event.byDefault ? null : event.path
+  } else if (kind === 'mentions') {
+    if (taskId !== null || typeof event.enabled !== 'boolean') throw error('互相点名设置记录无效。', 503)
+    view.mentions = event.enabled
+  } else if (kind === 'notice') {
+    if (taskId !== null || opId !== null) throw error('房间提示记录无效。', 503)
+  } else if (kind === 'queued') {
+    if (taskId !== null || !validRequest(event.request) || !Number.isInteger(event.hop) || event.hop < 0) throw error('排队记录无效。', 503)
+    const entry = { id: event.event_id, request: structuredClone(event.request), hop: event.hop,
+      ...(event.mentionedBy ? { mentionedBy: structuredClone(event.mentionedBy) } : {}) }
+    if (event.front) view.queue.unshift(entry)
+    else view.queue.push(entry)
+  } else if (kind === 'unqueued') {
+    const index = view.queue.findIndex(entry => entry.id === event.queueRef)
+    if (taskId !== null || index < 0) throw error('取消排队的记录无效。', 503)
+    view.queue.splice(index, 1)
   } else if (kind === 'credits') {
     // Per seat: may the provider go on with paid credits once the plan's included quota is used up?
     if (!seats.includes(seat) || typeof event.allow !== 'boolean' || taskId !== null) throw error('额度设置记录无效。', 503)
@@ -88,6 +136,16 @@ function apply(view, event, mode) {
     const single = event.scope === 'single'
     const round = event.scope === 'round'
     const previous = view.task
+    if (event.fromQueue !== undefined) {
+      const index = view.queue.findIndex(entry => entry.id === event.fromQueue)
+      const queued = view.queue[index]
+      const type = single ? 'ask' : round ? 'round' : 'start'
+      if (!queued || queued.request.type !== type || queued.request.text !== event.text || (single && queued.request.seat !== seat)) {
+        throw error('排队任务与开始记录不符。', 503)
+      }
+      view.queue.splice(index, 1)
+    }
+    if (event.hop !== undefined && (!Number.isInteger(event.hop) || event.hop < 0 || event.hop > mentionLimit)) throw error('点名跳数无效。', 503)
     const separateAsk = single && canAskAnotherSeat(previous,seat) && event.afterBlockedTask === previous.id
     if ((active(previous) && !separateAsk) || (event.afterBlockedTask && !separateAsk) ||
         !textValue(taskId) || (single ? !seats.includes(seat) : round ? !validMembers(event.members, seat)
@@ -95,7 +153,8 @@ function apply(view, event, mode) {
       throw error('账本任务顺序无效。', 503)
     }
     view.task = { id: taskId, state: 'ready', seat, opId: null, reason: '', ...(single ? {scope:'single'} : {}),
-      ...(round ? {scope:'round', members:[...event.members]} : {}),
+      ...(round ? {scope:'round', members:[...event.members]} : {}), hop: event.hop ?? 0,
+      ...(event.mentionedBy ? {mentionedBy:{ seat:event.mentionedBy.seat, eventId:event.mentionedBy.eventId }} : {}),
       ...(separateAsk && previous.scope !== 'single' ? {returnTo:previous} : {}) }
   } else {
     if (!active(view.task) || taskId !== view.task.id || seat !== view.task.seat) throw error('账本事件与活跃任务不符。', 503)
@@ -166,12 +225,12 @@ function apply(view, event, mode) {
   view.events.push(event)
 }
 
-async function inspected(provider, seat, selection, signal, allowCredits = false, resumeSessionId = null) {
+async function inspected(provider, seat, selection, signal, allowCredits = false, resumeSessionId = null, access = { level: 'text' }) {
   const check = signal && typeof provider?.probe === 'function' ? provider.probe : provider?.inspect
   if (typeof check !== 'function') return blocked(seat, 'no_provider', '此席位没有已安装的连接器。')
   try {
     const report = await check.call(provider, { selection: structuredClone(selection), signal, allowCredits: allowCredits === true,
-      ...(signal ? { resumeSessionId } : {}) })
+      access: structuredClone(access), ...(signal ? { resumeSessionId } : {}) })
     if (!report || (report.provider && report.provider !== seat) || !['ready', 'blocked'].includes(report.state)) {
       return blocked(seat, 'invalid_inspection', '无法确认此席位的检查结果。')
     }
@@ -199,7 +258,9 @@ function cancellable(work, signal) {
 export async function openRoom({ directory, providers, mode = 'local' }) {
   if (!['local', 'protocol-fixture'].includes(mode)) throw error('不支持的房间模式。', 400)
   const db = openLedger(directory, mode)
-  let view = { selections: bySeat(null), credits: bySeat(false), auto: bySeat(false), events: [], task: null }
+  let view = { selections: bySeat(null), credits: bySeat(false), auto: bySeat(false), access: bySeat('text'),
+    workspace: null, mentions: false, queue: [], events: [], task: null }
+  const defaultWorkspace = join(directory, 'workspace')
   let closing = false
   let fault = false
   let pending = null
@@ -229,16 +290,18 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
   function revision() { return view.events.length }
   function commit(...changes) {
     const next = { selections: structuredClone(view.selections), credits: structuredClone(view.credits),
-      auto: structuredClone(view.auto), task: structuredClone(view.task), events: view.events.slice() }
+      auto: structuredClone(view.auto), access: structuredClone(view.access), workspace: view.workspace, mentions: view.mentions,
+      queue: structuredClone(view.queue), task: structuredClone(view.task), events: view.events.slice() }
     const batch = []
     for (const change of changes) {
       const seq = next.events.length + 1
       const event = { seq, event_id: 'evt-' + seq, taskId: next.task?.id ?? null,
         seat: next.task?.seat ?? null, opId: next.task?.opId ?? null, ...change }
       event.at ??= new Date().toISOString()
-      event.actor = ['message','original','selection','credits','auto','resume','abort'].includes(event.kind) ||
-        (event.kind === 'session' && !event.auto) ? 'yan' :
-        ['artifact','handoff'].includes(event.kind) ? event.seat : 'system'
+      event.actor = ['queued','original'].includes(event.kind) && event.mentionedBy ? event.mentionedBy.seat
+        : ['message','original','selection','credits','auto','access','workspace','mentions','resume','abort','queued'].includes(event.kind) ||
+          (event.kind === 'session' && !event.auto) || (event.kind === 'unqueued' && event.byYan) ? 'yan'
+        : ['artifact','handoff'].includes(event.kind) ? event.seat : 'system'
       event.task_id = event.taskId
       event.idempotency_key = event.opId && ['dispatch','artifact','receipt','handoff','complete'].includes(event.kind)
         ? event.opId + '/' + event.kind : event.event_id
@@ -286,7 +349,13 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
     // A later turn that was sent but never completed leaves an unanswered message in that session. Start clean instead.
     if (view.events.some(e => e.kind === 'dispatch' && e.seat === seat && e.seq > receipt.seq)) return null
     const dispatch = view.events.findLast(e => e.kind === 'dispatch' && e.opId === receipt.opId)
-    return dispatch ? { sessionId: receipt.nativeSessionId, seenThrough: dispatch.seq } : null
+    // A session opened with other file access (or another folder) is not continued.
+    if (!dispatch || !sameAccess(dispatch.access, accessOf(seat))) return null
+    return { sessionId: receipt.nativeSessionId, seenThrough: dispatch.seq }
+  }
+  function accessOf(seat) {
+    const level = view.access[seat] ?? 'text'
+    return level === 'text' ? { level } : { level, workspace: view.workspace ?? defaultWorkspace }
   }
   // What was said in the room outside the current task, as plain lines for a seat that was not addressed.
   function roomLines(taskId, afterSeq, skipOwnRepliesOf) {
@@ -323,7 +392,8 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
       sessions: Object.fromEntries(seats.map(seat => [seat,{ continues: mode === 'local' && Boolean(seatMemory(seat)) }])),
       catalogs: Object.fromEntries(seats.map(seat => [seat, structuredClone(catalogs.get(seat) ?? null)])),
       quotas: Object.fromEntries(seats.map(seat => [seat, structuredClone(quotas.get(seat) ?? null)])),
-      live: live && view.task?.opId === live.opId ? { ...live } : null }
+      live: live && view.task?.opId === live.opId ? { ...live } : null,
+      workspaceInUse: view.workspace ?? defaultWorkspace, workspaceIsDefault: !view.workspace }
   }
 
   // Model lists come from the official clients themselves; reading one sends no model request.
@@ -354,8 +424,8 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
 
   async function step(signal) {
     let dispose
-    async function check(provider, seat, selection, resumeSessionId) {
-      const report = await inspected(provider,seat,selection,mode === 'local' ? signal : undefined,view.credits[seat],resumeSessionId)
+    async function check(provider, seat, selection, resumeSessionId, access) {
+      const report = await inspected(provider,seat,selection,mode === 'local' ? signal : undefined,view.credits[seat],resumeSessionId,access)
       if (report.dispose) {
         if (signal.aborted) await report.dispose()
         else dispose=report.dispose
@@ -373,6 +443,8 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
     const selection = structuredClone(view.selections[seat])
     const allowCredits = view.credits[seat] === true
     const memory = mode === 'local' && selection ? seatMemory(seat, selection) : null
+    const access = accessOf(seat)
+    if (access.workspace === defaultWorkspace) mkdirSync(defaultWorkspace, { recursive: true, mode: 0o700 })
     const resumeSessionId = memory?.sessionId ?? null
     const round = view.task.scope === 'round'
     const stop = (text,code) => commit({ kind: round ? 'skipped' : 'blocked', text: round ? '本轮未参与：' + text : text, ...(code ? {code} : {}) })
@@ -380,7 +452,7 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
       stop('请为本席位手动选择型号和推理档位。','selection_required'); return
     }
     // A user-directed task can open the selected native client. UI polling calls only inspect().
-    const report = await cancellable(() => check(provider,seat,selection,resumeSessionId),signal)
+    const report = await cancellable(() => check(provider,seat,selection,resumeSessionId,access),signal)
     signal.throwIfAborted()
     if (mode === 'local' && provider?.probe) {
       const {provider:seatName,state,code,reason,facts} = report
@@ -403,7 +475,7 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
       // It owns its checked native process: inspect() and browser input cannot grant it.
       const authorize = report.authorize ?? provider.authorize.bind(provider)
       const permit = await cancellable(() => authorize({ taskId, opId, selection: structuredClone(selection),
-        text:original.text,scope:view.task.scope ?? 'relay',allowCredits,resumeSessionId,signal }),signal)
+        text:original.text,scope:view.task.scope ?? 'relay',allowCredits,resumeSessionId,access,signal }),signal)
       signal.throwIfAborted()
       if (permit?.state === 'blocked') { stop(permit.reason || '当前原生会话无法派发。',permit.code); return }
       if (permit?.provider === seat && permit.taskId === taskId && permit.opId === opId &&
@@ -416,7 +488,7 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
       }
     }
     if (!execute) { stop('缺少绑定本次操作、有效选择和同一原生会话的发送许可。'); return }
-    if (!equalChoice(selection,view.selections[seat]) || allowCredits !== (view.credits[seat] === true)) {
+    if (!equalChoice(selection,view.selections[seat]) || allowCredits !== (view.credits[seat] === true) || !sameAccess(access, accessOf(seat))) {
       stop('预检期间选择或额度设置已变更，请核对后继续。'); return
     }
     // In a round, the earlier seats' replies are what this seat should see; seats that passed said nothing.
@@ -428,6 +500,7 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
     const context = mode !== 'local' ? undefined : resumed ? roomLines(taskId, memory.seenThrough, seat) : roomLines(taskId, 0, null)
     commit({ kind:'dispatch', opId, selection, text:'已登记本次派发意图。', refs:inputs, ...(allowCredits ? {allowCredits} : {}),
       ...(resumed ? {resumed} : {}), ...(context?.lines.length ? {contextLines:context.lines.length} : {}),
+      ...(access.level !== 'text' ? {access} : {}),
       ...(boundSession ? {nativeSessionId:boundSession,selectionEvidence:preflightEvidence} : {}) })
     const dispatchId = view.events.at(-1).event_id
     live = { opId, seat, text:'' }
@@ -435,7 +508,9 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
     let result
     try {
       result = await cancellable(() => execute({ taskId, opId, text:original.text, handoffs, selection: structuredClone(selection),
-        scope:view.task.scope ?? 'relay', ...(context ? {context} : {}), onText, signal }), signal)
+        scope:view.task.scope ?? 'relay', ...(context ? {context} : {}), access,
+        mentions: view.mentions && ['single','round'].includes(view.task.scope) && (view.task.hop ?? 0) < mentionLimit,
+        ...(view.task.mentionedBy ? {askedBy:view.task.mentionedBy.seat} : {}), onText, signal }), signal)
     } finally { if (live?.opId === opId) live = null }
     signal.throwIfAborted()
     if (result?.taskId !== taskId || result.opId !== opId) {
@@ -474,10 +549,13 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
     const route = routeFacts(result.route)
     if (typeof route?.quota === 'string') quotas.set(seat, { quota:route.quota, at:new Date().toISOString() })
     const passed = round && isPass(result.text)
+    // What the seat did in its folder: files read or changed, commands run. Plain lines only.
+    const activity = Array.isArray(result.activity) ? result.activity.filter(line => typeof line === 'string' && line.trim())
+      .slice(0, 60).map(line => line.slice(0, 300)) : []
     const artifactId = 'evt-' + (revision()+1)
     const receiptId = 'evt-' + (revision()+2)
     const nextSeat = followingSeat(view.task)
-    commit({ ...output, ...(passed ? {passed} : {}), kind:'artifact', text:result.text, refs:inputs,
+    commit({ ...output, ...(passed ? {passed} : {}), ...(activity.length ? {activity} : {}), kind:'artifact', text:result.text, refs:inputs,
       attachments:[{id:artifactId + '/text',name:seat+'.txt',text:result.text}] },
       { ...output, ...(route ? {route} : {}), kind:'receipt', text:'已按操作编号与原生会话登记回执；型号与档位的读数来源分别保存。', refs:[dispatchId,artifactId] },
       nextSeat ? { kind:'handoff', opId, toSeat:nextSeat, text:'已把结果交给下一席。', refs:[receiptId], handoff_refs:[artifactId] } :
@@ -491,7 +569,13 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
     const {signal} = controller
     pending = (async () => {
       await new Promise(resolve => setImmediate(resolve))
-      while (!closing && !fault && !signal.aborted && view.task?.state === 'ready') await step(signal)
+      for (;;) {
+        while (!closing && !fault && !signal.aborted && view.task?.state === 'ready') await step(signal)
+        if (closing || fault || signal.aborted) break
+        // A finished task may hand work on: seat-to-seat mentions first, then whatever was queued.
+        if (view.task?.state === 'completed') followMentions()
+        if (!startNext()) break
+      }
     })().catch(() => {
       if (closing || fault || signal.aborted) return
       if (view.task?.state === 'running') interrupt()
@@ -500,9 +584,87 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
       pending = null
       controller = null
       if (!closing && !fault && view.task?.state === 'ready') schedule()
+      // A running task that was aborted leaves the queue to go on.
+      else if (!closing && !fault && !active(view.task) && view.queue.length) startNext()
     })
   }
   async function whenIdle() { while (pending) await pending }
+
+  // Requests that arrive while a task runs wait in line. A task that stopped (blocked, or waiting for a
+  // review of an unknown result) is closed by a new request; nothing it already sent is ever resent.
+  function request(req, { hop = 0, mentionedBy } = {}) {
+    if (view.task && ['ready','running'].includes(view.task.state)) {
+      commit({ kind:'queued', taskId:null, seat:null, opId:null, request:req, hop, ...(mentionedBy ? {mentionedBy, front:true} : {}), text:req.text })
+      return
+    }
+    if (active(view.task)) {
+      commit({ kind:'abort', text:'已由新的请求取代。' + (view.task.opId ? '原提交远端结果未确认，不会重发。' : '') })
+    }
+    if (view.queue.length) {
+      commit({ kind:'queued', taskId:null, seat:null, opId:null, request:req, hop, ...(mentionedBy ? {mentionedBy, front:true} : {}), text:req.text })
+      startNext()
+      return
+    }
+    begin(req, { hop, mentionedBy })
+  }
+  function begin(req, { hop = 0, mentionedBy, fromQueue } = {}) {
+    commit({ kind:'original', opId:null, taskId:randomUUID(), text:req.text,
+      seat: req.type === 'ask' ? req.seat : req.type === 'round' ? req.members[0] : seats[0],
+      ...(req.type === 'ask' ? {scope:'single'} : req.type === 'round' ? {scope:'round', members:req.members} : {}),
+      ...(hop ? {hop} : {}), ...(mentionedBy ? {mentionedBy} : {}), ...(fromQueue ? {fromQueue} : {}) })
+    schedule()
+  }
+  function startNext() {
+    if (closing || fault || active(view.task) || !view.queue.length) return false
+    const next = view.queue[0]
+    let req = next.request
+    // A queued discussion goes to the seats that take part when it starts.
+    if (req.type === 'round') {
+      const members = seats.filter(seat => view.auto[seat])
+      if (!members.length) {
+        commit({ kind:'unqueued', taskId:null, seat:null, opId:null, queueRef:next.id, text:'没有主动参与的席位，排队的讨论已取消。' })
+        return startNext()
+      }
+      req = { ...req, members }
+    }
+    begin(req, { hop:next.hop, mentionedBy:next.mentionedBy, fromQueue:next.id })
+    return true
+  }
+  function followMentions() {
+    const task = view.task
+    if (!view.mentions || task.followed || !['single','round'].includes(task.scope)) return
+    task.followed = true
+    const replies = view.events.filter(e => e.taskId === task.id && e.kind === 'artifact' && !e.passed)
+    const asks = []
+    for (const reply of replies) {
+      for (const { seat, line } of mentionsIn(reply.text, reply.seat)) {
+        if (!asks.some(item => item.seat === seat)) asks.push({ seat, line, by: reply })
+      }
+    }
+    if (!asks.length) return
+    const hop = (task.hop ?? 0) + 1
+    if (hop > mentionLimit) {
+      commit({ kind:'notice', taskId:null, seat:null, opId:null, text:'席位之间的互相点名已到 ' + mentionLimit + ' 跳上限，没有继续转交。等 Yan 决定。' })
+      return
+    }
+    // Queued at the front, in the order the replies named them.
+    for (const { seat, line, by } of asks.reverse()) {
+      commit({ kind:'queued', taskId:null, seat:null, opId:null, front:true, hop, mentionedBy:{ seat:by.seat, eventId:by.event_id },
+        request:{ type:'ask', seat, text:names[by.seat] + ' 在房间里点名你：' + line }, text:names[by.seat] + ' 点名 ' + names[seat] })
+    }
+  }
+
+  function checkWorkspace(path) {
+    if (typeof path !== 'string' || !path.trim()) throw error('请提供工作文件夹路径。', 400)
+    let real
+    try { real = realpathSync(resolve(path.trim().replace(/^~(?=$|\/)/, homedir()))) } catch { throw error('找不到这个文件夹。', 400) }
+    if (!statSync(real).isDirectory()) throw error('这不是一个文件夹。', 400)
+    const home = realpathSync(homedir())
+    if (!real.startsWith(home + sep) || real.startsWith(join(home, 'Library') + sep) || real === join(home, 'Library')) {
+      throw error('工作文件夹必须在你的用户目录里（不能是用户目录本身或“资源库”）。', 400)
+    }
+    return real
+  }
 
   async function dispatch(cmd) {
     if (closing || fault) throw error('房间已停止写入。',503)
@@ -514,11 +676,10 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
       {
         if (!textValue(cmd.text)) throw error('请输入群聊原文。',400)
         // With seats set to take part on their own, a message opens a discussion round among them.
+        // While a task runs, the round waits in line; a stopped task is never closed by a plain message.
         const members = seats.filter(seat => view.auto[seat])
-        if (members.length && !active(view.task)) {
-          commit({kind:'original',seat:members[0],opId:null,taskId:randomUUID(),text:cmd.text,scope:'round',members})
-          schedule()
-        } else commit({kind:'message',taskId:null,seat:null,opId:null,text:cmd.text})
+        if (members.length && (!active(view.task) || ['ready','running'].includes(view.task.state))) request({ type:'round', members, text:cmd.text })
+        else commit({kind:'message',taskId:null,seat:null,opId:null,text:cmd.text})
         break
       }
       case 'pause':
@@ -557,10 +718,11 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
         const single = cmd.type === 'ask'
         if (single && !seats.includes(cmd.seat)) throw error('请选择要提问的席位。',400)
         const separateAsk = single && canAskAnotherSeat(view.task,cmd.seat)
-        if (active(view.task) && !separateAsk) throw error('当前已有活跃任务。')
-        commit({kind:'original',seat:single ? cmd.seat : seats[0],opId:null,taskId:randomUUID(),text:cmd.text,
-          ...(single ? {scope:'single'} : {}), ...(separateAsk ? {afterBlockedTask:view.task.id} : {})})
-        schedule()
+        if (separateAsk) {
+          // The relay waits before a seat that could not send; asking another seat runs now and returns to it.
+          commit({kind:'original',seat:cmd.seat,opId:null,taskId:randomUUID(),text:cmd.text,scope:'single',afterBlockedTask:view.task.id})
+          schedule()
+        } else request(single ? { type:'ask', seat:cmd.seat, text:cmd.text } : { type:'start', text:cmd.text })
         break
       }
       case 'continue':
@@ -572,6 +734,39 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
         if (!active(view.task)) throw error('没有可中止的任务。')
         commit({kind:'abort',text:view.task.opId ? '本机停止，原提交远端结果未确认。' : '任务已中止。'})
         controller?.abort()
+        if (!pending) startNext()
+        break
+      case 'next':
+        if (active(view.task) || !view.queue.length) throw error('没有可以开始的排队请求。')
+        startNext()
+        break
+      case 'unqueue': {
+        if (!view.queue.some(entry => entry.id === cmd.id)) throw error('这条请求已不在排队中。')
+        commit({ kind:'unqueued', taskId:null, seat:null, opId:null, queueRef:cmd.id, byYan:true, text:'已取消排队的请求。' })
+        break
+      }
+      case 'access':
+        if (!seats.includes(cmd.seat) || !accessLevels.includes(cmd.level)) throw error('请提供有效席位和权限。',400)
+        if (view.access[cmd.seat] !== cmd.level) {
+          commit({ kind:'access', seat:cmd.seat, taskId:null, opId:null, level:cmd.level,
+            text:{ text:'这一席只回文字。', read:'这一席可以读取工作文件夹里的文件。', write:'这一席可以读取和修改工作文件夹里的文件。' }[cmd.level] })
+          lastChecks.delete(cmd.seat)
+        }
+        break
+      case 'workspace': {
+        const path = cmd.path === '' ? null : checkWorkspace(cmd.path)
+        if ((path ?? null) !== view.workspace) {
+          commit({ kind:'workspace', taskId:null, seat:null, opId:null, path:path ?? defaultWorkspace, ...(path ? {} : {byDefault:true}),
+            text:'工作文件夹：' + (path ?? defaultWorkspace) })
+        }
+        break
+      }
+      case 'mentions':
+        if (typeof cmd.enabled !== 'boolean') throw error('请提供互相点名设置。',400)
+        if (view.mentions !== cmd.enabled) {
+          commit({ kind:'mentions', taskId:null, seat:null, opId:null, enabled:cmd.enabled,
+            text:cmd.enabled ? '已允许席位之间互相点名（每条链最多 ' + mentionLimit + ' 跳）。' : '已关闭席位之间的互相点名。' })
+        }
         break
       default: throw error('不支持的房间操作。',400)
     }

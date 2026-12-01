@@ -1,0 +1,97 @@
+// Several rooms, one open at a time. Each room keeps its own ledger and working folder under the state
+// directory; the list and the room to open next are kept in rooms.json beside them. The first room is the
+// ledger that already sits directly in the state directory.
+import { randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+
+const error = (message, status = 409) => Object.assign(new Error(message), { status, statusCode: status })
+const validName = name => typeof name === 'string' && name.trim().length > 0 && name.trim().length <= 40 && !/[\x00-\x1f\x7f]/.test(name)
+
+function readRegistry(directory) {
+  const file = join(directory, 'rooms.json')
+  if (existsSync(file)) {
+    const data = JSON.parse(readFileSync(file, 'utf8'))
+    if (Array.isArray(data?.rooms) && data.rooms.length && data.rooms.every(room => typeof room?.id === 'string' && typeof room.dir === 'string' &&
+        validName(room.name)) && data.rooms.some(room => room.id === data.current)) return data
+    throw error('房间列表文件无法识别：' + file, 503)
+  }
+  return { current: 'first', rooms: [{ id: 'first', name: '第一个房间', dir: '.', createdAt: new Date().toISOString() }] }
+}
+
+function writeRegistry(directory, data) {
+  mkdirSync(directory, { recursive: true, mode: 0o700 })
+  const file = join(directory, 'rooms.json')
+  writeFileSync(file + '.tmp', JSON.stringify(data, null, 1) + '\n', { mode: 0o600 })
+  renameSync(file + '.tmp', file)
+}
+
+// Settings a new room starts with, copied from the room it was created in. The working folder is not copied.
+async function inherit(from, to) {
+  const state = await from.snapshot()
+  const act = async cmd => to.dispatch({ ...cmd, revision: (await to.snapshot()).revision })
+  for (const seat of ['neon', 'claude', 'codex']) {
+    const choice = state.selections?.[seat]
+    if (choice) await act({ type: 'select', seat, model: choice.model, effort: choice.effort })
+    if (state.credits?.[seat]) await act({ type: 'credits', seat, allow: true })
+    if (state.auto?.[seat]) await act({ type: 'auto', seat, enabled: true })
+    if (state.access?.[seat] && state.access[seat] !== 'text') await act({ type: 'access', seat, level: state.access[seat] })
+  }
+  if (state.mentions) await act({ type: 'mentions', enabled: true })
+}
+
+export async function openRoomSet({ directory, open }) {
+  const registry = readRegistry(directory)
+  const dirOf = entry => resolve(directory, entry.dir)
+  let current = registry.rooms.find(room => room.id === registry.current)
+  let room = await open(dirOf(current))
+  writeRegistry(directory, registry)
+  let changing = false
+
+  const busy = async () => {
+    const task = (await room.snapshot()).task
+    return task && ['ready', 'running'].includes(task.state)
+  }
+  async function change(work) {
+    if (changing) throw error('正在切换房间，请稍候。')
+    if (await busy()) throw error('当前房间有任务在进行，请等它结束或先中止。')
+    changing = true
+    try { return await work() } finally { changing = false }
+  }
+  const list = () => ({ current: current.id, list: registry.rooms.map(({ id, name, createdAt }) => ({ id, name, createdAt })) })
+
+  return {
+    current: () => room,
+    list,
+    async snapshot() { return { ...(await room.snapshot()), roomId: current.id, rooms: list() } },
+    async create(name) {
+      if (!validName(name)) throw error('房间名称需要 1 到 40 个字。', 400)
+      return change(async () => {
+        const id = 'r-' + randomBytes(5).toString('hex')
+        const entry = { id, name: name.trim(), dir: join('rooms', id), createdAt: new Date().toISOString() }
+        const next = await open(dirOf(entry))
+        try { await inherit(room, next) } catch (cause) { await next.close(); throw cause }
+        await room.close()
+        room = next
+        current = entry
+        registry.rooms.push(entry)
+        registry.current = id
+        writeRegistry(directory, registry)
+      })
+    },
+    async switchTo(id) {
+      const entry = registry.rooms.find(item => item.id === id)
+      if (!entry) throw error('找不到这个房间。', 404)
+      if (entry.id === current.id) return
+      return change(async () => {
+        const next = await open(dirOf(entry))
+        await room.close()
+        room = next
+        current = entry
+        registry.current = id
+        writeRegistry(directory, registry)
+      })
+    },
+    close: () => room.close(),
+  }
+}

@@ -19,27 +19,39 @@ function unread(context, fresh) {
   ].join('\n\n')
 }
 
+// What a seat is told about its file access and about handing work to another seat.
+export function accessNote(access) {
+  if (!access || access.level === 'text' || !access.workspace) return null
+  return access.level === 'read'
+    ? '你可以读取工作文件夹 ' + access.workspace + ' 里的文件（只读），不要读取这个文件夹以外的文件，也不要修改任何文件。'
+    : '你可以读取和修改工作文件夹 ' + access.workspace + ' 里的文件。不要读取或改动这个文件夹以外的任何文件，不要访问网络。完成后简要说明你改了哪些文件。'
+}
+export const mentionNote = '如果需要别的席位接手，可以在单独一行的开头写 @基米氖、@Claude 或 @Codex，后面写清楚请对方做什么，房间会把这一行转给对方。不需要时不要点名，也不要点名自己。'
+
 export const passInstruction = '你没有被单独点名。只在你能补充新东西时发言：回答还没人答好的问题、纠正错误、补上别人漏掉的要点，' +
   '或者 Yan 明显在问你。发言要简短，像群聊。如果没有要补充的，只回复 PASS（四个大写字母，不加任何其它内容）。不要为了附和而发言。'
 
-export function compose({ seat, scope, text, handoffs = [], context, fresh = true }) {
+export function compose({ seat, scope, text, handoffs = [], context, fresh = true, access, mentions = false, askedBy }) {
   const earlier = handoffs.map(item => '【' + nameOf(item.seat) + ' 的产物】\n' + item.text).join('\n\n')
   const room = unread(context, fresh)
+  const notes = [accessNote(access), mentions && scope !== 'relay' ? mentionNote : null].filter(Boolean)
   const who = seats[seat] ? '你在 AI Room 群聊房间里，成员有 Yan（使用者）、基米氖、Claude、Codex。你是 ' + seats[seat].name + ' 席。' : null
   if (scope === 'round' && seats[seat]) {
     // A discussion round: Yan spoke to the room, and this seat decides whether it has anything to add.
     return [...(fresh ? [who] : []), ...(room ? [room] : []), 'Yan 刚在房间里说：\n' + text,
       ...(handoffs.length ? ['这一轮里其他席已经回应：\n' + handoffs.map(item => '[' + nameOf(item.seat) + ']: ' + item.text).join('\n')] : []),
-      passInstruction].join('\n\n')
+      ...notes, passInstruction].join('\n\n')
   }
   if (scope !== 'relay' || !seats[seat]) {
-    if (!room) return earlier ? text + '\n\n以下是同一任务里前面席位交来的内容：\n\n' + earlier : text
-    return [...(fresh && who ? [who] : []), room, '现在 Yan 点名你。请回复下面这条：', text,
+    if (!room && !notes.length && !askedBy) return earlier ? text + '\n\n以下是同一任务里前面席位交来的内容：\n\n' + earlier : text
+    return [...(fresh && who ? [who] : []), ...(room ? [room] : []), ...notes,
+      '现在 ' + nameOf(askedBy ?? 'yan') + ' 点名你。请回复下面这条：', text,
       ...(earlier ? ['以下是同一任务里前面席位交来的内容：\n\n' + earlier] : [])].join('\n\n')
   }
   return [
     '这是 AI Room 里的一次三席接力：基米氖整理需求 → Claude 执行 → Codex 验收。',
     '你是其中的 ' + seats[seat].name + ' 席，负责' + seats[seat].part + '。只完成你这一席的部分。',
+    ...notes,
     ...(room ? [room] : []),
     '【任务原文】\n' + text,
     ...(earlier ? ['以下是前面席位交来的内容：\n\n' + earlier] : []),

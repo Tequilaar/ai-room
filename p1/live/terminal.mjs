@@ -2,7 +2,7 @@
 // The same local providers and persisted state are shared with the browser entry.
 import {createInterface} from 'node:readline'
 import {resolve} from 'node:path'
-import {checkCommand,openLocalRoom,stateDirectory} from './host.mjs'
+import {checkCommand,openLocalRooms,stateDirectory} from './host.mjs'
 
 const options=process.argv.slice(2)
 const stdio=options[0]==='--jsonl'
@@ -12,19 +12,22 @@ if(args.length && !(args.length===2 && args[0]==='--directory' && args[1])) {
   process.exit(2)
 }
 const directory=args.length ? resolve(args[1]) : stateDirectory
-const room=await openLocalRoom(directory)
+const rooms=await openLocalRooms(directory)
+const levels={文字:'text',读:'read',写:'write'}
 const print=value=>console.log(JSON.stringify(value))
 function show(state) {
-  console.log('\nAI Room · 本机房间 · 记录版本 '+state.revision)
+  const here=state.rooms?.list.find(item=>item.id===state.rooms.current)
+  console.log('\nAI Room · '+(here?.name ?? '本机房间')+' · 记录版本 '+state.revision+' · 工作文件夹 '+state.workspaceInUse+(state.mentions?' · 允许互相点名':''))
   for(const [seat,report] of Object.entries(state.providers)){
     const c=state.selections[seat]
     console.log(seat, c ? c.model+' / '+c.effort : '未选择', '额度用完后'+(state.credits?.[seat] ? '可用' : '不用')+' credits', state.sessions?.[seat]?.continues ? '接续上一轮会话' : '新会话', state.auto?.[seat] ? '主动参与群聊' : '仅被点名时发言',
-      state.quotas?.[seat]?.quota ?? '', report.state,report.reason)
+      state.quotas?.[seat]?.quota ?? '', {text:'只回文字',read:'可读文件',write:'可读写文件'}[state.access?.[seat] ?? 'text'], report.state,report.reason)
   }
   if(state.task)console.log('当前任务',state.task.state,state.task.seat,state.task.reason||'')
-  console.log('输入：状态｜记录｜选择 <neon|claude|codex> <型号> <档位>｜额度 <neon|claude|codex> <开|关>｜新会话 <neon|claude|codex>｜主动 <neon|claude|codex> <开|关>｜型号 <neon|claude|codex>｜发言 <原文>｜@neon/@claude/@codex <单席任务原文>｜任务 <三席接力原文>｜暂停｜继续｜中止｜退出')
+  if(state.queue?.length)console.log('排队',state.queue.map((q,i)=>(i+1)+'. '+(q.request.type==='ask'?'@'+q.request.seat:q.request.type==='round'?'讨论':'接力')+' '+q.request.text.slice(0,30)).join('  '))
+  console.log('输入：状态｜记录｜选择 <neon|claude|codex> <型号> <档位>｜额度 <neon|claude|codex> <开|关>｜新会话 <neon|claude|codex>｜主动 <neon|claude|codex> <开|关>｜型号 <neon|claude|codex>｜权限 <neon|claude|codex> <文字|读|写>｜文件夹 <路径或 默认>｜互相点名 <开|关>｜取消排队 <序号>｜下一条｜房间｜新房间 <名字>｜切换 <序号>｜发言 <原文>｜@neon/@claude/@codex <单席任务原文>｜任务 <三席接力原文>｜暂停｜继续｜中止｜退出')
 }
-let state=await room.snapshot()
+let state=await rooms.snapshot()
 if(!stdio)show(state)
 const input=createInterface({input:process.stdin,crlfDelay:Infinity})
 try {
@@ -35,7 +38,8 @@ try {
         cmd=JSON.parse(line)
       } else {
         if(line==='退出')break
-        if(line==='记录'){console.log((await room.snapshot()).events.map(e=>'#'+e.seq+' '+e.kind+' '+e.text).join('\n'));continue}
+        if(line==='记录'){console.log((await rooms.snapshot()).events.map(e=>'#'+e.seq+' '+e.kind+' '+e.text).join('\n'));continue}
+        if(line==='房间'){console.log(state.rooms.list.map((r,i)=>(r.id===state.rooms.current?'* ':'  ')+(i+1)+'. '+r.name).join('\n'));continue}
         if(line==='状态')cmd={type:'snapshot'}
         else if(line==='继续')cmd={type:'continue',revision:state.revision}
         else if(line==='暂停')cmd={type:'pause',revision:state.revision}
@@ -45,13 +49,32 @@ try {
         else if(line.startsWith('@')){
           const target=/^@(neon|claude|codex) ([\s\S]+)$/i.exec(line)
           if(target)cmd={type:'ask',seat:target[1].toLowerCase(),text:target[2],revision:state.revision}
+        } else if(line.startsWith('权限 ')){
+          const parts=line.trim().split(/\s+/)
+          if(parts.length===3 && levels[parts[2]])cmd={type:'access',revision:state.revision,seat:parts[1],level:levels[parts[2]]}
+        } else if(line.startsWith('文件夹 ')){
+          const path=line.slice(4).trim()
+          cmd={type:'workspace',revision:state.revision,path:path==='默认'?'':path}
+        } else if(line.startsWith('互相点名 ')){
+          const value=line.slice(5).trim()
+          if(['开','关'].includes(value))cmd={type:'mentions',revision:state.revision,enabled:value==='开'}
+        } else if(line==='下一条'){
+          cmd={type:'next',revision:state.revision}
+        } else if(line.startsWith('取消排队 ')){
+          const entry=state.queue?.[Number(line.slice(5).trim())-1]
+          if(entry)cmd={type:'unqueue',revision:state.revision,id:entry.id}
+        } else if(line.startsWith('新房间 ')){
+          cmd={type:'newroom',revision:state.revision,name:line.slice(4).trim()}
+        } else if(line.startsWith('切换 ')){
+          const entry=state.rooms.list[Number(line.slice(3).trim())-1]
+          if(entry)cmd={type:'openroom',revision:state.revision,id:entry.id}
         } else if(line.startsWith('主动 ')){
           const parts=line.trim().split(/\s+/)
           if(parts.length===3 && ['开','关'].includes(parts[2]))cmd={type:'auto',revision:state.revision,seat:parts[1],enabled:parts[2]==='开'}
         } else if(line.startsWith('型号 ')){
           const parts=line.trim().split(/\s+/)
           if(parts.length===2){
-            const listed=(await room.dispatch({type:'catalog',seat:parts[1],refresh:true,revision:state.revision})).catalogs?.[parts[1]]
+            const listed=(await rooms.current().dispatch({type:'catalog',seat:parts[1],refresh:true,revision:state.revision})).catalogs?.[parts[1]]
             console.log(listed?.items ? listed.items.map(item=>item.model+'  '+item.efforts.join('/')+(item.label!==item.model?'  '+item.label:'')).join('\n') : (listed?.error ?? '没有读到型号目录。'))
             continue
           }
@@ -66,14 +89,16 @@ try {
           if(parts.length===4)cmd={type:'select',revision:state.revision,seat:parts[1],model:parts[2],effort:parts[3]}
         }
       }
-      if(cmd?.type==='snapshot' && Object.keys(cmd).length===1)state=await room.snapshot()
+      if(cmd?.type==='snapshot' && Object.keys(cmd).length===1)state=await rooms.snapshot()
       else if(checkCommand(cmd)){
-        await room.dispatch(cmd)
-        if(stdio)await room.whenIdle()
-        state=await room.snapshot()
+        if(cmd.type==='newroom')await rooms.create(cmd.name)
+        else if(cmd.type==='openroom')await rooms.switchTo(cmd.id)
+        else await rooms.current().dispatch(cmd)
+        if(stdio)await rooms.current().whenIdle()
+        state=await rooms.snapshot()
       } else throw new Error('输入不符合房间命令格式。')
       if(stdio)print(state)
       else show(state)
     } catch(e) { if(stdio)print({error:e.message});else console.error(e.message) }
   }
-} finally { await room.close() }
+} finally { await rooms.close() }

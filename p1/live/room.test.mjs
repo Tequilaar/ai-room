@@ -59,7 +59,7 @@ test('three seats retain pinned choices, original, handoffs, native sessions and
   await restored.close()
   await assert.rejects(openRoom({...opts,mode:'local'}),/模式不一致/)
 })
-test('competing revision, second writer and automatic resume are rejected',async t=>{
+test('competing revision, second writer and automatic resume are rejected; a new request closes a stopped task',async t=>{
   const directory=await temporary(t)
   const opts={directory,mode:'protocol-fixture',providers:fake([])}
   const room=await openRoom(opts)
@@ -69,9 +69,14 @@ test('competing revision, second writer and automatic resume are rejected',async
   assert.equal(outcomes.filter(o=>o.status==='fulfilled').length,1)
   await command(room,{type:'start',text:'draft'})
   await room.whenIdle()
-  assert.equal((await room.snapshot()).task.state,'blocked')
-  await assert.rejects(command(room,{type:'start',text:'second'}),/活跃任务/)
-  const seat=(await room.snapshot()).task.seat
+  const stopped=await room.snapshot()
+  assert.equal(stopped.task.state,'blocked')
+  await command(room,{type:'start',text:'second'}); await room.whenIdle()
+  const replaced=await room.snapshot()
+  assert.notEqual(replaced.task.id,stopped.task.id)
+  assert.match(replaced.events.findLast(e=>e.kind==='abort').text,/^已由新的请求取代。$/)
+  assert.equal(replaced.task.state,'blocked')
+  const seat=replaced.task.seat
   await command(room,{type:'select',seat,...selection(seat)})
   assert.equal((await room.snapshot()).task.state,'blocked')
 })
@@ -729,7 +734,7 @@ test('with seats set to take part, a room message opens a round among them in se
   await command(room,{type:'ask',seat:'neon',text:'单独问你'}); await room.whenIdle()
   assert.deepEqual(seen.at(-1).context,['yan:只是记录','yan:大家怎么看？','claude:我补充一点'])
 })
-test('a seat that cannot take part is passed over in a round without stopping the others, and a message during a task is only recorded',async t=>{
+test('a seat that cannot take part is passed over in a round without stopping the others, and a message during a task waits for its round',async t=>{
   const directory=await temporary(t)
   const {providers,seen}=liveProviders()
   const room=await openRoom({directory,providers})
@@ -745,14 +750,24 @@ test('a seat that cannot take part is passed over in a round without stopping th
   assert.deepEqual(seen.map(s=>s.seat),['claude'])
   assert.equal(state.events.filter(e=>e.kind==='dispatch').length,1)
 
-  let release
+  let release, held=false
   providers.claude.authorize=async ({taskId,opId,selection})=>({provider:'claude',taskId,opId,...selection,nativeSessionId:'x',selectionEvidence:{model:'request',effort:'request'},
-    execute:()=>new Promise(resolve=>{release=()=>resolve({taskId,opId,nativeSessionId:'x',model:selection.model,text:'late',selectionEvidence:{model:'response',effort:'request'}})})})
+    execute:()=>{
+      const reply={taskId,opId,nativeSessionId:'x',model:selection.model,text:'late',selectionEvidence:{model:'response',effort:'request'}}
+      if (held) return reply
+      held=true
+      return new Promise(resolve=>{release=()=>resolve(reply)})
+    }})
   await command(room,{type:'ask',seat:'claude',text:'long one'})
   while(!release) await new Promise(r=>setTimeout(r,5))
   await command(room,{type:'note',text:'while busy'})
-  assert.equal((await room.snapshot()).events.at(-1).kind,'message')
+  const waiting=await room.snapshot()
+  assert.deepEqual([waiting.events.at(-1).kind,waiting.queue.length,waiting.queue[0].request.type],['queued',1,'round'])
   release(); await room.whenIdle()
+  const done=await room.snapshot()
+  const round=done.events.findLast(e=>e.kind==='original')
+  assert.deepEqual([round.scope,round.text,round.fromQueue],['round','while busy',waiting.events.at(-1).event_id])
+  assert.deepEqual([done.task.state,done.queue.length],['completed',0])
 })
 test('the reply being generated is shown live and dropped once the turn ends; quota readings are kept per seat',async t=>{
   const directory=await temporary(t)
@@ -806,4 +821,124 @@ test('PASS is recognised only when it is the whole reply',async()=>{
   const {isPass}=await import('./room.mjs')
   for (const text of ['PASS','pass','  PASS.','**PASS**','`PASS`','“PASS”','PASS。']) assert.equal(isPass(text),true,text)
   for (const text of ['PASS，不过我想补充','I pass the ball','','通过','PASSING']) assert.equal(isPass(text),false,text)
+})
+
+// ---- queue, seat-to-seat mentions, file access ----
+function scripted(replies) {
+  // Each seat answers from its own list in turn; a function answer can hold the turn open.
+  const providers=fake([])
+  const turns=[]
+  for (const seat of seats) {
+    const list=replies[seat] ?? []
+    providers[seat].probe=async()=>({state:'ready',facts:{}})
+    providers[seat].authorize=async ({taskId,opId,selection,access})=>{
+      const session='s-'+seat+'-'+opId
+      return {provider:seat,taskId,opId,...selection,nativeSessionId:session,
+      selectionEvidence:{model:'request',effort:'request'},
+      async execute(input){
+        turns.push({seat,text:input.text,scope:input.scope,mentions:input.mentions,access:input.access ?? access})
+        const answer=list.shift() ?? 'ok from '+seat
+        const text=typeof answer==='function' ? await answer(input) : answer
+        return {taskId,opId,nativeSessionId:session,model:selection.model,text,selectionEvidence:{model:'response',effort:'request'},
+          ...(seat==='claude' ? {activity:['读取 notes.md','修改 plan.md', 42]} : {})}
+      }}}
+  }
+  return {providers,turns}
+}
+test('requests made while a task runs wait in line, can be cancelled, and start in order',async t=>{
+  const directory=await temporary(t)
+  let release
+  const {providers,turns}=scripted({claude:[()=>new Promise(r=>{release=()=>r('first done')})]})
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  await choose(room)
+  await command(room,{type:'ask',seat:'claude',text:'one'})
+  while(!release) await new Promise(r=>setTimeout(r,5))
+  await command(room,{type:'ask',seat:'codex',text:'two'})
+  await command(room,{type:'start',text:'three'})
+  await command(room,{type:'ask',seat:'neon',text:'four'})
+  const waiting=await room.snapshot()
+  assert.deepEqual(waiting.queue.map(q=>[q.request.type,q.request.text]),[['ask','two'],['start','three'],['ask','four']])
+  await command(room,{type:'unqueue',id:waiting.queue[1].id})
+  await assert.rejects(command(room,{type:'unqueue',id:waiting.queue[1].id}),/不在排队中/)
+  release(); await room.whenIdle()
+  const done=await room.snapshot()
+  assert.deepEqual(turns.map(t=>t.seat+':'+t.text),['claude:one','codex:two','neon:four'])
+  assert.deepEqual([done.queue.length,done.task.state],[0,'completed'])
+  assert.equal(done.events.find(e=>e.kind==='unqueued').actor,'yan')
+})
+test('an aborted running task lets the queue go on; after reopening, the queue waits for an explicit start',async t=>{
+  const directory=await temporary(t)
+  const slow=input=>new Promise(r=>input.signal.addEventListener('abort',()=>r('late'),{once:true}))
+  const {providers,turns}=scripted({claude:[slow,slow]})
+  let room=await openRoom({directory,providers})
+  await choose(room)
+  await command(room,{type:'ask',seat:'claude',text:'slow'})
+  while(!turns.length) await new Promise(r=>setTimeout(r,5))
+  await command(room,{type:'ask',seat:'codex',text:'next'})
+  await command(room,{type:'abort'}); await room.whenIdle()
+  assert.deepEqual(turns.map(t=>t.seat),['claude','codex'])
+  await command(room,{type:'ask',seat:'claude',text:'slow again'})
+  while(turns.length<3) await new Promise(r=>setTimeout(r,5))
+  await command(room,{type:'ask',seat:'codex',text:'after reopen'})
+  await room.close()
+  room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  let state=await room.snapshot()
+  assert.deepEqual([state.task.state,state.queue.length],['interrupted_needs_review',1])
+  await assert.rejects(command(room,{type:'next'}),/没有可以开始/)
+  await command(room,{type:'abort'}); await room.whenIdle()
+  state=await room.snapshot()
+  assert.deepEqual([turns.at(-1).text,state.queue.length,state.task.state],['after reopen',0,'completed'])
+})
+test('a reply line that starts with @seat hands work on, only when allowed, never to itself, and at most three hops',async t=>{
+  const directory=await temporary(t)
+  const {providers,turns}=scripted({
+    claude:['plain','我先说完。\n@Codex 请核对字数\n```\n@neon 代码里的不算\n```','@Claude 自己不算\n@基米氖 再看看'],
+    codex:['- @Claude 我核对完了，请你收尾'],
+    neon:['@Codex 第四跳'],
+  })
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  await choose(room)
+  await command(room,{type:'ask',seat:'claude',text:'no mentions yet'}); await room.whenIdle()
+  assert.deepEqual(turns.map(t=>t.seat),['claude'])
+  assert.equal(turns[0].mentions,false)
+  await command(room,{type:'mentions',enabled:true})
+  await command(room,{type:'ask',seat:'claude',text:'go'}); await room.whenIdle()
+  const state=await room.snapshot()
+  assert.deepEqual(turns.map(t=>t.seat),['claude','claude','codex','claude','neon'])
+  assert.deepEqual(turns.slice(1).map(t=>t.mentions),[true,true,true,false])
+  assert.equal(turns[2].text,'Claude 在房间里点名你：@Codex 请核对字数')
+  assert.equal(turns[3].text,'Codex 在房间里点名你：@Claude 我核对完了，请你收尾')
+  const originals=state.events.filter(e=>e.kind==='original').slice(2)
+  assert.deepEqual(originals.map(e=>[e.seat,e.hop,e.actor]),[['codex',1,'claude'],['claude',2,'codex'],['neon',3,'claude']])
+  assert.match(state.events.findLast(e=>e.kind==='notice').text,/3 跳上限/)
+  assert.deepEqual([state.queue.length,state.task.state],[0,'completed'])
+  const {mentionsIn}=await import('./room.mjs')
+  assert.deepEqual(mentionsIn('> @gemini 看一下\n1. @CODEX 也看\n@Claude 第三个', 'claude').map(m=>m.seat),['neon','codex'])
+  assert.deepEqual(mentionsIn('邮件 a@codex.com 不算\n@Codexes 不算', 'neon'),[])
+})
+test('file access is set per seat, handed to the seat with the room folder, recorded, and starts a new session when changed',async t=>{
+  const directory=await temporary(t)
+  const {providers,turns}=scripted({})
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  await choose(room)
+  await assert.rejects(command(room,{type:'access',seat:'claude',level:'root'}),/有效席位和权限/)
+  await command(room,{type:'ask',seat:'claude',text:'plain'}); await room.whenIdle()
+  await command(room,{type:'access',seat:'claude',level:'write'})
+  let state=await room.snapshot()
+  assert.deepEqual([state.access.claude,state.sessions.claude.continues,state.workspaceIsDefault],['write',false,true])
+  await command(room,{type:'ask',seat:'claude',text:'edit'}); await room.whenIdle()
+  state=await room.snapshot()
+  const workspace=join(directory,'workspace')
+  assert.deepEqual(turns.map(t=>t.access),[{level:'text'},{level:'write',workspace}])
+  assert.deepEqual(state.events.findLast(e=>e.kind==='dispatch').access,{level:'write',workspace})
+  assert.deepEqual(state.events.findLast(e=>e.kind==='artifact').activity,['读取 notes.md','修改 plan.md'])
+  assert.equal(state.sessions.claude.continues,true)
+  await assert.rejects(command(room,{type:'workspace',path:'/etc'}),/用户目录里/)
+  await assert.rejects(command(room,{type:'workspace',path:join(directory,'missing')}),/找不到/)
+  await command(room,{type:'workspace',path:''})
+  assert.equal((await room.snapshot()).revision,state.revision)
 })

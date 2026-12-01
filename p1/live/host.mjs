@@ -3,6 +3,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { openRoom } from './room.mjs'
+import { openRoomSet } from './rooms.mjs'
 import { createNeonSeat } from './providers/neon/seat.mjs'
 import * as claude from './providers/claude/index.mjs'
 import { createCodexSeat } from './providers/codex/seat.mjs'
@@ -25,6 +26,17 @@ const neon = createNeonSeat()
 export function openLocalRoom(directory = stateDirectory) {
   return openRoom({ directory, mode: 'local', providers: {neon, claude, codex} })
 }
+// All rooms kept in a state directory; the window and the terminal open the current one.
+export function openLocalRooms(directory = stateDirectory) {
+  return openRoomSet({ directory, open: openLocalRoom })
+}
+// A single already-open room behaves as a set of one (tests and the protocol-fixture mode).
+function asSet(target) {
+  if (typeof target?.current === 'function') return target
+  return { current: () => target, snapshot: () => target.snapshot(), close: () => target.close(),
+    create: async () => { throw Object.assign(new Error('这个入口只有一个房间。'), {status:409}) },
+    switchTo: async () => { throw Object.assign(new Error('这个入口只有一个房间。'), {status:409}) } }
+}
 const failure = (status, error) => ({ status, body: JSON.stringify({error}), type: 'application/json' })
 function permittedToken(value, token) {
   const given = Buffer.from(value ?? '')
@@ -36,7 +48,10 @@ const commands = {
   ask: ['type','revision','seat','text'], note: ['type','revision','text'], pause: ['type','revision'],
   continue: ['type','revision'], abort: ['type','revision'], credits: ['type','revision','seat','allow'], reset: ['type','revision','seat'],
   auto: ['type','revision','seat','enabled'], catalog: ['type','revision','seat','refresh'],
+  access: ['type','revision','seat','level'], workspace: ['type','revision','path'], mentions: ['type','revision','enabled'],
+  next: ['type','revision'], unqueue: ['type','revision','id'], newroom: ['type','revision','name'], openroom: ['type','revision','id'],
 }
+const shortText = (value, max) => typeof value === 'string' && value.length <= max && !/[\x00-\x1f\x7f]/.test(value)
 export function checkCommand(cmd) {
   if (!cmd || Array.isArray(cmd) || !Object.hasOwn(commands, cmd.type) || !Number.isSafeInteger(cmd.revision) || cmd.revision < 0) return false
   const allowed = commands[cmd.type]
@@ -45,12 +60,18 @@ export function checkCommand(cmd) {
   if (cmd.type === 'credits') return typeof cmd.allow === 'boolean'
   if (cmd.type === 'auto') return typeof cmd.enabled === 'boolean'
   if (cmd.type === 'catalog') return typeof cmd.refresh === 'boolean'
+  if (cmd.type === 'mentions') return typeof cmd.enabled === 'boolean'
+  if (cmd.type === 'access') return ['text','read','write'].includes(cmd.level)
+  if (cmd.type === 'workspace') return shortText(cmd.path, 1024)
+  if (cmd.type === 'unqueue' || cmd.type === 'openroom') return shortText(cmd.id, 64) && cmd.id.length > 0
+  if (cmd.type === 'newroom') return shortText(cmd.name, 40) && cmd.name.trim().length > 0
   if (cmd.type === 'select') return [cmd.model,cmd.effort].every(v=>typeof v==='string' && v.trim().length && v.length<=160 && !/[\x00-\x1f\x7f]/.test(v))
   return !allowed.includes('text') || (typeof cmd.text === 'string' && cmd.text.trim().length > 0 && Buffer.byteLength(cmd.text) <= 48 * 1024)
 }
 
 // All browser paths go through this boundary. Only the local host selects the providers and storage.
-export function makeHandler(room, origin, token) {
+export function makeHandler(target, origin, token) {
+  const rooms = asSet(target)
   const authority = new URL(origin).host
   return async function handle({method, path, host, callerOrigin, authorization, contentType, body=''}) {
     if (host !== authority || (callerOrigin != null && callerOrigin !== origin)) return failure(403,'非本房间来源。')
@@ -62,13 +83,16 @@ export function makeHandler(room, origin, token) {
     if (!permittedToken(authorization,token)) return failure(401,'请从本次启动给出的房间地址打开。')
     if (!['GET','POST'].includes(method)) return failure(405,'不支持的操作。')
     try {
-      if (method === 'GET') return {status:200,type:'application/json',body:JSON.stringify(await room.snapshot())}
+      if (method === 'GET') return {status:200,type:'application/json',body:JSON.stringify(await rooms.snapshot())}
       if (callerOrigin !== origin || contentType?.split(';')[0].trim() !== 'application/json') return failure(403,'只接受来自本房间的 JSON。')
       if (Buffer.byteLength(body) > limit) return failure(413,'命令过长。')
       let cmd
       try { cmd=JSON.parse(body) } catch { return failure(400,'JSON 无效。') }
       if (!checkCommand(cmd)) return failure(400,'命令字段无效。')
-      return {status:200,type:'application/json',body:JSON.stringify(await room.dispatch(cmd))}
+      if (cmd.type === 'newroom') await rooms.create(cmd.name)
+      else if (cmd.type === 'openroom') await rooms.switchTo(cmd.id)
+      else await rooms.current().dispatch(cmd)
+      return {status:200,type:'application/json',body:JSON.stringify(await rooms.snapshot())}
     } catch (e) {
       const code=e.status ?? e.statusCode
       return Number.isInteger(code) && code>=400 && code<=599 ? failure(code,e.message) : failure(500,'本地账本操作未确认。请刷新核对，勿重复提交。')
@@ -77,7 +101,7 @@ export function makeHandler(room, origin, token) {
 }
 
 export function serveRoom(directory=stateDirectory) {
-  return listenForRoom(() => openLocalRoom(directory))
+  return listenForRoom(() => openLocalRooms(directory))
 }
 
 // Tests can supply an already-open isolated room; HTTP clients cannot choose this factory.

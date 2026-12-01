@@ -35,7 +35,7 @@ export function createClaudeSeat({ binary = defaultBinary(), spawnFn, cwd = seat
     return ready({ route: '官方 CLI · 本机订阅登录', loginChecked: true, ...login })
   }
 
-  async function authorize({ taskId, opId, selection, allowCredits, scope, resumeSessionId } = {}) {
+  async function authorize({ taskId, opId, selection, allowCredits, scope, resumeSessionId, access = { level: 'text' } } = {}) {
     if (sending() || !validSelection(selection)) return null
     const resumed = typeof resumeSessionId === 'string' && resumeSessionId.length > 0
     const sessionId = resumed ? resumeSessionId : randomUUID()
@@ -43,16 +43,16 @@ export function createClaudeSeat({ binary = defaultBinary(), spawnFn, cwd = seat
     return {
       provider: 'claude', taskId, opId, model: selection.model, effort: selection.effort,
       nativeSessionId: sessionId, selectionEvidence: { model: 'request', effort: 'request' }, resumed,
-      async execute({ text, handoffs, context, onText, signal }) {
+      async execute({ text, handoffs, context, onText, mentions, askedBy, signal }) {
         const reply = { taskId, opId, nativeSessionId: sessionId }
         if (used) return { ...reply, stopped: '同一许可不能发送两次' }
         used = true
         await mkdir(cwd, { recursive: true, mode: 0o700 })
-        const turn = await runTurn({ binary, spawnFn, cwd, selection, sessionId, prompt: compose({ seat: 'claude', scope, text, handoffs, context, fresh: !resumed }), signal,
-          allowOverage: allowCredits === true, resume: resumed, onText })
-        if (!turn.ok) return { ...reply, stopped: turn.reason, route: turn.route, ...(turn.sessionLost ? { sessionLost: true } : {}) }
+        const turn = await runTurn({ binary, spawnFn, cwd, selection, sessionId, prompt: compose({ seat: 'claude', scope, text, handoffs, context, fresh: !resumed, access, mentions, askedBy }), signal,
+          allowOverage: allowCredits === true, resume: resumed, onText, access })
+        if (!turn.ok) return { ...reply, stopped: turn.reason, route: turn.route, activity: turn.activity, ...(turn.sessionLost ? { sessionLost: true } : {}) }
         // The CLI reports the answering model. It does not report the effort, which stays "as requested".
-        return { ...reply, model: selection.model, text: turn.text, route: turn.route,
+        return { ...reply, model: selection.model, text: turn.text, route: turn.route, activity: turn.activity,
           selectionEvidence: { model: 'response', effort: 'request' } }
       },
     }

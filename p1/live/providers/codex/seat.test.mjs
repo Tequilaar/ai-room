@@ -45,6 +45,7 @@ function fakeServer(changes = {}) {
             reply({ thread: { id: message.params.threadId }, model: changes.resumeModel ?? message.params.model,
               reasoningEffort: message.params.config.model_reasoning_effort }); break
           case 'thread/start':
+            log.threadStart = message.params
             reply({ thread: { id: 'thread-1' }, model: changes.threadModel ?? message.params.model,
               reasoningEffort: changes.threadEffort ?? message.params.config.model_reasoning_effort }); break
           case 'turn/start': {
@@ -58,6 +59,7 @@ function fakeServer(changes = {}) {
               if (method === 'server/request') send({ id: 'srv-1', method: params.method, params: base })
               else note(method, { ...base, ...params })
             }
+            for (const item of changes.items ?? []) note('item/completed', { ...base, item })
             note('item/agentMessage/delta', { ...base, itemId: 'm1', delta: '思考' })
             note('item/completed', { ...base, item: { type: 'agentMessage', id: 'm1', phase: 'commentary', text: '思考中' } })
             note('item/agentMessage/delta', { ...base, itemId: 'm2', delta: '收' })
@@ -215,6 +217,38 @@ test('a previous thread is continued when the CLI still has it with the same cho
     assert.equal(server.log.methods.includes('thread/start'), !expected[1])
     await report.dispose()
   }
+})
+
+test('file access turns on shell tools and Codex\'s own sandbox for the folder; changes outside it, or by a read-only seat, void the reply', async t => {
+  const ws = '/Users/someone/room folder'
+  assert.ok(launchArguments.includes('shell_tool'))
+  const run = async (level, items) => {
+    const server = fakeServer({ items })
+    const seat = await seatWith(t, server)
+    const report = await seat.probe({ selection, access: { level, workspace: ws } })
+    const permit = await report.authorize({ taskId: 'T', opId: 'T/codex', selection, scope: 'single' })
+    const out = await permit.execute({ text: '测试', handoffs: [] })
+    await report.dispose()
+    return { out, server }
+  }
+  const command = { type: 'commandExecution', id: 'c1', command: 'cat notes.txt', exitCode: 0, status: 'completed' }
+  const change = path => ({ type: 'fileChange', id: 'f1', status: 'completed', changes: [{ path, kind: { type: 'add' }, diff: '' }] })
+  const ok = await run('write', [command, change(ws + '/reply.txt')])
+  assert.equal(ok.out.text, '收到')
+  assert.deepEqual(ok.out.activity, ['运行 cat notes.txt（退出码 0）', '新建 ' + ws + '/reply.txt'])
+  const spawned = ok.server.log.spawns[0].args
+  assert.ok(!spawned.includes('shell_tool') && spawned.includes('plugins'))
+  assert.deepEqual([ok.server.log.turnInput.sandboxPolicy.type, ok.server.log.turnInput.sandboxPolicy.writableRoots], ['workspaceWrite', [ws]])
+  assert.match(ok.server.log.turnInput.input[0].text, /你可以读取和修改工作文件夹/)
+  const reading = await run('read', [command])
+  assert.equal(reading.out.text, '收到')
+  assert.equal(reading.server.log.turnInput.sandboxPolicy.type, 'readOnly')
+  for (const [level, items, pattern] of [
+    ['write', [change('/Users/someone/elsewhere.txt')], /工作文件夹以外/],
+    ['write', [change(ws + '/../elsewhere.txt')], /工作文件夹以外/],
+    ['read', [change(ws + '/reply.txt')], /只读的席位改动了文件/],
+    ['write', [{ type: 'webSearch', id: 'w1', query: 'x' }], /不允许的工具调用（webSearch）/],
+  ]) assert.match((await run(level, items)).out.stopped, pattern)
 })
 
 test('the offline switch keeps the seat closed', async t => {

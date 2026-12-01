@@ -43,6 +43,11 @@ test('served static entry and API share a strict, same-origin boundary',async()=
     assert.match(listed.catalogs.codex.error,/不读取型号目录/)
     assert.equal(listed.revision,0)
     assert.equal((await handle({...request,path:'/markdown.js',authorization:undefined})).status,200)
+    for (const bad of [{type:'access',revision:0,seat:'codex',level:'root'},{type:'workspace',revision:0,path:'x\ny'},{type:'mentions',revision:0,enabled:'yes'},
+      {type:'unqueue',revision:0,id:''},{type:'newroom',revision:0,name:' '},{type:'openroom',revision:0,id:5},{type:'next',revision:0,extra:1}]) {
+      assert.equal((await handle(post(bad))).status,400,JSON.stringify(bad))
+    }
+    assert.equal((await handle(post({type:'newroom',revision:0,name:'另一个'}))).status,409)
     assert.equal((await handle(post({type:'start',revision:0,text:'x'.repeat(67000)}))).status,413)
     const snapshot=JSON.parse((await handle(request)).body)
     assert.deepEqual(Object.keys(snapshot.providers).sort(),['claude','codex','neon'])
@@ -140,7 +145,7 @@ test('ordinary Chinese terminal commands write a note and direct a task to Claud
     child.stdin.end(['发言 @Claude 仅记原文','选择 claude claude-sonnet-5-5 high','@Claude 合成单席任务','状态','退出'].join('\n')+'\n')
     const [exit]=await done
     assert.equal(exit,0,stderr)
-    assert.match(stdout,/AI Room · 本机房间/)
+    assert.match(stdout,/AI Room · 第一个房间 · 记录版本/)
     const [after]=await runTerminal(directory,[{type:'snapshot'}])
     assert.equal(after.events[0].text,'@Claude 仅记原文')
     assert.equal(after.task.seat,'claude')

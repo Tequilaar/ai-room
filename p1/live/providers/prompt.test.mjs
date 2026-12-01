@@ -19,6 +19,16 @@ test('unread room lines come first; a new session is also told where it is', () 
   assert.match(compose({ seat: 'neon', scope: 'relay', text: '写通知', context, fresh: false }), /只完成你这一席的部分。\n\n以下是房间里在你上次发言之后的记录[\s\S]*【任务原文】\n写通知$/)
 })
 
+test('file access and seat-to-seat mentions are explained; a mention-originated ask says who asked', () => {
+  const asked = compose({ seat: 'codex', scope: 'single', text: 'Claude 在房间里点名你：@Codex 核对', askedBy: 'claude', mentions: true,
+    access: { level: 'read', workspace: '/w' } })
+  assert.match(asked, /你可以读取工作文件夹 \/w 里的文件（只读）/)
+  assert.match(asked, /在单独一行的开头写 @基米氖、@Claude 或 @Codex/)
+  assert.match(asked, /现在 Claude 点名你。请回复下面这条：\n\nClaude 在房间里点名你：@Codex 核对$/)
+  assert.doesNotMatch(compose({ seat: 'neon', scope: 'relay', text: 'x', mentions: true }), /@基米氖、@Claude/)
+  assert.match(compose({ seat: 'neon', scope: 'round', text: 'x', access: { level: 'write', workspace: '/w' } }), /读取和修改工作文件夹 \/w[\s\S]*只回复 PASS/)
+})
+
 test('in a relay each seat is told its own part and receives the earlier work under the original text', () => {
   const first = compose({ seat: 'neon', scope: 'relay', text: '写通知', handoffs: [] })
   assert.match(first, /你是其中的 基米氖 席，负责整理需求/)

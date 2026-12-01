@@ -91,7 +91,9 @@ async function withSurface(server, profile, body) {
             start: ['revision','text','type'], note: ['revision','text','type'], ask: ['revision','seat','text','type'],
             continue: ['revision','type'], pause: ['revision','type'], abort: ['revision','type'],
             catalog: ['refresh','revision','seat','type'], auto: ['enabled','revision','seat','type'],
-            credits: ['allow','revision','seat','type'], reset: ['revision','seat','type']
+            credits: ['allow','revision','seat','type'], reset: ['revision','seat','type'],
+            access: ['level','revision','seat','type'], workspace: ['path','revision','type'], mentions: ['enabled','revision','type'],
+            next: ['revision','type'], unqueue: ['id','revision','type'], newroom: ['name','revision','type'], openroom: ['id','revision','type']
           }[command.type]
           if (!fields || Object.keys(command).sort().join(',') !== fields.join(',') ||
               !Number.isSafeInteger(command.revision)) violations.push('unexpected command fields')
@@ -314,9 +316,78 @@ async function checkRound(directory, profile) {
   })
 }
 
+// Rooms, room settings and file access in the production entry (sending switched off).
+async function checkRooms(directory, profile) {
+  const server = await serveRoom(directory)
+  await withSurface(server,profile,async (page,calls) => {
+    await visit(page,server.entry,'local')
+    await expect(page.locator('#room-title')).toHaveText('第一个房间')
+    await choose(page,'claude')
+    await page.locator('#access-claude').selectOption('write')
+    await expect(page.locator('#events li[data-kind=access]')).toContainText('读取和修改工作文件夹')
+    await page.locator('#mentions').check()
+    await expect(page.locator('#events li[data-kind=mentions]')).toHaveCount(1)
+    await page.locator('#workspace-path').fill('/etc')
+    await page.locator('#workspace-save').click()
+    await expect(page.locator('#notice')).toContainText('用户目录里')
+    await page.locator('#refresh').click()
+    await expect(page.locator('#workspace-note')).toHaveText('当前用的是这个房间的默认文件夹')
+    await page.locator('#new-room-name').fill('日常')
+    await page.locator('#new-room-save').click()
+    await expect(page.locator('#room-title')).toHaveText('日常')
+    await expect(page.locator('#events li')).toHaveCount(3)
+    await expect(page.locator('#access-claude')).toHaveValue('write')
+    await expect(page.locator('#mentions')).toBeChecked()
+    await expect(page.locator('#selected-claude')).toContainText(fixtureSelections.claude.model)
+    await page.locator('#room-list button', { hasText: '第一个房间' }).click()
+    await expect(page.locator('#room-title')).toHaveText('第一个房间')
+    await expect(page.locator('#events li[data-kind=access]')).toHaveCount(1)
+    assert.deepEqual(uiPosts(calls),['select','access','mentions','workspace','newroom','openroom'])
+  })
+}
+
+// Requests made while a seat is replying wait in line and start on their own afterwards.
+async function checkQueue(directory, profile) {
+  const fixture = createRelayFixture()
+  let release
+  const original = fixture.providers.claude.execute
+  fixture.providers.claude.execute = async input => {
+    if (!release) await new Promise(resolve => { release = resolve })
+    return original(input)
+  }
+  const room = await openRoom({ directory, mode: 'protocol-fixture', providers: fixture.providers })
+  const server = await serveBrowserRoom(room)
+  await withSurface(server,profile,async (page,calls) => {
+    await visit(page,server.entry,'protocol-fixture')
+    await chooseAll(page)
+    await page.locator('#recipient').selectOption('claude')
+    await page.locator('#task-text').fill('第一条')
+    await page.locator('#start').click()
+    await expect(page.locator('#task-status')).toHaveAttribute('data-state','running')
+    await page.locator('#recipient').selectOption('codex')
+    await page.locator('#task-text').fill('第二条')
+    await expect(page.locator('#start')).toHaveText('排队：@Codex 单席召请')
+    await page.locator('#start').click()
+    await expect(page.locator('#queue li')).toHaveCount(1)
+    await page.locator('#recipient').selectOption('neon')
+    await page.locator('#task-text').fill('第三条')
+    await page.locator('#start').click()
+    await expect(page.locator('#queue li')).toHaveCount(2)
+    await page.locator('#queue li').last().getByRole('button',{name:'取消'}).click()
+    await expect(page.locator('#queue li')).toHaveCount(1)
+    release()
+    await expect(page.locator('#task-status')).toHaveAttribute('data-state','completed')
+    await expect(page.locator('#queue')).toBeHidden()
+    await room.whenIdle()
+    assert.deepEqual(fixture.trace.map(record => record.seat),['claude','codex'])
+    await expect(page.locator('#events li[data-kind=original] .event-head b').last()).toHaveText('开始排队的请求')
+    assert.deepEqual(uiPosts(calls),['select','select','select','ask','ask','ask','unqueue'])
+  })
+}
+
 const root = await mkdtemp(join(tmpdir(),'airoom-browser-check-'))
 try {
-  for (const [label,check] of [['local',checkLocal],['relay',checkRelay],['reopen',checkReopen],['pause',checkPause],['single-seat',checkSingleSeat],['round',checkRound]]) {
+  for (const [label,check] of [['local',checkLocal],['relay',checkRelay],['reopen',checkReopen],['pause',checkPause],['single-seat',checkSingleSeat],['round',checkRound],['rooms',checkRooms],['queue',checkQueue]]) {
     const directory = join(root,label)
     await mkdir(directory)
     await check(directory,join(root,'profile-' + label))

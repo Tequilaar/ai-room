@@ -11,7 +11,8 @@ const states = {
 }
 const kinds = {
   original: '任务原文', note: '发言', message: '发言', select: '席位选择', selection: '席位选择',
-  credits: '额度设置', auto: '主动发言设置', skipped: '本轮未参与', session: '会话', dispatch: '派发', intent: '派发意图', receipt: '回执', artifact: '产物', handoff: '交接',
+  credits: '额度设置', auto: '主动发言设置', skipped: '本轮未参与', session: '会话', dispatch: '派发',
+  queued: '排队', unqueued: '取消排队', notice: '房间提示', access: '权限设置', workspace: '工作文件夹', mentions: '互相点名设置', intent: '派发意图', receipt: '回执', artifact: '产物', handoff: '交接',
   blocked: '已阻断', interrupted: '中断', recovered: '恢复核对', resume: '核对后继续', pause: '暂停派发', abort: '中止',
   complete: '完成', completed: '完成', decision: '决定', task_started: '任务开始'
 }
@@ -29,6 +30,7 @@ const creditNotes = {
 }
 const autoNote = '开：你在房间里发言时，这一席会看到并决定回应或略过。每次发言最多多用这一席一次额度。'
 const catalogRequested = new Set()
+const accessLabels = { text: '只回文字', read: '可读工作文件夹', write: '可读写工作文件夹' }
 const seatFields = new Map()
 const rosterLines = new Map()
 let snapshot = null
@@ -151,6 +153,14 @@ function initSeats() {
     fresh.setAttribute('aria-label', '让' + names[seat] + '下次开新会话')
     fresh.addEventListener('click', () => mutate({ type: 'reset', seat }))
     sessionLine.append(session, fresh)
+    const accessLabel = elt('label', '', '能做什么')
+    const accessPick = elt('select')
+    accessPick.id = 'access-' + seat
+    accessPick.disabled = true
+    accessPick.setAttribute('aria-label', names[seat] + ' 能做什么')
+    accessPick.append(...Object.entries(accessLabels).map(([value, text]) => option(value, text)))
+    accessPick.addEventListener('change', () => mutate({ type: 'access', seat, level: accessPick.value }))
+    accessLabel.append(accessPick)
     const autoLine = elt('label', 'credits-line')
     const autoBox = elt('input')
     autoBox.type = 'checkbox'
@@ -158,9 +168,9 @@ function initSeats() {
     autoBox.disabled = true
     autoBox.setAttribute('aria-label', names[seat] + ' 群聊发言时主动参与')
     autoLine.append(autoBox, elt('span', '', '群聊发言时主动参与'))
-    form.append(heading, selected, provider, quota, modelLabel, foot, catalogLine, sessionLine, autoLine, elt('small', '', autoNote), creditsLine, creditsNote)
+    form.append(heading, selected, provider, quota, modelLabel, foot, catalogLine, accessLabel, sessionLine, autoLine, elt('small', '', autoNote), creditsLine, creditsNote)
     byId('settings').append(form)
-    const fields = { model, effort, modelPick, effortPick, catalogNote, reload, quota, auto: autoBox, useList: false,
+    const fields = { model, effort, modelPick, effortPick, catalogNote, reload, quota, auto: autoBox, access: accessPick, useList: false,
       selected, provider, save, credits, session, fresh, dirty: false }
     autoBox.addEventListener('change', () => mutate({ type: 'auto', seat, enabled: autoBox.checked }))
     modelPick.addEventListener('change', () => fillEfforts(seat, modelPick.value, effortPick.value))
@@ -265,14 +275,22 @@ function updateButtons() {
   const blank = !byId('task-text').value.trim()
   const recipient = byId('recipient').value
   const single = seats.includes(recipient)
-  const waitingBeforeSend = task?.state === 'blocked' && !task.opId
-  const otherSeat = waitingBeforeSend && single && recipient !== task.seat
-  byId('recipient').disabled = locked || (hasOpenTask && !waitingBeforeSend)
-  byId('start').textContent = single ? '@' + names[recipient] + ' 单席召请' : '@基米氖 开始接力'
-  byId('start').disabled = locked || (hasOpenTask && !otherSeat) || blank || (!single && recipient !== 'relay')
+  const working = Boolean(task && active.has(task.state))
+  const halted = hasOpenTask && !working
+  byId('recipient').disabled = locked
+  // While a task runs, a new request waits in line; a stopped task is closed by the new request.
+  const target = single ? '@' + names[recipient] + ' 单席召请' : '@基米氖 开始接力'
+  byId('start').textContent = working ? '排队：' + target : halted && !(task.state === 'blocked' && !task.opId && single && recipient !== task.seat)
+    ? target + '（取代当前任务）' : target
+  byId('start').disabled = locked || blank || (!single && recipient !== 'relay')
   byId('note').disabled = locked || blank
   const autoSeats = seats.filter(seat => snapshot?.auto?.[seat])
-  byId('note').textContent = autoSeats.length && !hasOpenTask ? '发言 · ' + autoSeats.map(seat => names[seat]).join('、') + ' 可回应' : '发言'
+  byId('note').textContent = !autoSeats.length || halted ? '发言' : (working ? '发言（讨论排队）· ' : '发言 · ') + autoSeats.map(seat => names[seat]).join('、') + ' 可回应'
+  byId('next').hidden = hasOpenTask || !snapshot?.queue?.length
+  byId('next').disabled = locked
+  byId('new-room-save').disabled = locked || working || !byId('new-room-name').value.trim()
+  for (const button of byId('room-list').querySelectorAll('button')) button.disabled = locked || working || button.getAttribute('aria-current') === 'true'
+  byId('workspace-path').disabled = byId('workspace-save').disabled = byId('workspace-default').disabled = byId('mentions').disabled = locked
   const canPause = Boolean(task && active.has(task.state))
   byId('pause').hidden = !canPause
   byId('pause').disabled = locked || !canPause
@@ -288,6 +306,7 @@ function updateButtons() {
     f.modelPick.disabled = locked
     f.effortPick.disabled = locked
     f.auto.disabled = locked
+    f.access.disabled = locked
     f.reload.disabled = !token || !snapshot || f.catalogNote.textContent.startsWith('正在读取')
     f.credits.disabled = locked
     f.fresh.disabled = locked || snapshot?.sessions?.[seat]?.continues !== true
@@ -348,12 +367,58 @@ function renderInspector(event) {
 // Replies and what Yan wrote are shown as Markdown; system notes stay plain text.
 function eventBody(event) {
   if (event.kind === 'artifact' && event.passed) return elt('div', 'event-body passed', '（没有要补充的）')
-  if (['artifact', 'original', 'message'].includes(event.kind)) {
+  if (event.kind === 'original' && event.fromQueue) {
+    const source = snapshot?.events.find(e => e.event_id === event.fromQueue)
+    return elt('div', 'event-body plain', '见 #' + (source?.seq ?? '?') + (event.scope === 'round' ? '，开始一轮讨论。' : '。'))
+  }
+  if (['artifact', 'original', 'message', 'queued'].includes(event.kind)) {
     const body = elt('div', 'event-body md')
-    body.append(renderMarkdown(document, event.text ?? ''))
+    body.append(renderMarkdown(document, event.kind === 'queued' ? event.request?.text ?? event.text : event.text ?? ''))
+    // What the seat did in the room's folder: files read or changed, commands run.
+    if (event.kind === 'artifact' && event.activity?.length) {
+      const panel = elt('details', 'activity')
+      panel.append(elt('summary', '', '动手记录（' + event.activity.length + ' 项）'))
+      const list = elt('ul')
+      for (const line of event.activity) list.append(elt('li', '', line))
+      panel.append(list)
+      body.append(panel)
+    }
     return body
   }
   return elt('div', 'event-body plain', event.text ?? '')
+}
+
+function showRooms(data) {
+  const list = byId('room-list')
+  const rooms = data.rooms?.list ?? []
+  list.closest('aside').querySelector('h2').hidden = list.hidden = byId('new-room').hidden = !rooms.length
+  list.replaceChildren(...rooms.map(room => {
+    const item = elt('li')
+    const button = elt('button', 'room-button', room.name)
+    button.type = 'button'
+    button.setAttribute('aria-current', String(room.id === data.rooms.current))
+    button.addEventListener('click', () => mutate({ type: 'openroom', id: room.id }))
+    item.append(button)
+    return item
+  }))
+  const here = rooms.find(room => room.id === data.rooms?.current)
+  byId('room-title').textContent = here ? here.name : '四席协作房间'
+}
+
+function showQueue(data) {
+  const queue = data.queue ?? []
+  const list = byId('queue')
+  list.hidden = !queue.length
+  list.replaceChildren(...queue.map((entry, i) => {
+    const item = elt('li')
+    const who = entry.request.type === 'ask' ? '@' + names[entry.request.seat] : entry.request.type === 'round' ? '讨论' : '三席接力'
+    const from = entry.mentionedBy ? '（' + names[entry.mentionedBy.seat] + ' 点名）' : ''
+    const cancel = elt('button', 'quiet small', '取消')
+    cancel.type = 'button'
+    cancel.addEventListener('click', () => mutate({ type: 'unqueue', id: entry.id }))
+    item.append(elt('span', '', (i + 1) + '. ' + who + from + '：' + entry.request.text.slice(0, 80)), cancel)
+    return item
+  }))
 }
 
 function showLive(data) {
@@ -384,8 +449,11 @@ function renderEvents(events) {
     action.dataset.kind = event.kind
     action.setAttribute('aria-pressed', String(inspectedSeq === event.seq))
     const head = elt('span', 'event-head')
-    const label = event.kind === 'original' && event.scope === 'round' ? '群聊发言'
+    const label = event.kind === 'original' && event.fromQueue ? '开始排队的请求'
+      : event.kind === 'original' && event.scope === 'round' ? '群聊发言'
+      : event.kind === 'original' && event.mentionedBy ? names[event.mentionedBy.seat] + ' 点名 ' + names[event.seat]
       : event.kind === 'original' && event.scope === 'single' ? '点名 ' + names[event.seat]
+      : event.kind === 'queued' ? '排队' + (event.request?.type === 'ask' ? ' · @' + names[event.request.seat] : event.request?.type === 'round' ? ' · 讨论' : ' · 接力')
       : event.kind === 'artifact' ? '回复' : kinds[event.kind] ?? event.kind
     head.append(elt('span', 'seq', '#' + event.seq), elt('b', '', label),
       elt('span', 'event-role', names[event.actor ?? event.seat] ?? event.actor ?? event.seat ?? ''))
@@ -413,6 +481,13 @@ function validate(data) {
 
 function apply(data, force = false) {
   validate(data)
+  // Another room was opened: its record and revision start over.
+  if (snapshot && data.roomId !== snapshot.roomId) {
+    snapshot = null
+    inspectedSeq = null
+    for (const f of seatFields.values()) f.dirty = false
+    byId('workspace-path').dataset.dirty = ''
+  }
   if (snapshot && data.revision < snapshot.revision) return
   const changed = !snapshot || snapshot.revision !== data.revision || force
   snapshot = data
@@ -434,6 +509,7 @@ function apply(data, force = false) {
     f.selected.textContent = '已保存 · ' + choiceLabel(selection)
     f.credits.checked = data.credits?.[seat] === true
     f.auto.checked = data.auto?.[seat] === true
+    f.access.value = data.access?.[seat] ?? 'text'
     f.quota.textContent = quotaText(seat, data)
     f.quota.dataset.warn = String(f.quota.textContent.includes('95%'))
     const catalog = data.catalogs?.[seat]
@@ -456,6 +532,12 @@ function apply(data, force = false) {
   showTask(data.task)
   if (changed) renderEvents(data.events)
   showLive(data)
+  showRooms(data)
+  showQueue(data)
+  byId('mentions').checked = data.mentions === true
+  const path = byId('workspace-path')
+  if (!path.dataset.dirty) path.value = data.workspaceInUse ?? ''
+  byId('workspace-note').textContent = data.workspaceIsDefault ? '当前用的是这个房间的默认文件夹' : '当前用的是你指定的文件夹'
   clearTimeout(poll)
   if (data.task && active.has(data.task.state) && !document.hidden) {
     poll = setTimeout(() => refresh(false), data.live ? 600 : 900)
@@ -556,6 +638,20 @@ byId('start-form').addEventListener('submit', event => {
 })
 byId('start').addEventListener('click', () => postText('start'))
 byId('pause').addEventListener('click', () => mutate({ type: 'pause' }))
+byId('next').addEventListener('click', () => mutate({ type: 'next' }))
+byId('new-room-name').addEventListener('input', updateButtons)
+byId('new-room').addEventListener('submit', event => {
+  event.preventDefault()
+  const name = byId('new-room-name').value.trim()
+  if (name) mutate({ type: 'newroom', name }, () => { byId('new-room-name').value = '' })
+})
+byId('mentions').addEventListener('change', () => mutate({ type: 'mentions', enabled: byId('mentions').checked }))
+byId('workspace-path').addEventListener('input', () => { byId('workspace-path').dataset.dirty = '1' })
+byId('workspace-form').addEventListener('submit', event => {
+  event.preventDefault()
+  mutate({ type: 'workspace', path: byId('workspace-path').value.trim() }, () => { byId('workspace-path').dataset.dirty = '' })
+})
+byId('workspace-default').addEventListener('click', () => mutate({ type: 'workspace', path: '' }, () => { byId('workspace-path').dataset.dirty = '' }))
 byId('abort').addEventListener('click', () => mutate({ type: 'abort' }))
 byId('continue').addEventListener('click', () => mutate({ type: 'continue' }))
 byId('events').addEventListener('click', action => {

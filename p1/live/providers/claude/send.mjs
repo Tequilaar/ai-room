@@ -13,7 +13,18 @@ export const validSelection = selection => fullModelId(selection?.model) && effo
 
 export const defaultBinary = () => join(userInfo().homedir, '.local', 'bin', 'claude')
 const isolation = Object.freeze(['--safe-mode', '--setting-sources', ''])
-const seatNote = '你在 AI Room 群聊里担任 Claude 席位。这里没有工具，只用文字回复。'
+const seatNotes = {
+  text: '你在 AI Room 群聊里担任 Claude 席位。这里没有工具，只用文字回复。',
+  read: '你在 AI Room 群聊里担任 Claude 席位。你只能读取房间工作文件夹里的文件，回复用文字。',
+  write: '你在 AI Room 群聊里担任 Claude 席位。你可以读取和修改房间工作文件夹里的文件，回复用文字说明你做了什么。',
+}
+// Tools per access level. File permissions are scoped to the room's working folder by the CLI's own rules.
+export const toolsFor = level => ({ read: ['Read', 'Glob', 'Grep'], write: ['Read', 'Glob', 'Grep', 'Edit', 'Write'] })[level] ?? []
+export function permissionSettings(access) {
+  const scope = '/' + access.workspace.replace(/\/+$/, '') + '/**'
+  const allow = ['Read(' + scope + ')', ...(access.level === 'write' ? ['Edit(' + scope + ')'] : [])]
+  return JSON.stringify({ permissions: { defaultMode: 'dontAsk', allow } })
+}
 
 export function cleanEnvironment() {
   const account = userInfo()
@@ -21,10 +32,12 @@ export function cleanEnvironment() {
     PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8', DISABLE_AUTOUPDATER: '1' }
 }
 
-export function turnArguments({ selection, sessionId, resume = false }) {
+export function turnArguments({ selection, sessionId, resume = false, access = { level: 'text' } }) {
+  const files = access.level !== 'text' && access.workspace
   return ['--print', '--verbose', '--output-format', 'stream-json', '--include-partial-messages', ...isolation,
-    '--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
-    '--append-system-prompt', seatNote,
+    '--tools', files ? toolsFor(access.level).join(',') : '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
+    ...(files ? ['--add-dir', access.workspace, '--permission-mode', 'dontAsk', '--settings', permissionSettings(access)] : []),
+    '--append-system-prompt', seatNotes[files ? access.level : 'text'],
     '--model', selection.model, '--effort', selection.effort, resume ? '--resume' : '--session-id', sessionId]
 }
 export const statusArguments = Object.freeze([...isolation, 'auth', 'status', '--json'])
@@ -62,8 +75,15 @@ export function quotaLine(windows) {
   return parts.length ? parts.join('，') : null
 }
 
-export function createTurnReader({ sessionId, model, allowOverage = false, onText }) {
+const describe = (name, input) => {
+  const target = input?.file_path ?? input?.notebook_path ?? input?.path ?? input?.pattern ?? ''
+  const verb = { Read: '读取', Glob: '查找', Grep: '搜索', Edit: '修改', Write: '写入' }[name] ?? name
+  return (verb + ' ' + String(target)).trim().slice(0, 300)
+}
+
+export function createTurnReader({ sessionId, model, allowOverage = false, onText, tools = [] }) {
   let partial = ''
+  const activity = []
   let stopped = null
   let sessionLost = false
   let initialised = false
@@ -80,8 +100,9 @@ export function createTurnReader({ sessionId, model, allowOverage = false, onTex
       route.apiKeySource = typeof frame.apiKeySource === 'string' ? frame.apiKeySource : null
       if (frame.model !== model) return stop('发送进程启动时的型号与手选不符（' + String(frame.model) + '）')
       if (route.apiKeySource !== 'none') return stop('发送进程报告了 API key 来源，不是订阅登录')
-      if (!Array.isArray(frame.tools) || frame.tools.length || !Array.isArray(frame.mcp_servers) || frame.mcp_servers.length) {
-        return stop('发送进程带有工具或 MCP 服务器')
+      const offered = Array.isArray(frame.tools) ? [...frame.tools].sort().join(',') : null
+      if (offered !== [...tools].sort().join(',') || !Array.isArray(frame.mcp_servers) || frame.mcp_servers.length) {
+        return stop('发送进程的工具或 MCP 服务器与这一席的权限不符')
       }
       initialised = true
     } else if (frame.type === 'system' && /refusal|fallback/.test(String(frame.subtype))) {
@@ -97,6 +118,7 @@ export function createTurnReader({ sessionId, model, allowOverage = false, onTex
     } else if (frame.type === 'stream_event') {
       // Partial text of the reply while it is generated. Only the final, checked reply is ever kept.
       const event = frame.event
+      if (!frame.parent_tool_use_id && event?.type === 'message_start' && partial) partial += '\n\n'
       if (!frame.parent_tool_use_id && event?.type === 'content_block_delta' && event.delta?.type === 'text_delta' &&
           typeof event.delta.text === 'string') {
         partial += event.delta.text
@@ -106,10 +128,11 @@ export function createTurnReader({ sessionId, model, allowOverage = false, onTex
       const message = frame.message
       if (frame.parent_tool_use_id) return stop('收到子任务的回复')
       if (message?.model !== model) return stop('应答型号与手选不符（' + String(message?.model) + '）')
-      if (!Array.isArray(message.content) ||
-          !message.content.every(block => ['text', 'thinking', 'redacted_thinking'].includes(block?.type))) {
-        return stop('回复里出现了工具调用或未知内容')
+      if (!Array.isArray(message.content) || !message.content.every(block => ['text', 'thinking', 'redacted_thinking'].includes(block?.type) ||
+          (block?.type === 'tool_use' && tools.includes(block.name)))) {
+        return stop('回复里出现了这一席不允许的工具调用或未知内容')
       }
+      for (const block of message.content) if (block.type === 'tool_use') activity.push(describe(block.name, block.input))
       replied = true
     } else if (frame.type === 'result') {
       if (result) return stop('收到多个终态')
@@ -119,7 +142,11 @@ export function createTurnReader({ sessionId, model, allowOverage = false, onTex
         return stop('官方 CLI 找不到要接续的会话')
       }
       if (frame.subtype !== 'success' || frame.is_error !== false) return stop('官方 CLI 报告本轮未成功')
-      if (frame.num_turns !== 1) return stop('本轮不止一次模型调用')
+      // Without tools a turn is one model call; with file tools each tool result adds one.
+      if (!tools.length && frame.num_turns !== 1) return stop('本轮不止一次模型调用')
+      for (const denial of Array.isArray(frame.permission_denials) ? frame.permission_denials : []) {
+        activity.push(('被拒绝：' + describe(denial?.tool_name, denial?.tool_input)).slice(0, 300))
+      }
       const used = Object.entries(frame.modelUsage ?? {})
       if (!used.length || used.some(([name]) => name !== model)) return stop('用量记录里出现了手选之外的型号')
       route.provider = used.every(([, usage]) => usage?.provider === 'firstParty') ? 'firstParty' : 'other'
@@ -135,8 +162,8 @@ export function createTurnReader({ sessionId, model, allowOverage = false, onTex
   function finish() {
     if (!stopped && !initialised) stop('没有收到发送进程的启动回执')
     if (!stopped && (!replied || result === null)) stop('没有收到完整的回复和终态')
-    return stopped ? { ok: false, reason: stopped, route: { ...route }, ...(sessionLost ? { sessionLost } : {}) }
-      : { ok: true, text: result, route: { ...route } }
+    return stopped ? { ok: false, reason: stopped, route: { ...route }, activity: [...activity], ...(sessionLost ? { sessionLost } : {}) }
+      : { ok: true, text: result, route: { ...route }, activity: [...activity] }
   }
   return { push, finish, get stopped() { return stopped } }
 }
@@ -178,9 +205,10 @@ export function readLogin({ binary = defaultBinary(), spawnFn = spawn, signal, t
 
 // Sends one prompt and resolves with { ok, text | reason, route }. Never rejects and never retries.
 export function runTurn({ binary = defaultBinary(), spawnFn = spawn, cwd, selection, sessionId, prompt,
-  signal, allowOverage = false, resume = false, onText, timeoutMs = 10 * 60 * 1000 }) {
+  signal, allowOverage = false, resume = false, onText, access = { level: 'text' }, timeoutMs = 10 * 60 * 1000 }) {
   return new Promise(resolve => {
-    const reader = createTurnReader({ sessionId, model: selection.model, allowOverage, onText })
+    const tools = access.level !== 'text' && access.workspace ? toolsFor(access.level) : []
+    const reader = createTurnReader({ sessionId, model: selection.model, allowOverage, onText, tools })
     let child, settled = false, ended = null
     const done = () => {
       if (settled) return
@@ -190,14 +218,14 @@ export function runTurn({ binary = defaultBinary(), spawnFn = spawn, cwd, select
       if (child) endChild(child)
       const mismatch = reader.stopped
       const outcome = reader.finish()
-      resolve(ended ? { ok: false, reason: mismatch ?? ended, route: outcome.route } : resume ? outcome : { ...outcome, sessionLost: undefined })
+      resolve(ended ? { ok: false, reason: mismatch ?? ended, route: outcome.route, activity: outcome.activity } : resume ? outcome : { ...outcome, sessionLost: undefined })
     }
     const cancel = () => { ended = '本机已取消，远端结果未知'; done() }
     const timer = setTimeout(() => { ended = '等待回复超时，远端结果未知'; done() }, timeoutMs)
     if (signal?.aborted) return cancel()
     signal?.addEventListener('abort', cancel, { once: true })
     try {
-      child = spawnFn(binary, turnArguments({ selection, sessionId, resume }),
+      child = spawnFn(binary, turnArguments({ selection, sessionId, resume, access }),
         { cwd, shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnvironment() })
     } catch { ended = '无法启动官方 Claude CLI'; return done() }
     child.stdout.setEncoding('utf8')

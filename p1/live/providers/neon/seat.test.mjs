@@ -89,7 +89,7 @@ test('inspect starts nothing; probe waits for the start-up report and writes no 
   assert.equal((await seat.inspect({ selection })).state, 'ready')
   assert.equal(double.log.spawns.length, 0)
   const report = await seat.probe({ selection })
-  assert.deepEqual(report.facts, { loginChecked: true, model: 'gemini-4-neon-high', permissionMode: 'request-review', useCredits: false, resumed: false })
+  assert.deepEqual(report.facts, { loginChecked: true, model: 'gemini-4-neon-high', permissionMode: 'request-review', useCredits: false, resumed: false, access: 'text' })
   assert.equal(double.log.inputs.length, 0)
   assert.ok(Array.isArray(JSON.parse(await readFile(join(cwd, '.agents', 'plugins.json'), 'utf8')).exclude))
   assert.equal(double.log.spawns[0].options.env.GEMINI_API_KEY, undefined)
@@ -189,6 +189,37 @@ test('reply text is passed on while it is generated', async t => {
   await permit.execute({ text: '测试', handoffs: [], onText: text => seen.push(text) })
   await report.dispose()
   assert.deepEqual(seen, ['收', '收到', '收到\n'])
+})
+
+test('with file access the folder is added, edits are accepted only at the write level, and every tool path is checked', async t => {
+  const ws = '/Users/someone/room folder'
+  const args = launchArguments({ selection, access: { level: 'write', workspace: ws } })
+  assert.equal(args[args.indexOf('--add-dir') + 1], ws)
+  assert.equal(args[args.indexOf('--mode') + 1], 'accept-edits')
+  assert.ok(!launchArguments({ selection, access: { level: 'read', workspace: ws } }).includes('--mode'))
+  assert.ok(!launchArguments({ selection }).includes('--add-dir'))
+  const tool = (name, path, state = 'DONE') => ({ step_index: 2, state, step_type: 'tool', tool_name: name,
+    tool_info: JSON.stringify({ name, parameters: { Path: path } }) })
+  const run = async (level, steps, result) => {
+    const double = fakeAgy({ steps, result })
+    const { seat } = await seatWith(t, double)
+    const report = await seat.probe({ selection, access: { level, workspace: ws } })
+    const permit = await report.authorize({ taskId: 'T', opId: 'T/neon', selection, scope: 'single' })
+    const out = await permit.execute({ text: '测试', handoffs: [] })
+    await report.dispose()
+    return { out, double }
+  }
+  const ok = await run('write', [tool('read_file', ws + '/notes.txt', 'ACTIVE'), tool('read_file', ws + '/notes.txt'), tool('write_file', ws + '/reply.txt')],
+    { denied_actions: ['run_command ls'] })
+  assert.equal(ok.out.text, '收到')
+  assert.deepEqual(ok.out.activity, ['读取 ' + ws + '/notes.txt', '写入 ' + ws + '/reply.txt', '被拒绝：run_command ls'])
+  assert.match(ok.double.log.inputs[0].message.content[0].text, /你可以读取和修改工作文件夹 \/Users\/someone\/room folder 里的文件/)
+  for (const [level, steps, pattern] of [
+    ['write', [tool('read_file', '/Users/someone/other/secret.txt', 'ACTIVE')], /工作文件夹以外/],
+    ['read', [tool('write_file', ws + '/x.txt', 'ACTIVE')], /不允许的工具调用（write_file）/],
+    ['write', [tool('search_web', ws, 'ACTIVE')], /不允许的工具调用（search_web）/],
+    ['write', [tool('read_file', ws + '/../escape.txt', 'ACTIVE')], /工作文件夹以外/],
+  ]) assert.match((await run(level, steps)).out.stopped, pattern)
 })
 
 test('the offline switch keeps the seat closed', async t => {

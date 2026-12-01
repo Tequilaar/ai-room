@@ -6,7 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createClaudeSeat } from './index.mjs'
-import { cleanEnvironment, createTurnReader, statusArguments, turnArguments, validSelection } from './send.mjs'
+import { cleanEnvironment, createTurnReader, permissionSettings, statusArguments, turnArguments, validSelection } from './send.mjs'
 
 // Synthetic frames in the shape the official CLI 2.1.317 printed for one real turn. No real IDs.
 const model = 'claude-sonnet-5-5'
@@ -211,6 +211,40 @@ test('a previous session is continued with --resume, and a missing one is report
   assert.equal(lost.sessionLost, true)
   const fresh = await (await other.authorize({ taskId: 'T', opId: 'T/claude', selection })).execute({ text: 'x', handoffs: [] })
   assert.equal(fresh.sessionLost, undefined)
+})
+
+test('file access gives the file tools and scopes reading and editing to the room folder with the CLI\'s own rules', () => {
+  const ws = '/Users/someone/room folder'
+  const write = turnArguments({ selection, sessionId: 'S', access: { level: 'write', workspace: ws } })
+  assert.equal(write[write.indexOf('--tools') + 1], 'Read,Glob,Grep,Edit,Write')
+  assert.equal(write[write.indexOf('--add-dir') + 1], ws)
+  assert.equal(write[write.indexOf('--permission-mode') + 1], 'dontAsk')
+  assert.deepEqual(JSON.parse(write[write.indexOf('--settings') + 1]), JSON.parse(permissionSettings({ level: 'write', workspace: ws })))
+  assert.deepEqual(JSON.parse(permissionSettings({ level: 'read', workspace: ws + '/' })).permissions,
+    { defaultMode: 'dontAsk', allow: ['Read(//Users/someone/room folder/**)'] })
+  assert.deepEqual(JSON.parse(permissionSettings({ level: 'write', workspace: ws })).permissions.allow,
+    ['Read(//Users/someone/room folder/**)', 'Edit(//Users/someone/room folder/**)'])
+  const text = turnArguments({ selection, sessionId: 'S' })
+  assert.equal(text[text.indexOf('--tools') + 1], '')
+  assert.ok(!text.includes('--add-dir') && !text.includes('--settings'))
+})
+
+test('a turn with file tools may take several model calls; tool use and refusals are recorded', () => {
+  const reader = createTurnReader({ sessionId: 'S', model, tools: ['Read', 'Glob', 'Grep'] })
+  reader.push({ type: 'system', subtype: 'init', session_id: 'S', model, apiKeySource: 'none', tools: ['Grep', 'Read', 'Glob'], mcp_servers: [] })
+  reader.push({ type: 'assistant', session_id: 'S', parent_tool_use_id: null, message: { model, content: [{ type: 'tool_use', name: 'Read', input: { file_path: '/w/notes.txt' } }] } })
+  reader.push({ type: 'user', session_id: 'S', parent_tool_use_id: null, message: { content: [{ type: 'tool_result' }] } })
+  reader.push({ type: 'assistant', session_id: 'S', parent_tool_use_id: null, message: { model, content: [{ type: 'text', text: '口令是 42' }] } })
+  reader.push({ type: 'result', subtype: 'success', is_error: false, session_id: 'S', num_turns: 3, result: '口令是 42',
+    modelUsage: { [model]: { provider: 'firstParty' } }, permission_denials: [{ tool_name: 'Read', tool_input: { file_path: '/etc/hosts' } }] })
+  assert.deepEqual(reader.finish(), { ok: true, text: '口令是 42', route: reader.finish().route, activity: ['读取 /w/notes.txt', '被拒绝：读取 /etc/hosts'] })
+  const strict = createTurnReader({ sessionId: 'S', model, tools: ['Read'] })
+  strict.push({ type: 'system', subtype: 'init', session_id: 'S', model, apiKeySource: 'none', tools: ['Read', 'Bash'], mcp_servers: [] })
+  assert.match(strict.stopped, /工具或 MCP 服务器与这一席的权限不符/)
+  const tool = createTurnReader({ sessionId: 'S', model, tools: ['Read'] })
+  tool.push({ type: 'system', subtype: 'init', session_id: 'S', model, apiKeySource: 'none', tools: ['Read'], mcp_servers: [] })
+  tool.push({ type: 'assistant', session_id: 'S', parent_tool_use_id: null, message: { model, content: [{ type: 'tool_use', name: 'Write', input: {} }] } })
+  assert.match(tool.stopped, /不允许的工具调用/)
 })
 
 test('a wrong start-up report ends the child before the reply; silence and cancellation stay unknown', async t => {

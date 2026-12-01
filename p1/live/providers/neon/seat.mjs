@@ -7,7 +7,7 @@ import { execFile, spawn } from 'node:child_process'
 import { constants } from 'node:fs'
 import { access, mkdir, readdir, writeFile } from 'node:fs/promises'
 import { userInfo } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { compose } from '../prompt.mjs'
 
@@ -21,15 +21,37 @@ export function cleanEnvironment() {
   const account = userInfo()
   return { HOME: account.homedir, USER: account.username, LOGNAME: account.username, PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8' }
 }
-export const launchArguments = ({ selection, useCredits = false, conversationId }) => ['--input-format', 'stream-json', '--output-format', 'stream-json',
+// With file access the room's folder is added to agy's workspace; edits are accepted only at the write level.
+export const launchArguments = ({ selection, useCredits = false, conversationId, access = { level: 'text' } }) => ['--input-format', 'stream-json', '--output-format', 'stream-json',
   '--model', selection.model, '--effort', selection.effort, '--sandbox', '--disable-slash-commands',
   ...(conversationId ? ['--conversation', conversationId] : []),
+  ...(access.level !== 'text' && access.workspace ? ['--add-dir', access.workspace, ...(access.level === 'write' ? ['--mode', 'accept-edits'] : [])] : []),
   '--settings', JSON.stringify({ useG1Credits: useCredits === true })]
 export const userMessage = text => JSON.stringify({ event: 'user', message: { role: 'user', content: [{ type: 'text', text }] } }) + '\n'
 
 const blocked = (code, reason, facts = {}) => ({ provider: 'neon', state: 'blocked', code, reason, facts })
 // system_message is the zero-length note agy inserts after the user's message when it continues a conversation.
 const plainSteps = ['user_input', 'agent_response', 'finish', 'system_message']
+// agy reports each tool as a step of type "tool". Only file tools are let through, and only inside the room's folder.
+const readTools = ['read_file', 'view_file', 'view_file_outline', 'list_dir', 'list_directory', 'find_by_name', 'grep_search', 'search_files']
+const writeTools = ['write_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'edit_file', 'create_file']
+const toolsFor = level => level === 'read' ? readTools : level === 'write' ? [...readTools, ...writeTools] : []
+const verbFor = name => writeTools.includes(name) ? '写入' : name === 'read_file' || name === 'view_file' || name === 'view_file_outline' ? '读取' : '查看'
+function toolPaths(info) {
+  let parsed
+  try { parsed = JSON.parse(info) } catch { return null }
+  const paths = []
+  for (const [key, value] of Object.entries(parsed?.parameters ?? {})) {
+    if (typeof value === 'string' && /path|file|dir|directory|uri/i.test(key)) paths.push(value.replace(/^file:\/\//, ''))
+  }
+  return paths
+}
+// Paths are normalised first, so "folder/../elsewhere" does not count as inside.
+const within = (path, folder) => {
+  if (!isAbsolute(path)) return false
+  const target = normalize(path), base = normalize(folder).replace(/\/+$/, '')
+  return target === base || target.startsWith(base + '/')
+}
 
 // Global plugins can add rules and MCP tools to every agy session. Leave them out of this seat's
 // workspace by name; their contents are never read.
@@ -90,14 +112,15 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
   }
 
   // Called when the seat is addressed. Starts agy and waits for its start-up report; no message is written yet.
-  async function probe({ selection, signal, allowCredits, resumeSessionId } = {}) {
+  async function probe({ selection, signal, allowCredits, resumeSessionId, access = { level: 'text' } } = {}) {
     const report = await inspect({ selection })
     if (report.state !== 'ready') return report
     const credits = allowCredits === true
+    const files = access.level !== 'text' && access.workspace ? { level: access.level, workspace: access.workspace } : { level: 'text' }
     let link
     // Starts agy and waits for its start-up report. Nothing has been written to it at this point.
     const start = async conversation => {
-      const child = spawnFn(binary, launchArguments({ selection, useCredits: credits, conversationId: conversation }),
+      const child = spawnFn(binary, launchArguments({ selection, useCredits: credits, conversationId: conversation, access: files }),
         { cwd, shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnvironment() })
       link = open(child)
       signal?.addEventListener('abort', () => link.close(), { once: true })
@@ -130,40 +153,43 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
           signal?.aborted ? '已中止本机基米氖检查。' : '官方 agy 没有给出启动回执（可能未登录，或型号、档位不被接受），未发送。')
       }
       const facts = { loginChecked: true, model: typeof init.init?.model === 'string' ? init.init.model : null,
-        permissionMode: typeof init.init?.permission_mode === 'string' ? init.init.permission_mode : null, useCredits: credits, resumed }
+        permissionMode: typeof init.init?.permission_mode === 'string' ? init.init.permission_mode : null, useCredits: credits, resumed,
+        access: files.level }
       if (facts.model !== selection.model) {
         link.close()
         return blocked('neon_selection_mismatch', '官方 agy 启动的型号是 ' + String(facts.model) + '，与手选不符，未发送。', facts)
       }
       return { ...report, facts, dispose: async () => link.close(),
-        authorize: input => authorize(link, conversationId, facts, input) }
+        authorize: input => authorize(link, conversationId, facts, files, input) }
     } catch {
       link?.close()
       return blocked('neon_start_failed', '没有能启动官方 agy，未发送。')
     }
   }
 
-  async function authorize(link, conversationId, facts, { taskId, opId, selection, scope } = {}) {
+  async function authorize(link, conversationId, facts, files, { taskId, opId, selection, scope } = {}) {
     if (offline() || !validSelection(selection) || link.closed || selection.model !== facts.model) return null
     let used = false
     return {
       provider: 'neon', taskId, opId, model: selection.model, effort: selection.effort, nativeSessionId: conversationId,
       selectionEvidence: { model: 'session', effort: 'session' }, resumed: facts.resumed,
-      execute: ({ text, handoffs, context, onText, signal }) => {
+      execute: ({ text, handoffs, context, onText, mentions, askedBy, signal }) => {
         const reply = { taskId, opId, nativeSessionId: conversationId }
         if (used) return { ...reply, stopped: '同一许可不能发送两次' }
         used = true
-        return runTurn({ link, conversationId, prompt: compose({ seat: 'neon', scope, text, handoffs, context, fresh: !facts.resumed }), signal, facts, onText }).then(turn => turn.ok
-          ? { ...reply, model: selection.model, effort: selection.effort, text: turn.text, route: turn.route,
+        return runTurn({ link, conversationId, prompt: compose({ seat: 'neon', scope, text, handoffs, context, fresh: !facts.resumed, access: files, mentions, askedBy }), signal, facts, onText, files }).then(turn => turn.ok
+          ? { ...reply, model: selection.model, effort: selection.effort, text: turn.text, route: turn.route, activity: turn.activity,
             selectionEvidence: { model: 'session', effort: 'session' } }
-          : { ...reply, stopped: turn.reason, route: turn.route })
+          : { ...reply, stopped: turn.reason, route: turn.route, activity: turn.activity })
       },
     }
   }
 
-  function runTurn({ link, conversationId, prompt, signal, facts, onText }) {
+  function runTurn({ link, conversationId, prompt, signal, facts, onText, files = { level: 'text' } }) {
     return new Promise(resolve => {
       let settled = false, liveStep = null, liveText = ''
+      const activity = []
+      const tools = toolsFor(files.level)
       const route = { login: 'google', useCredits: facts.useCredits, permissionMode: facts.permissionMode }
       const finish = (reason, text) => {
         if (settled) return
@@ -171,7 +197,7 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
         clearTimeout(timer)
         unlisten()
         signal?.removeEventListener('abort', cancel)
-        resolve(reason ? { ok: false, reason, route } : { ok: true, text, route })
+        resolve(reason ? { ok: false, reason, route, activity } : { ok: true, text, route, activity })
       }
       const cancel = () => finish('本机已取消，远端结果未知')
       const timer = setTimeout(() => finish('等待回复超时，远端结果未知'), turnTimeoutMs)
@@ -183,7 +209,13 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
         if (body.conversation_id !== conversationId) return finish('回执属于另一个会话')
         if (frame.event === 'step_update') {
           if (body.state === 'ERROR') return finish('官方 agy 报告本轮出错')
-          if (body.tool_name !== undefined && body.tool_name !== 'finish') return finish('回复过程中出现了工具调用（' + String(body.tool_name) + '）')
+          if (body.step_type === 'tool' && tools.includes(body.tool_name)) {
+            const paths = toolPaths(body.tool_info)
+            if (!paths || paths.some(path => !within(path, files.workspace))) return finish('基米氖试图访问工作文件夹以外的位置（' + body.tool_name + '）')
+            if (body.state === 'DONE') activity.push((verbFor(body.tool_name) + ' ' + paths.join('、')).slice(0, 300))
+            return
+          }
+          if (body.tool_name !== undefined && body.tool_name !== 'finish') return finish('回复过程中出现了这一席不允许的工具调用（' + String(body.tool_name) + '）')
           if (!plainSteps.includes(body.step_type)) return finish('回复过程中出现了未识别的步骤（' + String(body.step_type) + '），可能是工具调用')
           if (body.step_type === 'agent_response' && typeof body.text_delta === 'string') {
             if (body.step_index !== liveStep) { liveStep = body.step_index; liveText = '' }
@@ -193,7 +225,11 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
           return
         }
         if (body.status !== 'SUCCESS' || body.error) return finish('官方 agy 报告本轮未成功')
-        if (Array.isArray(body.denied_actions) && body.denied_actions.length) return finish('本轮有被拒绝的操作请求')
+        if (Array.isArray(body.denied_actions) && body.denied_actions.length) {
+          // With file access a refused request is part of the record; without it, any tool request voids the reply.
+          if (!tools.length) return finish('本轮有被拒绝的操作请求')
+          for (const denied of body.denied_actions) activity.push(('被拒绝：' + (typeof denied === 'string' ? denied : JSON.stringify(denied))).slice(0, 300))
+        }
         // num_turns counts the whole conversation, so it grows when a conversation is continued. A second
         // model call inside one turn only happens around a tool step, which is already refused above.
         if (typeof body.response !== 'string' || !body.response.trim()) return finish('本轮结束但没有正文')
