@@ -1,0 +1,216 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createClaudeSeat } from './index.mjs'
+import { cleanEnvironment, createTurnReader, statusArguments, turnArguments, validSelection } from './send.mjs'
+
+// Synthetic frames in the shape the official CLI 2.1.317 printed for one real turn. No real IDs.
+const model = 'claude-sonnet-5-5'
+const selection = { model, effort: 'high' }
+const frames = (sessionId, changes = {}) => {
+  const usage = { [changes.usedModel ?? model]: { provider: changes.provider ?? 'firstParty' } }
+  return [
+    { type: 'system', subtype: 'init', session_id: sessionId, model: changes.initModel ?? model,
+      apiKeySource: changes.apiKeySource ?? 'none', tools: changes.tools ?? [], mcp_servers: [], fast_mode_state: 'off' },
+    { type: 'assistant', session_id: sessionId, parent_tool_use_id: null,
+      message: { id: 'msg-1', model: changes.replyModel ?? model, content: changes.content ?? [{ type: 'text', text: '收到' }] } },
+    { type: 'rate_limit_event', session_id: sessionId, rate_limit_info: { status: 'allowed', rateLimitType: 'five_hour',
+      overageStatus: 'rejected', isUsingOverage: changes.overage ?? false } },
+    { type: 'result', subtype: 'success', is_error: false, session_id: sessionId, num_turns: 1, result: '收到',
+      fast_mode_state: changes.fast ?? 'off', usage: { speed: 'standard' }, modelUsage: usage },
+  ]
+}
+
+// Stands in for child_process.spawn. Records what the seat would launch and plays back frames.
+function fakeCli(script) {
+  const calls = []
+  const spawnFn = (binary, args, options) => {
+    const child = new EventEmitter()
+    const call = { binary, args, options, input: '', killed: false }
+    calls.push(call)
+    child.stdout = new PassThrough()
+    child.stdin = new PassThrough()
+    child.stdin.on('data', chunk => { call.input += chunk })
+    child.exitCode = null
+    child.signalCode = null
+    child.kill = () => {
+      if (child.exitCode !== null) return
+      call.killed = true
+      child.exitCode = 143
+      child.stdout.end()
+      setImmediate(() => child.emit('close', 143))
+    }
+    setImmediate(async () => {
+      const output = await script(call)
+      if (output === 'hang') return
+      if (child.exitCode !== null) return
+      child.stdout.write(output)
+      child.stdout.end()
+      child.exitCode = 0
+      setImmediate(() => child.emit('close', 0))
+    })
+    return child
+  }
+  return { calls, spawnFn }
+}
+const sessionOf = call => call.args[call.args.indexOf(call.args.includes('--resume') ? '--resume' : '--session-id') + 1]
+const ndjson = list => list.map(frame => JSON.stringify(frame)).join('\n') + '\n'
+const login = { loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'max', email: 'not-kept@example.invalid' }
+function cli(changes, account = login) {
+  return fakeCli(call => call.args.includes('auth') ? JSON.stringify(account) : ndjson(frames(sessionOf(call), changes)))
+}
+async function seat(t, cliDouble) {
+  const cwd = await mkdtemp(join(tmpdir(), 'airoom-claude-seat-'))
+  t.after(() => rm(cwd, { force: true, recursive: true }))
+  return createClaudeSeat({ binary: process.execPath, spawnFn: cliDouble.spawnFn, cwd, offline: () => false })
+}
+async function send(t, changes) {
+  const double = cli(changes)
+  const claude = await seat(t, double)
+  const permit = await claude.authorize({ taskId: 'T', opId: 'T/claude', selection })
+  const result = await permit.execute({ text: '测试', handoffs: [] })
+  return { double, permit, result }
+}
+
+test('launch uses a whitelisted environment, no tools, no MCP and the stated model and effort', () => {
+  assert.deepEqual(Object.keys(cleanEnvironment()).sort(), ['DISABLE_AUTOUPDATER', 'HOME', 'LANG', 'LOGNAME', 'PATH', 'USER'])
+  const args = turnArguments({ selection, sessionId: 'S' })
+  for (const [flag, value] of [['--tools', ''], ['--model', model], ['--effort', 'high'], ['--session-id', 'S'],
+    ['--setting-sources', ''], ['--mcp-config', '{"mcpServers":{}}']]) assert.equal(args[args.indexOf(flag) + 1], value)
+  for (const flag of ['--safe-mode', '--strict-mcp-config', '--print']) assert.ok(args.includes(flag))
+  assert.ok(!args.includes('--fallback-model') && !args.includes('--resume'))
+  assert.deepEqual(statusArguments.slice(-3), ['auth', 'status', '--json'])
+})
+
+test('only full model IDs and known effort levels can be selected', () => {
+  assert.ok(validSelection(selection))
+  for (const value of [null, {}, { model: 'sonnet', effort: 'high' }, { model, effort: 'auto' }, { model: 'gpt-x', effort: 'high' }]) {
+    assert.equal(validSelection(value), false)
+  }
+})
+
+test('inspect starts no process; probe requires a subscription login and keeps no identity', async t => {
+  const double = cli()
+  const claude = await seat(t, double)
+  assert.equal((await claude.inspect({ selection: { model: 'sonnet', effort: 'high' } })).code, 'claude_selection_required')
+  assert.equal((await claude.inspect({ selection })).state, 'ready')
+  assert.equal(double.calls.length, 0)
+  const report = await claude.probe({ selection })
+  assert.equal(report.state, 'ready')
+  assert.equal(report.facts.subscription, 'max')
+  assert.equal(JSON.stringify(report).includes('example.invalid'), false)
+  for (const account of [{ ...login, loggedIn: false }, { ...login, authMethod: 'console' }, { ...login, apiProvider: 'bedrock' },
+    { ...login, subscriptionType: null }, { ...login, apiKeySource: 'ANTHROPIC_API_KEY' }]) {
+    const other = await seat(t, cli({}, account))
+    assert.equal((await other.probe({ selection })).code, 'claude_not_subscription_login')
+  }
+  const silent = await seat(t, fakeCli(() => 'not json'))
+  assert.equal((await silent.probe({ selection })).code, 'claude_login_unreadable')
+})
+
+test('one turn returns the reply, the answering model and the observed route', async t => {
+  const { double, permit, result } = await send(t)
+  assert.equal(result.text, '收到')
+  assert.equal(result.model, model)
+  assert.equal(result.nativeSessionId, permit.nativeSessionId)
+  assert.deepEqual(result.selectionEvidence, { model: 'response', effort: 'request' })
+  assert.deepEqual(result.route, { apiKeySource: 'none', provider: 'firstParty', speed: 'standard', fastMode: 'off',
+    limitWindow: 'five_hour', limitStatus: 'allowed', usingOverage: false, overageStatus: 'rejected', useCredits: false })
+  assert.equal(double.calls.length, 1)
+  assert.equal(double.calls[0].input, '测试')
+  assert.equal(double.calls[0].options.env.ANTHROPIC_API_KEY, undefined)
+  assert.equal((await permit.execute({ text: '再来', handoffs: [] })).stopped, '同一许可不能发送两次')
+  assert.equal(double.calls.length, 1)
+})
+
+test('earlier seats are passed along with the original text', async t => {
+  const double = cli()
+  const claude = await seat(t, double)
+  const permit = await claude.authorize({ taskId: 'T', opId: 'T/claude', selection })
+  await permit.execute({ text: '原文', handoffs: [{ seat: 'neon', text: '需求清单' }] })
+  assert.match(double.calls[0].input, /^原文\n\n[\s\S]*【基米氖 的产物】\n需求清单$/)
+})
+
+test('a different model, key source, tool surface, overage, speed or provider never yields a reply', async t => {
+  for (const [changes, pattern] of [
+    [{ initModel: 'claude-haiku-5-5' }, /启动时的型号与手选不符/], [{ replyModel: 'claude-opus-5-5' }, /应答型号与手选不符/],
+    [{ usedModel: 'claude-haiku-5-5' }, /手选之外的型号/], [{ apiKeySource: 'ANTHROPIC_API_KEY' }, /API key/],
+    [{ tools: ['Bash'] }, /工具或 MCP/], [{ content: [{ type: 'tool_use', name: 'Bash' }] }, /工具调用/],
+    [{ overage: true }, /超额用量/], [{ fast: 'on' }, /标准速度/], [{ provider: 'bedrock' }, /直连渠道/],
+  ]) {
+    const { result } = await send(t, changes)
+    assert.match(result.stopped, pattern)
+    assert.equal(result.text, undefined)
+    assert.equal(result.model, undefined)
+  }
+})
+
+test('a reply that used overage is kept only when credits are allowed for the seat', async t => {
+  const double = cli({ overage: true })
+  const claude = await seat(t, double)
+  const permit = await claude.authorize({ taskId: 'T', opId: 'T/claude', selection, allowCredits: true })
+  const result = await permit.execute({ text: '测试', handoffs: [] })
+  assert.equal(result.text, '收到')
+  assert.deepEqual([result.route.usingOverage, result.route.useCredits], [true, true])
+})
+
+test('a previous session is continued with --resume, and a missing one is reported as not sent', async t => {
+  const double = cli()
+  const claude = await seat(t, double)
+  const permit = await claude.authorize({ taskId: 'T', opId: 'T/claude', selection, resumeSessionId: 'earlier-session' })
+  assert.deepEqual([permit.nativeSessionId, permit.resumed], ['earlier-session', true])
+  const context = { lines: [{ author: 'yan', to: 'codex', text: '帮我看看' }], omitted: 2 }
+  assert.equal((await permit.execute({ text: '继续', handoffs: [], context })).text, '收到')
+  const call = double.calls[0]
+  assert.equal(call.args[call.args.indexOf('--resume') + 1], 'earlier-session')
+  assert.ok(!call.args.includes('--session-id'))
+  assert.match(call.input, /^以下是房间里在你上次发言之后的记录[\s\S]*（更早的 2 条已省略）[\s\S]*\[Yan → @Codex\]: 帮我看看[\s\S]*继续$/)
+
+  const gone = fakeCli(call => ndjson([{ type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0, session_id: sessionOf(call) }]))
+  const other = await seat(t, gone)
+  const lost = await (await other.authorize({ taskId: 'T', opId: 'T/claude', selection, resumeSessionId: 'earlier-session' })).execute({ text: 'x', handoffs: [] })
+  assert.match(lost.stopped, /找不到要接续的会话/)
+  assert.equal(lost.sessionLost, true)
+  const fresh = await (await other.authorize({ taskId: 'T', opId: 'T/claude', selection })).execute({ text: 'x', handoffs: [] })
+  assert.equal(fresh.sessionLost, undefined)
+})
+
+test('a wrong start-up report ends the child before the reply; silence and cancellation stay unknown', async t => {
+  const early = fakeCli(call => ndjson([frames(sessionOf(call), { apiKeySource: 'apiKeyHelper' })[0]]))
+  const reader = createTurnReader({ sessionId: 'S', model })
+  reader.push(frames('S', { apiKeySource: 'apiKeyHelper' })[0])
+  assert.match(reader.stopped, /API key/)
+  const claude = await seat(t, early)
+  const first = await (await claude.authorize({ taskId: 'T', opId: 'T/claude', selection })).execute({ text: 'x', handoffs: [] })
+  assert.match(first.stopped, /API key/)
+
+  const empty = await seat(t, fakeCli(() => ''))
+  const none = await (await empty.authorize({ taskId: 'T', opId: 'T/claude', selection })).execute({ text: 'x', handoffs: [] })
+  assert.match(none.stopped, /没有收到/)
+
+  const hanging = fakeCli(() => 'hang')
+  const waiting = await seat(t, hanging)
+  const controller = new AbortController()
+  const pending = (await waiting.authorize({ taskId: 'T', opId: 'T/claude', selection })).execute({ text: 'x', handoffs: [], signal: controller.signal })
+  while (!hanging.calls.length) await new Promise(resolve => setImmediate(resolve))
+  controller.abort()
+  assert.match((await pending).stopped, /已取消/)
+  assert.equal(hanging.calls[0].killed, true)
+})
+
+test('the offline switch refuses to authorize and a frame from another session is rejected', async t => {
+  const double = cli()
+  const cwd = await mkdtemp(join(tmpdir(), 'airoom-claude-seat-'))
+  t.after(() => rm(cwd, { force: true, recursive: true }))
+  const offline = createClaudeSeat({ binary: process.execPath, spawnFn: double.spawnFn, cwd, offline: () => true })
+  assert.equal((await offline.inspect({ selection })).code, 'offline')
+  assert.equal(await offline.authorize({ taskId: 'T', opId: 'T/claude', selection }), null)
+  assert.equal(double.calls.length, 0)
+  const reader = createTurnReader({ sessionId: 'mine', model })
+  for (const frame of frames('someone-else')) reader.push(frame)
+  assert.match(reader.finish().reason, /另一个会话/)
+})

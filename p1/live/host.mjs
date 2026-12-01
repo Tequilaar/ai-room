@@ -1,0 +1,119 @@
+import http from 'node:http'
+import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
+import { openRoom } from './room.mjs'
+import { createNeonSeat } from './providers/neon/seat.mjs'
+import * as claude from './providers/claude/index.mjs'
+import { createCodexSeat } from './providers/codex/seat.mjs'
+
+const assets = new Map([
+  ['/', ['index.html', 'text/html; charset=utf-8']],
+  ['/room.js', ['room.js', 'text/javascript; charset=utf-8']],
+  ['/room.css', ['room.css', 'text/css; charset=utf-8']],
+])
+const headers = {
+  'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY',
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
+}
+const limit = 64 * 1024
+export const stateDirectory = fileURLToPath(new URL('./state/',import.meta.url))
+const codex = createCodexSeat()
+const neon = createNeonSeat()
+export function openLocalRoom(directory = stateDirectory) {
+  return openRoom({ directory, mode: 'local', providers: {neon, claude, codex} })
+}
+const failure = (status, error) => ({ status, body: JSON.stringify({error}), type: 'application/json' })
+function permittedToken(value, token) {
+  const given = Buffer.from(value ?? '')
+  const expected = Buffer.from('Bearer ' + token)
+  return given.length === expected.length && timingSafeEqual(given, expected)
+}
+const commands = {
+  select: ['type','revision','seat','model','effort'], start: ['type','revision','text'],
+  ask: ['type','revision','seat','text'], note: ['type','revision','text'], pause: ['type','revision'],
+  continue: ['type','revision'], abort: ['type','revision'], credits: ['type','revision','seat','allow'], reset: ['type','revision','seat'],
+}
+export function checkCommand(cmd) {
+  if (!cmd || Array.isArray(cmd) || !Object.hasOwn(commands, cmd.type) || !Number.isSafeInteger(cmd.revision) || cmd.revision < 0) return false
+  const allowed = commands[cmd.type]
+  if (Object.keys(cmd).length !== allowed.length || !allowed.every(k=>Object.hasOwn(cmd,k))) return false
+  if (allowed.includes('seat') && !['neon','claude','codex'].includes(cmd.seat)) return false
+  if (cmd.type === 'credits') return typeof cmd.allow === 'boolean'
+  if (cmd.type === 'select') return [cmd.model,cmd.effort].every(v=>typeof v==='string' && v.trim().length && v.length<=160 && !/[\x00-\x1f\x7f]/.test(v))
+  return !allowed.includes('text') || (typeof cmd.text === 'string' && cmd.text.trim().length > 0 && Buffer.byteLength(cmd.text) <= 48 * 1024)
+}
+
+// All browser paths go through this boundary. Only the local host selects the providers and storage.
+export function makeHandler(room, origin, token) {
+  const authority = new URL(origin).host
+  return async function handle({method, path, host, callerOrigin, authorization, contentType, body=''}) {
+    if (host !== authority || (callerOrigin != null && callerOrigin !== origin)) return failure(403,'非本房间来源。')
+    if (method === 'GET' && assets.has(path)) {
+      const [file,type]=assets.get(path)
+      return {status:200,type,body:await readFile(new URL('./web/'+file,import.meta.url),'utf8')}
+    }
+    if (path !== '/api/room') return failure(404,'不存在的入口。')
+    if (!permittedToken(authorization,token)) return failure(401,'请从本次启动给出的房间地址打开。')
+    if (!['GET','POST'].includes(method)) return failure(405,'不支持的操作。')
+    try {
+      if (method === 'GET') return {status:200,type:'application/json',body:JSON.stringify(await room.snapshot())}
+      if (callerOrigin !== origin || contentType?.split(';')[0].trim() !== 'application/json') return failure(403,'只接受来自本房间的 JSON。')
+      if (Buffer.byteLength(body) > limit) return failure(413,'命令过长。')
+      let cmd
+      try { cmd=JSON.parse(body) } catch { return failure(400,'JSON 无效。') }
+      if (!checkCommand(cmd)) return failure(400,'命令字段无效。')
+      return {status:200,type:'application/json',body:JSON.stringify(await room.dispatch(cmd))}
+    } catch (e) {
+      const code=e.status ?? e.statusCode
+      return Number.isInteger(code) && code>=400 && code<=599 ? failure(code,e.message) : failure(500,'本地账本操作未确认。请刷新核对，勿重复提交。')
+    }
+  }
+}
+
+export function serveRoom(directory=stateDirectory) {
+  return listenForRoom(() => openLocalRoom(directory))
+}
+
+// Tests can supply an already-open isolated room; HTTP clients cannot choose this factory.
+export async function serveBrowserRoom(room) {
+  try { return await listenForRoom(() => room) }
+  catch (error) { await room.close(); throw error }
+}
+
+async function listenForRoom(open) {
+  const token=randomBytes(32).toString('base64url')
+  let handle
+  let room
+  const server=http.createServer(async(req,res)=>{
+    const send=(r)=>{res.writeHead(r.status,{...headers,'Content-Type':r.type});res.end(r.body)}
+    if (!handle) return send(failure(503,'房间正在启动。'))
+    try {
+      let size=0
+      const chunks=[]
+      for await (const chunk of req) {
+        size+=chunk.length
+        if (size>limit) return send(failure(413,'命令过长。'))
+        chunks.push(chunk)
+      }
+      send(await handle({method:req.method,path:req.url,host:req.headers.host,callerOrigin:req.headers.origin,
+        authorization:req.headers.authorization,contentType:req.headers['content-type'],body:Buffer.concat(chunks).toString('utf8')}))
+    } catch { if (!res.headersSent) send(failure(500,'请求中断。请核对记录。')) }
+  })
+  server.requestTimeout=10000
+  server.headersTimeout=8000
+  server.keepAliveTimeout=2000
+  await new Promise((ok,fail)=>{server.once('error',fail);server.listen(0,'127.0.0.1',()=>{server.removeListener('error',fail);ok()})})
+  try {
+    room=await open()
+    const origin='http://127.0.0.1:'+server.address().port
+    handle=makeHandler(room,origin,token)
+    return {entry:origin+'/#room='+token, close:async()=>{
+      handle=null
+      const closed=new Promise(resolve=>server.close(resolve))
+      server.closeAllConnections()
+      await Promise.all([closed,room.close()])
+    }}
+  } catch(e) {server.close();throw e}
+}

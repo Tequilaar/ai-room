@@ -1,0 +1,273 @@
+// Codex seat: one real turn through the official Codex CLI's app-server, using the ChatGPT login
+// already on this Mac. The child gets a whitelisted environment (no OPENAI_API_KEY), a read-only
+// sandbox, no plugins, apps, MCP servers or shell tool. Model and effort are stated when the thread
+// is created and must be echoed back by the CLI before any message is sent.
+import { spawn } from 'node:child_process'
+import { constants } from 'node:fs'
+import { access, mkdir } from 'node:fs/promises'
+import { userInfo } from 'node:os'
+import { fileURLToPath } from 'node:url'
+import { compose } from '../prompt.mjs'
+
+export const defaultBinary = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'
+const seatDirectory = fileURLToPath(new URL('../../state/seats/codex/', import.meta.url))
+const seatNote = '你在 AI Room 群聊里担任 Codex 席位。只用文字回复，不要运行命令、读写文件或调用任何工具。'
+const switchedOff = ['shell_tool', 'unified_exec', 'apps', 'plugins', 'remote_plugin', 'hooks', 'browser_use', 'browser_use_external',
+  'computer_use', 'in_app_browser', 'image_generation', 'view_image', 'multi_agent', 'memories', 'goals', 'sleep_tool',
+  'skill_search', 'tool_suggest', 'fast_mode', 'ultrafast_mode']
+export const launchArguments = Object.freeze([
+  '-c', 'forced_login_method="chatgpt"', '-c', 'model_provider="openai"', '-c', 'mcp_servers={}', '-c', 'notify=[]',
+  '-c', 'check_for_update_on_startup=false', ...switchedOff.flatMap(name => ['--disable', name]),
+  'app-server', '--listen', 'stdio://'])
+export function cleanEnvironment() {
+  const account = userInfo()
+  return { HOME: account.homedir, USER: account.username, LOGNAME: account.username, PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8' }
+}
+
+const explicit = value => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(value) &&
+  !/^(?:auto|default|latest)$/i.test(value)
+export const validSelection = selection => explicit(selection?.model) && explicit(selection?.effort)
+const subscriptionPlans = ['go', 'plus', 'pro', 'prolite', 'promax']
+const toolItems = ['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'collabAgentToolCall', 'subAgentActivity',
+  'webSearch', 'imageView', 'imageGeneration', 'functionCallOutput']
+const blocked = (code, reason, facts = {}) => ({ provider: 'codex', state: 'blocked', code, reason, facts })
+
+// Newline-delimited JSON-RPC (without the jsonrpc member) over the child's stdio.
+function connect(child, timeoutMs) {
+  const calls = new Map()
+  const listeners = new Set()
+  let serial = 0, buffer = '', closed = false
+  const fail = () => {
+    if (closed) return
+    closed = true
+    for (const call of calls.values()) { clearTimeout(call.timer); call.reject(new Error('codex_transport_closed')) }
+    calls.clear()
+    for (const listener of listeners) listener('transport/closed', {})
+  }
+  const write = message => { if (!closed) child.stdin.write(JSON.stringify(message) + '\n', error => { if (error) fail() }) }
+  child.stdout.setEncoding('utf8')
+  child.stdout.on('data', chunk => {
+    buffer += chunk
+    let end
+    while ((end = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, end).trim()
+      buffer = buffer.slice(end + 1)
+      if (!line) continue
+      let message
+      try { message = JSON.parse(line) } catch { return fail() }
+      if (typeof message?.method === 'string') {
+        if (Object.hasOwn(message, 'id')) {
+          // Approvals, tool calls and token refreshes are never answered on the user's behalf.
+          write({ id: message.id, error: { code: -32601, message: 'Client action is disabled' } })
+          for (const listener of listeners) listener('server/request', { method: message.method, ...(message.params ?? {}) })
+        } else for (const listener of listeners) listener(message.method, message.params ?? {})
+        continue
+      }
+      const call = calls.get(message?.id)
+      if (!call) continue
+      calls.delete(message.id)
+      clearTimeout(call.timer)
+      if (message.error || !Object.hasOwn(message, 'result')) call.reject(new Error('codex_rpc_rejected'))
+      else call.resolve(message.result)
+    }
+  })
+  child.stdin.on('error', fail)
+  child.once('error', fail)
+  child.once('close', fail)
+  return {
+    call(method, params) {
+      if (closed) return Promise.reject(new Error('codex_transport_closed'))
+      const id = ++serial
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => { calls.delete(id); reject(new Error('codex_rpc_timeout')) }, timeoutMs)
+        calls.set(id, { resolve, reject, timer })
+        write({ id, method, params })
+      })
+    },
+    notify: method => write({ method }),
+    listen(listener) { listeners.add(listener); return () => listeners.delete(listener) },
+    get closed() { return closed },
+    close() {
+      fail()
+      if (child.exitCode !== null || child.signalCode !== null) return
+      const fallback = setTimeout(() => child.kill('SIGKILL'), 1500)
+      child.once('close', () => clearTimeout(fallback))
+      child.kill('SIGTERM')
+    },
+  }
+}
+
+// When the account holds credits, a turn that crosses the plan window would start spending them.
+// Stop a little before the window is full so that a normal turn cannot cross it.
+export const creditMargin = 95
+const limitsOf = reply => {
+  const bucket = reply?.rateLimitsByLimitId?.codex ?? reply?.rateLimits ?? null
+  const used = window => Number.isFinite(window?.usedPercent) ? window.usedPercent : null
+  const hasCredits = typeof bucket?.credits?.hasCredits === 'boolean' ? bucket.credits.hasCredits : null
+  const ceiling = hasCredits === false ? 100 : creditMargin
+  return {
+    primaryUsedPercent: used(bucket?.primary), secondaryUsedPercent: used(bucket?.secondary),
+    limitReached: bucket && used(bucket.primary) !== null
+      ? bucket.rateLimitReachedType != null || used(bucket.primary) >= ceiling || used(bucket.secondary) >= ceiling : null,
+    hasCredits,
+    creditsBalance: typeof bucket?.credits?.balance === 'string' ? bucket.credits.balance : null,
+  }
+}
+// Plain readings only: these go into the room's receipt.
+const routeOf = (plan, before, after, extra = {}) => ({
+  login: 'chatgpt', plan, limitUsedBefore: before.primaryUsedPercent === null ? null : before.primaryUsedPercent + '%',
+  limitUsedAfter: after?.primaryUsedPercent == null ? null : after.primaryUsedPercent + '%',
+  hasCredits: before.hasCredits,
+  creditsBalanceChanged: before.creditsBalance === null || !after || after.creditsBalance === null
+    ? null : before.creditsBalance !== after.creditsBalance,
+  ...extra,
+})
+
+export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd = seatDirectory, rpcTimeoutMs = 20000,
+  turnTimeoutMs = 10 * 60 * 1000, offline = () => process.env.AIROOM_OFFLINE === '1' } = {}) {
+
+  async function inspect({ selection } = {}) {
+    if (!validSelection(selection)) return blocked('selection_required', '请先为 Codex 选择具体型号和推理档位。')
+    try { await access(binary, constants.X_OK) } catch {
+      return blocked('codex_cli_missing', '没有找到官方 Codex CLI（ChatGPT 桌面应用内置）。')
+    }
+    if (offline()) return blocked('offline', '本次运行关闭了真实发送。')
+    return { provider: 'codex', state: 'ready', code: 'ready', reason: '官方 CLI · 本机 ChatGPT 登录', facts: { loginChecked: false } }
+  }
+
+  // Called when the seat is addressed. Opens the official app-server, reads the account, the usage
+  // window and the model catalogue (no model request), and hands the room authorize() and dispose().
+  async function probe({ selection, signal, allowCredits } = {}) {
+    const report = await inspect({ selection })
+    if (report.state !== 'ready') return report
+    const credits = allowCredits === true
+    let link
+    const stop = (code, reason, facts) => { link?.close(); return blocked(code, reason, facts) }
+    try {
+      await mkdir(cwd, { recursive: true, mode: 0o700 })
+      if (signal?.aborted) return blocked('probe_cancelled', '已中止本机 Codex 检查。')
+      const child = spawnFn(binary, launchArguments, { cwd, shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnvironment() })
+      link = connect(child, rpcTimeoutMs)
+      signal?.addEventListener('abort', () => link.close(), { once: true })
+      await link.call('initialize', { clientInfo: { name: 'ai_room', title: 'AI Room', version: '1' }, capabilities: { experimentalApi: false } })
+      link.notify('initialized')
+      const { account } = await link.call('account/read', { refreshToken: false })
+      if (account?.type !== 'chatgpt') return stop('codex_not_chatgpt_login', '官方 CLI 当前不是 ChatGPT 登录，未发送。', { accountKind: typeof account?.type === 'string' ? account.type : null })
+      const plan = typeof account.planType === 'string' ? account.planType : null
+      if (!subscriptionPlans.includes(plan)) return stop('codex_plan_unconfirmed', '官方 CLI 报告的不是个人订阅计划，未发送。', { plan })
+      const before = limitsOf(await link.call('account/rateLimits/read', {}))
+      const { creditsBalance, ...readings } = before
+      const facts = { loginChecked: true, login: 'chatgpt', plan, ...readings, useCredits: credits }
+      if (before.limitReached !== false && !credits) {
+        return stop('codex_limit_reached', '订阅额度窗口已接近用尽或无法读取，继续发送可能动用 credits，未发送。', facts)
+      }
+      let entry = null, cursor
+      for (let page = 0; page < 20 && !entry; page++) {
+        const list = await link.call('model/list', { limit: 100, includeHidden: false, ...(cursor ? { cursor } : {}) })
+        entry = Array.isArray(list?.data) ? list.data.find(item => item?.model === selection.model) ?? null : null
+        cursor = list?.nextCursor
+        if (typeof cursor !== 'string' || !cursor) break
+      }
+      if (!entry) return stop('codex_model_unavailable', '当前账号的型号目录里没有 ' + selection.model + '，未发送。', facts)
+      const efforts = Array.isArray(entry.supportedReasoningEfforts) ? entry.supportedReasoningEfforts.map(row => row?.reasoningEffort) : []
+      if (!efforts.includes(selection.effort)) {
+        return stop('codex_effort_unavailable', selection.model + ' 不支持档位 ' + selection.effort + '（可选：' + efforts.join('、') + '），未发送。', facts)
+      }
+      return { ...report, facts, authorize: input => authorize(link, plan, before, credits, input), dispose: async () => link.close() }
+    } catch {
+      return stop(signal?.aborted ? 'probe_cancelled' : 'codex_status_unavailable',
+        signal?.aborted ? '已中止本机 Codex 检查。' : '没有从官方 Codex CLI 读到完整的账号状态，未发送。')
+    }
+  }
+
+  // Creates the native thread (still no model request). The CLI must echo the model and effort.
+  async function authorize(link, plan, before, credits, { taskId, opId, selection, scope, resumeSessionId } = {}) {
+    if (offline() || !validSelection(selection) || link.closed) return null
+    const session = { model: selection.model, cwd, approvalPolicy: 'never', sandbox: 'read-only',
+      developerInstructions: seatNote, config: { model_reasoning_effort: selection.effort } }
+    let start = null, resumed = false
+    if (typeof resumeSessionId === 'string' && resumeSessionId) {
+      // Continue the seat's previous thread when the CLI still has it and echoes the same choice; otherwise start anew.
+      try {
+        const again = await link.call('thread/resume', { ...session, threadId: resumeSessionId, excludeTurns: true })
+        if (again?.thread?.id === resumeSessionId && again.model === selection.model && again.reasoningEffort === selection.effort) {
+          start = again
+          resumed = true
+        }
+      } catch {}
+    }
+    try {
+      start ??= await link.call('thread/start', { ...session, ephemeral: false })
+    } catch { return blocked('codex_thread_unavailable', '官方 Codex CLI 没有建立会话，未发送。') }
+    const threadId = start?.thread?.id
+    if (typeof threadId !== 'string' || !threadId) return blocked('codex_thread_unavailable', '官方 Codex CLI 没有返回会话编号，未发送。')
+    if (start.model !== selection.model || start.reasoningEffort !== selection.effort) {
+      return blocked('codex_selection_mismatch', '官方 CLI 建立的会话是 ' + String(start.model) + ' / ' + String(start.reasoningEffort) + '，与手选不符，未发送。')
+    }
+    let used = false
+    return {
+      provider: 'codex', taskId, opId, model: selection.model, effort: selection.effort, nativeSessionId: threadId,
+      selectionEvidence: { model: 'session', effort: 'session' }, resumed,
+      execute: ({ text, handoffs, context, signal }) => {
+        const reply = { taskId, opId, nativeSessionId: threadId }
+        if (used) return { ...reply, stopped: '同一许可不能发送两次' }
+        used = true
+        return runTurn({ link, threadId, selection, prompt: compose({ seat: 'codex', scope, text, handoffs, context, fresh: !resumed }), signal, plan, before, credits }).then(turn => turn.ok
+          ? { ...reply, model: selection.model, effort: selection.effort, text: turn.text, route: turn.route,
+            selectionEvidence: { model: 'session', effort: 'session' } }
+          : { ...reply, stopped: turn.reason, route: turn.route })
+      },
+    }
+  }
+
+  function runTurn({ link, threadId, selection, prompt, signal, plan, before, credits }) {
+    return new Promise(resolve => {
+      let turnId = null, answer = null, settled = false
+      const early = []
+      const finish = async reason => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        unlisten()
+        signal?.removeEventListener('abort', cancel)
+        let after = null
+        if (!reason) { try { after = limitsOf(await link.call('account/rateLimits/read', {})) } catch {} }
+        const route = routeOf(plan, before, after, { useCredits: credits })
+        if (!reason && route.creditsBalanceChanged === true && !credits) reason = 'credits 余额在本轮前后发生了变化'
+        resolve(reason ? { ok: false, reason, route } : { ok: true, text: answer, route })
+      }
+      const cancel = () => finish('本机已取消，远端结果未知')
+      const timer = setTimeout(() => finish('等待回复超时，远端结果未知'), turnTimeoutMs)
+      const handle = (method, params) => {
+        if (method === 'transport/closed') return finish('与官方 Codex CLI 的连接中断，远端结果未知')
+        if (method === 'server/request') return finish('官方 CLI 请求审批或工具调用（' + params.method + '），已拒绝')
+        if (params.threadId !== threadId) return
+        if (!turnId) { if (early.length < 500) early.push([method, params]); return }
+        if ((method === 'turn/completed' ? params.turn?.id : params.turnId) !== turnId) return
+        if (method === 'model/rerouted') return finish('本轮被改派到其它型号（' + String(params.toModel) + '）')
+        if (method === 'error' && !params.willRetry) return finish('官方 CLI 报告本轮出错')
+        if ((method === 'item/started' || method === 'item/completed') && toolItems.includes(params.item?.type)) {
+          return finish('回复过程中出现了工具调用（' + params.item.type + '）')
+        }
+        if (method === 'item/completed' && params.item?.type === 'agentMessage' && typeof params.item.text === 'string') {
+          if (params.item.phase === 'final_answer' || (params.item.phase == null && answer === null)) answer = params.item.text
+        }
+        if (method === 'turn/completed') {
+          if (params.turn?.status !== 'completed' || params.turn.error) return finish('官方 CLI 报告本轮未成功')
+          return finish(answer?.trim() ? null : '本轮结束但没有正文')
+        }
+      }
+      const unlisten = link.listen(handle)
+      if (signal?.aborted) return cancel()
+      signal?.addEventListener('abort', cancel, { once: true })
+      link.call('turn/start', { threadId, model: selection.model, effort: selection.effort, approvalPolicy: 'never',
+        sandboxPolicy: { type: 'readOnly', networkAccess: false }, input: [{ type: 'text', text: prompt, text_elements: [] }] })
+        .then(reply => {
+          if (typeof reply?.turn?.id !== 'string') return finish('官方 CLI 没有返回轮次编号，远端结果未知')
+          turnId = reply.turn.id
+          for (const [method, params] of early.splice(0)) handle(method, params)
+        }, () => finish('官方 CLI 没有确认收到本轮消息，远端结果未知'))
+    })
+  }
+  return { inspect, probe }
+}

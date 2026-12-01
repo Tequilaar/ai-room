@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>AI Room · 接入预检</title>
+  <style>
+    :root{font:16px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",sans-serif;color:#23372f;background:#f4f6f1}
+    *{box-sizing:border-box}body{margin:0}h1,h2,h3,p,dl{margin:0}button,select{font:inherit}
+    :focus-visible{outline:3px solid #388969;outline-offset:3px}
+    header{background:#203c32;color:#e7f2e7}header div{max-width:1060px;margin:auto;padding:16px 30px;display:flex;align-items:center;gap:14px}
+    header strong{font-size:20px;letter-spacing:-.7px}header span{font-size:13px;border-left:1px solid #82998b;padding-left:14px;color:#d0dfd5}
+    main{max-width:1060px;margin:0 auto;padding:40px 30px 48px}h1{font-size:clamp(28px,4vw,42px);line-height:1.24;letter-spacing:-1px}
+    h1+p{color:#53665c;margin-top:8px}.grid{display:grid;grid-template-columns: minmax(225px,.78fr) minmax(0,1.8fr);gap:20px;align-items:start;margin-top:25px}
+    form,section.report{background:#fff;border:1px solid #d5dfd4;border-radius:16px;padding:22px}.field{display:grid;gap:6px;margin-bottom:16px;font-weight:580;font-size:14px}
+    select{width:100%;border:1px solid #bcccc1;border-radius:8px;background:#fcfdfb;padding:9px 5px;color:inherit}
+    button{width:100%;border:0;border-radius:8px;background:#245c47;color:white;font-weight:600;cursor:pointer;padding:9px 12px}
+    button:hover{background:#164b36}a{color:#285d46;text-underline-offset:3px}
+    .docs{display:block;margin-top:16px;text-align:center;font-size:14px}.line{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+    h2{font-size:19px;line-height:1.35}.status{border-radius:16px;background:#edf2ed;color:#365343;padding:2px 10px;font-size:13px;font-weight:650}
+    [data-state=blocked],[data-state=review],[data-state=stopped]{background:#faf0da;color:#785316}.context{font-size:13px;color:#627369;margin-top:6px}
+    .reason{margin-top:14px;font-size:16px}.metrics{margin-top:18px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));border-block:1px solid #e3e9e1;gap:14px 16px;padding:14px 0}
+    dt,h3{font-size:13px;color:#566b5c;font-weight:580}dd{margin:2px 0 0;font-size:18px;font-weight:630;overflow-wrap:anywhere}
+    .detail{margin-top:16px}.detail ul,.detail ol{padding-left:22px;margin:5px 0 0;font-size:14px;overflow-wrap:anywhere}.detail pre{white-space:pre-wrap;margin:4px 0}
+    @media(max-width:720px){main{padding:24px 16px}.grid{grid-template-columns:1fr;gap:12px;margin-top:16px}header div{padding:12px 16px}form,section.report{padding:16px}.controls{display:grid;grid-template-columns:1fr 1fr;gap:12px}}
+    @media(max-width:420px){.controls{grid-template-columns:1fr;gap:0}.field{margin-bottom:10px}}
+  </style>
+</head>
+<body>
+  <header><div><strong>AI Room</strong><span>本地模拟</span></div></header>
+  <main>
+    <h1>接入预检</h1>
+    <p>核对订阅额度、模型选择，以及中断后能确认的结果。</p>
+    <div class="grid">
+      <form aria-label="预检条件">
+        <div class="controls">
+          <label class="field">供应商<select id="provider"><option value="claude">Claude Code</option><option value="codex">Codex</option></select></label>
+          <label class="field">验收剧本<select id="scenario"></select></label>
+        </div>
+        <button type="submit">运行离线检查</button>
+        <a class="docs" href="./README.md">查看证据与实测条件</a>
+      </form>
+      <section class="report" aria-labelledby="heading" aria-live="polite">
+        <div class="line"><h2 id="heading"></h2><span class="status" id="status"></span></div>
+        <p class="context" id="scope"></p><p class="reason" id="reason"></p>
+        <dl class="metrics">
+          <div><dt>真实模型请求</dt><dd id="real"></dd></div><div><dt>拟发送次数</dt><dd id="sends"></dd></div>
+          <div><dt>本地已停止处理</dt><dd id="stopped"></dd></div><div><dt>协议端回合状态</dt><dd id="remote"></dd></div>
+        </dl>
+        <div class="detail" id="missing-box"><h3>尚缺的放行证据</h3><ul id="missing"></ul></div>
+        <div class="detail" id="trace-box"><h3>协议观察记录</h3><ol id="trace"></ol></div>
+        <div class="detail" id="reply-box"><h3>合成回复</h3><pre id="reply"></pre></div>
+      </section>
+    </div>
+  </main>
+  <script type="module" id="entry">
+    import { scenarioNames, runScenario } from './fixtures.mjs'
+    const element = id => document.getElementById(id)
+    const provider = element('provider')
+    const scenario = element('scenario')
+    const statuses = { blocked: '派发阻断', completed: '模拟完成', stopped: '本地停发', review: '等待核对' }
+    const outcomes = { not_started: '未开始', unknown: '结果未知', completed: '模拟回合已完成', provider_interrupted: '协议端报告中断' }
+    for (const [key, label] of Object.entries(scenarioNames)) scenario.add(new Option(label, key))
+    scenario.value = 'current'
+    function list(id, values) {
+      const target = element(id)
+      target.replaceChildren(...values.map(value => {
+        const row = document.createElement('li')
+        row.textContent = value
+        return row
+      }))
+      element(id + '-box').hidden = values.length === 0
+    }
+    function render() {
+      const result = runScenario(provider.value, scenario.value)
+      element('heading').textContent = provider.selectedOptions[0].text + ' · ' + scenario.selectedOptions[0].text
+      element('scope').textContent = scenario.value === 'current' ? '当前放行判断 · 依据预检证据' : '合成协议剧本 · 仅在本地内存中演练'
+      element('status').textContent = statuses[result.status]
+      element('status').dataset.state = result.status
+      element('reason').textContent = result.reason
+      element('real').textContent = result.realRequests
+      element('sends').textContent = result.simulatedSends
+      element('stopped').textContent = result.localStopped ? '是' : '否'
+      element('remote').textContent = outcomes[result.remote]
+      element('remote').dataset.outcome = result.remote
+      list('missing', result.missing)
+      list('trace', result.trace)
+      element('reply').textContent = result.text
+      element('reply-box').hidden = !result.text
+    }
+    document.querySelector('form').addEventListener('submit', event => { event.preventDefault(); render() })
+    provider.addEventListener('change', render)
+    scenario.addEventListener('change', render)
+    render()
+  </script>
+</body>
+</html>

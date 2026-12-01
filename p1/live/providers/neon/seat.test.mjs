@@ -1,0 +1,187 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { cleanEnvironment, createNeonSeat, launchArguments, userMessage, validSelection } from './seat.mjs'
+
+// A stand-in for agy's stream-json mode, in the shape version 1.5.21 printed for one real turn. Synthetic values only.
+const selection = { model: 'gemini-4-neon-high', effort: 'high' }
+function fakeAgy(changes = {}) {
+  const log = { spawns: [], inputs: [], killed: 0 }
+  const spawnFn = (binary, args, options) => {
+    const child = new EventEmitter()
+    log.spawns.push({ binary, args, options })
+    child.stdin = new PassThrough()
+    child.stdout = new PassThrough()
+    child.exitCode = null
+    child.signalCode = null
+    const exit = code => { if (child.exitCode !== null) return; child.exitCode = code; child.stdout.end(); setImmediate(() => child.emit('close', code)) }
+    child.kill = () => { if (child.exitCode === null) { log.killed++; exit(143) } }
+    const send = frame => { if (child.exitCode === null) child.stdout.write(JSON.stringify(frame) + '\n') }
+    const asked = args.includes('--conversation') ? args[args.indexOf('--conversation') + 1] : null
+    const conversation = asked ?? 'conversation-1'
+    setImmediate(() => {
+      if (changes.noInit || (asked && changes.lost)) return exit(1)
+      send({ event: 'init', conversation_id: conversation, init: { model: changes.initModel ?? args[args.indexOf('--model') + 1],
+        cwd: options.cwd, tools: ['run_command', 'finish'], permission_mode: 'request-review' } })
+    })
+    let buffer = ''
+    child.stdin.on('data', chunk => {
+      buffer += chunk
+      let end
+      while ((end = buffer.indexOf('\n')) >= 0) {
+        log.inputs.push(JSON.parse(buffer.slice(0, end)))
+        buffer = buffer.slice(end + 1)
+        if (changes.hang) continue
+        const step = body => send({ event: 'step_update', step_update: { conversation_id: changes.otherConversation ?? conversation, ...body } })
+        step({ step_index: 0, state: 'DONE', step_type: 'user_input' })
+        for (const extra of changes.steps ?? []) step(extra)
+        step({ step_index: 1, state: 'ACTIVE', step_type: 'agent_response', text_delta: '收到' })
+        step({ step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: '\n' })
+        send({ event: 'result', result: { conversation_id: conversation, status: 'SUCCESS', response: '收到\n', num_turns: 1, ...changes.result } })
+      }
+    })
+    return child
+  }
+  return { log, spawnFn }
+}
+async function seatWith(t, double, options = {}) {
+  const cwd = await mkdtemp(join(tmpdir(), 'airoom-neon-seat-'))
+  t.after(() => rm(cwd, { force: true, recursive: true }))
+  return { cwd, seat: createNeonSeat({ binary: process.execPath, spawnFn: double.spawnFn, cwd, startTimeoutMs: 500, offline: () => false, ...options }) }
+}
+async function turn(t, changes, signal) {
+  const double = fakeAgy(changes)
+  const { seat } = await seatWith(t, double)
+  const report = await seat.probe({ selection })
+  assert.equal(report.state, 'ready', report.reason)
+  const permit = await report.authorize({ taskId: 'T', opId: 'T/neon', selection })
+  const result = await permit.execute({ text: '测试', handoffs: [], signal })
+  await report.dispose()
+  return { double, report, permit, result }
+}
+
+test('launch states model, effort and the credits setting, with a whitelisted environment', () => {
+  assert.deepEqual(Object.keys(cleanEnvironment()).sort(), ['HOME', 'LANG', 'LOGNAME', 'PATH', 'USER'])
+  const args = launchArguments({ selection })
+  for (const [flag, value] of [['--model', 'gemini-4-neon-high'], ['--effort', 'high'], ['--input-format', 'stream-json'],
+    ['--output-format', 'stream-json'], ['--settings', '{"useG1Credits":false}']]) assert.equal(args[args.indexOf(flag) + 1], value)
+  assert.ok(args.includes('--sandbox') && !args.includes('--dangerously-skip-permissions') && !args.includes('--print'))
+  assert.equal(launchArguments({ selection, useCredits: true }).at(-1), '{"useG1Credits":true}')
+  assert.equal(launchArguments({ selection, useCredits: 'yes' }).at(-1), '{"useG1Credits":false}')
+  assert.deepEqual(JSON.parse(userMessage('你好')), { event: 'user', message: { role: 'user', content: [{ type: 'text', text: '你好' }] } })
+})
+
+test('a choice needs a full model ID whose tier matches the effort', () => {
+  assert.ok(validSelection(selection))
+  for (const value of [null, { model: 'gemini-4-neon', effort: 'high' }, { model: 'gemini-4-neon-high', effort: 'low' },
+    { model: 'neon', effort: 'high' }, { model: 'gemini-4-neon-high', effort: 'auto' }]) assert.equal(validSelection(value), false)
+})
+
+test('inspect starts nothing; probe waits for the start-up report and writes no message', async t => {
+  const double = fakeAgy()
+  const { seat, cwd } = await seatWith(t, double)
+  assert.equal((await seat.inspect({ selection: null })).code, 'selection_required')
+  assert.equal((await seat.inspect({ selection })).state, 'ready')
+  assert.equal(double.log.spawns.length, 0)
+  const report = await seat.probe({ selection })
+  assert.deepEqual(report.facts, { loginChecked: true, model: 'gemini-4-neon-high', permissionMode: 'request-review', useCredits: false, resumed: false })
+  assert.equal(double.log.inputs.length, 0)
+  assert.ok(Array.isArray(JSON.parse(await readFile(join(cwd, '.agents', 'plugins.json'), 'utf8')).exclude))
+  assert.equal(double.log.spawns[0].options.env.GEMINI_API_KEY, undefined)
+  await report.dispose()
+  assert.equal(double.log.killed, 1)
+})
+
+test('probe stops when agy gives no start-up report or starts another model', async t => {
+  for (const [changes, code] of [[{ noInit: true }, 'neon_start_failed'], [{ initModel: 'gemini-4-carbon-high' }, 'neon_selection_mismatch']]) {
+    const double = fakeAgy(changes)
+    const report = await (await seatWith(t, double)).seat.probe({ selection })
+    assert.equal(report.code, code)
+    assert.equal(report.authorize, undefined)
+    assert.equal(double.log.inputs.length, 0)
+  }
+})
+
+test('one turn returns the reply bound to the conversation agy opened', async t => {
+  const { double, permit, result } = await turn(t)
+  assert.equal(permit.nativeSessionId, 'conversation-1')
+  assert.equal(result.text, '收到')
+  assert.deepEqual([result.model, result.effort], ['gemini-4-neon-high', 'high'])
+  assert.deepEqual(result.selectionEvidence, { model: 'session', effort: 'session' })
+  assert.deepEqual(result.route, { login: 'google', useCredits: false, permissionMode: 'request-review' })
+  assert.equal(double.log.inputs[0].message.content[0].text, '测试')
+  assert.equal((await permit.execute({ text: '再来', handoffs: [] })).stopped, '同一许可不能发送两次')
+  assert.equal(double.log.inputs.length, 1)
+})
+
+test('a previous conversation is continued when agy still has it, and replaced by a new one when it does not', async t => {
+  const kept = fakeAgy()
+  const first = await (await seatWith(t, kept)).seat.probe({ selection, resumeSessionId: 'conversation-9' })
+  assert.equal(first.facts.resumed, true)
+  const permit = await first.authorize({ taskId: 'T', opId: 'T/neon', selection, scope: 'single' })
+  assert.deepEqual([permit.nativeSessionId, permit.resumed], ['conversation-9', true])
+  const context = { lines: [{ author: 'yan', text: '大家好' }, { author: 'claude', text: '你好' }], omitted: 0 }
+  await permit.execute({ text: '继续', handoffs: [], context })
+  const sent = kept.log.inputs[0].message.content[0].text
+  assert.match(sent, /^以下是房间里在你上次发言之后的记录/)
+  assert.match(sent, /\[Yan\]: 大家好\n\[Claude\]: 你好/)
+  assert.match(sent, /现在 Yan 点名你。请回复下面这条：\n\n继续$/)
+  await first.dispose()
+
+  const lost = fakeAgy({ lost: true })
+  const second = await (await seatWith(t, lost)).seat.probe({ selection, resumeSessionId: 'conversation-9' })
+  assert.equal(second.state, 'ready')
+  assert.equal(second.facts.resumed, false)
+  assert.equal(lost.log.spawns.length, 2)
+  assert.ok(!lost.log.spawns[1].args.includes('--conversation'))
+  const fresh = await second.authorize({ taskId: 'T', opId: 'T/neon', selection, scope: 'single' })
+  assert.deepEqual([fresh.nativeSessionId, fresh.resumed], ['conversation-1', false])
+  await fresh.execute({ text: '继续', handoffs: [], context })
+  assert.match(lost.log.inputs[0].message.content[0].text, /^你在 AI Room 群聊房间里[\s\S]*以下是房间里最近的记录/)
+  await second.dispose()
+})
+
+test('a continued conversation is accepted: its inserted note is not a tool and its turn count is cumulative', async t => {
+  const { result } = await turn(t, { steps: [{ step_index: 1, state: 'DONE', step_type: 'system_message', duration_seconds: 0.0001 }],
+    result: { num_turns: 3 } })
+  assert.equal(result.text, '收到')
+})
+
+test('the credits switch is passed to agy only when it is turned on for the seat', async t => {
+  const double = fakeAgy()
+  const { seat } = await seatWith(t, double)
+  const report = await seat.probe({ selection, allowCredits: true })
+  assert.equal(report.facts.useCredits, true)
+  assert.equal(double.log.spawns[0].args.at(-1), '{"useG1Credits":true}')
+  await report.dispose()
+})
+
+test('tools, errors, denied actions, another conversation, failure and silence never yield a reply', async t => {
+  for (const [changes, pattern] of [
+    [{ steps: [{ step_index: 1, state: 'ACTIVE', step_type: 'tool_call', tool_name: 'run_command' }] }, /工具调用（run_command）/],
+    [{ steps: [{ step_index: 1, state: 'DONE', step_type: 'call_mcp_tool' }] }, /未识别的步骤（call_mcp_tool）/],
+    [{ steps: [{ step_index: 1, state: 'ERROR', step_type: 'agent_response' }] }, /本轮出错/],
+    [{ otherConversation: 'conversation-2' }, /另一个会话/],
+    [{ result: { status: 'ERROR' } }, /未成功/],
+    [{ result: { denied_actions: [{ tool: 'run_command' }], response: '' } }, /被拒绝/],
+    [{ result: { response: ' \n' } }, /没有正文/],
+  ]) {
+    const { result } = await turn(t, changes)
+    assert.match(result.stopped, pattern)
+    assert.equal(result.text, undefined)
+  }
+  const controller = new AbortController()
+  setTimeout(() => controller.abort(), 20)
+  assert.match((await turn(t, { hang: true }, controller.signal)).result.stopped, /已取消/)
+})
+
+test('the offline switch keeps the seat closed', async t => {
+  const double = fakeAgy()
+  const { seat } = await seatWith(t, double, { offline: () => true })
+  assert.equal((await seat.probe({ selection })).code, 'offline')
+  assert.equal(double.log.spawns.length, 0)
+})

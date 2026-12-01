@@ -1,0 +1,8 @@
+node_modules/
+.qa/
+dist/
+.vite/
+.DS_Store
+
+# Runtime ledger and per-seat working folders
+p1/live/state/

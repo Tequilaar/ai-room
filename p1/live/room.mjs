@@ -1,0 +1,502 @@
+import { randomUUID } from 'node:crypto'
+import { constants, closeSync, lstatSync, mkdirSync, openSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+
+const seats = ['neon', 'claude', 'codex']
+const bySeat = (value) => Object.fromEntries(seats.map(seat => [seat, value]))
+const followingSeat = task => task.scope === 'single' ? undefined : seats[seats.indexOf(task.seat) + 1]
+const active = task => task && !['completed', 'aborted'].includes(task.state)
+const canAskAnotherSeat = (task, seat) => task?.state === 'blocked' && !task.opId && task.seat !== seat
+const textValue = value => typeof value === 'string' && value.trim().length > 0
+const equalChoice = (a, b) => a && b && a.model === b.model && a.effort === b.effort
+const choiceOf = value => ({ model: value.model, effort: value.effort })
+const choiceFields = ['model', 'effort']
+const verifiedSource = source => source === 'session' || source === 'response'
+const sourcesOf = sources => Object.fromEntries(choiceFields.map(key => [
+  key, ['response','session','request'].includes(sources?.[key]) ? sources[key] : 'unknown',
+]))
+const statedSource = source => source === 'request' || verifiedSource(source)
+// Before a send, both fields must at least be stated on the request to the official client.
+const bothStated = sources => choiceFields.every(key => statedSource(sources?.[key]))
+// After a send, the provider itself must report the answering model. Effort may stay as requested.
+const modelConfirmed = sources => verifiedSource(sources?.model) && statedSource(sources?.effort)
+const routeFacts = route => {
+  if (!route || typeof route !== 'object' || Array.isArray(route)) return null
+  const entries = Object.entries(route).filter(([key, value]) => key.length <= 40 &&
+    (value === null || typeof value === 'boolean' || (typeof value === 'string' && value.length <= 80)))
+  return entries.length && entries.length <= 16 ? Object.fromEntries(entries) : null
+}
+const refsEqual = (a,b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v,i) => v === b[i])
+
+const error = (message, status = 409) => Object.assign(new Error(message), { status, statusCode: status })
+const blocked = (seat, code, reason) => ({ provider: seat, state: 'blocked', code, reason, facts: {} })
+
+function openLedger(directory, mode) {
+  mkdirSync(directory, { mode: 0o700, recursive: true })
+  if (!lstatSync(directory).isDirectory()) throw error('房间目录不可用。', 503)
+  const file = resolve(directory, 'room.sqlite')
+  // SQLite also stores journals in this directory. Create the database privately.
+  const fd = openSync(file, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600)
+  closeSync(fd)
+  if (!lstatSync(file).isFile()) throw error('房间账本不可用。', 503)
+  const db = new DatabaseSync(file)
+  try {
+    db.exec('PRAGMA locking_mode=EXCLUSIVE; PRAGMA synchronous=FULL; BEGIN EXCLUSIVE;')
+    db.exec('CREATE TABLE IF NOT EXISTS room (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, mode TEXT NOT NULL); CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, body TEXT NOT NULL);')
+    db.prepare('INSERT OR IGNORE INTO room VALUES(1,1,?)').run(mode)
+    const header = db.prepare('SELECT version, mode FROM room WHERE id=1').get()
+    if (header.version !== 1 || header.mode !== mode) throw error('账本版本或运行模式不一致，已停止。')
+    db.exec('COMMIT')
+    return db
+  } catch (cause) {
+    db.close()
+    if (cause.errcode === 5 || cause.errcode === 6) throw error('此房间已有写入进程。')
+    throw cause
+  }
+}
+
+// Both startup and local commands project state from the same immutable ledger.
+function apply(view, event, mode) {
+  const { kind, seat, opId, taskId } = event
+  if (event.seq !== view.events.length + 1 || event.event_id !== 'evt-'+event.seq || event.task_id !== taskId || !textValue(event.text)) throw error('账本事件不连续或正文无效。', 503)
+  if (kind === 'message') {
+    if (taskId !== null || opId !== null || seat !== null || event.actor !== 'yan') throw error('房间发言错误关联了席位或任务。',503)
+  } else if (kind === 'selection') {
+    if (!seats.includes(seat) || !textValue(event.selection?.model) || !textValue(event.selection?.effort)) throw error('席位选择记录无效。', 503)
+    view.selections[seat] = choiceOf(event.selection)
+  } else if (kind === 'session') {
+    // Marks that this seat's next turn starts a new native session instead of continuing the last one.
+    if (!seats.includes(seat) || taskId !== null || opId !== null) throw error('会话记录无效。', 503)
+  } else if (kind === 'credits') {
+    // Per seat: may the provider go on with paid credits once the plan's included quota is used up?
+    if (!seats.includes(seat) || typeof event.allow !== 'boolean' || taskId !== null) throw error('额度设置记录无效。', 503)
+    view.credits[seat] = event.allow
+  } else if (kind === 'original') {
+    const single = event.scope === 'single'
+    const previous = view.task
+    const separateAsk = single && canAskAnotherSeat(previous,seat) && event.afterBlockedTask === previous.id
+    if ((active(previous) && !separateAsk) || (event.afterBlockedTask && !separateAsk) ||
+        !textValue(taskId) || (single ? !seats.includes(seat) : event.scope !== undefined || seat !== seats[0])) {
+      throw error('账本任务顺序无效。', 503)
+    }
+    view.task = { id: taskId, state: 'ready', seat, opId: null, reason: '', ...(single ? {scope:'single'} : {}),
+      ...(separateAsk && previous.scope !== 'single' ? {returnTo:previous} : {}) }
+  } else {
+    if (!active(view.task) || taskId !== view.task.id || seat !== view.task.seat) throw error('账本事件与活跃任务不符。', 503)
+    const task = view.task
+    switch (kind) {
+      case 'dispatch':
+        if (task.state !== 'ready' || opId !== taskId + '/' + seat || !equalChoice(event.selection, view.selections[seat])) throw error('派发记录无效。', 503)
+        if (mode === 'local' && (!textValue(event.nativeSessionId) || !bothStated(event.selectionEvidence))) throw error('缺少发送进程的型号或档位依据。',503)
+        Object.assign(task, { state: 'running', opId, reason: '' })
+        break
+      case 'blocked':
+        if (task.opId) throw error('已提交的操作不能标为未发送。', 503)
+        Object.assign(task, { state: 'blocked', reason: event.text }); break
+      case 'interrupted':
+        if (opId !== task.opId) throw error('中断记录的操作编号不符。', 503)
+        Object.assign(task, { state: 'interrupted_needs_review', reason: event.text }); break
+      case 'resume':
+        if (task.opId || !['blocked', 'interrupted_needs_review'].includes(task.state)) throw error('缺少继续执行的依据。', 503)
+        Object.assign(task, { state: 'ready', reason: '' }); break
+      case 'artifact':
+      case 'receipt': {
+        const dispatch = view.events.findLast(e => e.kind === 'dispatch' && e.opId === opId)
+        if (task.state !== 'running' || task.opId !== opId || !dispatch || !equalChoice(event.selection,dispatch.selection) ||
+            !textValue(event.nativeSessionId) || (dispatch.nativeSessionId && event.nativeSessionId !== dispatch.nativeSessionId) ||
+            (mode === 'local' && !modelConfirmed(event.selectionEvidence))) throw error('回执或产物与派发记录不符。', 503)
+        if (kind === 'artifact') {
+          const previous = view.events.findLast(e => e.opId === opId)
+          const attachment = event.attachments?.[0]
+          if (previous !== dispatch || !refsEqual(event.refs,dispatch.refs) || event.attachments?.length !== 1 ||
+              attachment?.id !== event.event_id+'/text' || attachment.text !== event.text) throw error('产物记录或原文引用不一致。',503)
+        } else {
+          const artifact = view.events.at(-1)
+          if (artifact?.kind !== 'artifact' || artifact.opId !== opId || artifact.nativeSessionId !== event.nativeSessionId ||
+              !refsEqual(event.refs,[dispatch.event_id,artifact.event_id]) ||
+              choiceFields.some(key => artifact.selectionEvidence?.[key] !== event.selectionEvidence?.[key])) {
+            throw error('回执未关联对应的产物、会话或选择依据。',503)
+          }
+        }
+        break
+      }
+      case 'handoff':
+      case 'complete': {
+        const receipt = view.events.at(-1)
+        if (task.state !== 'running' || opId !== task.opId || receipt?.kind !== 'receipt' || receipt.opId !== opId ||
+            !refsEqual(event.refs,[receipt.event_id]) || !refsEqual(event.handoff_refs,[receipt.refs[1]])) throw error('缺少对应回执。', 503)
+        const nextSeat = followingSeat(task)
+        if (kind === 'handoff' && nextSeat === event.toSeat) Object.assign(task, { state: 'ready', seat: nextSeat, opId: null })
+        else if (kind === 'complete' && !nextSeat) Object.assign(task, { state: 'completed', opId: null })
+        else throw error('交接顺序无效。', 503)
+        break
+      }
+      case 'abort':
+        Object.assign(task, { state: 'aborted', reason: event.text }); break
+      default: throw error('账本包含不支持的事件。', 503)
+    }
+    // A standalone question may run while the relay is waiting before a send.
+    // Return to that same waiting stage, without scheduling it, when the question ends.
+    if (task.returnTo && ['blocked','completed','aborted'].includes(task.state)) view.task = task.returnTo
+  }
+  view.events.push(event)
+}
+
+async function inspected(provider, seat, selection, signal, allowCredits = false, resumeSessionId = null) {
+  const check = signal && typeof provider?.probe === 'function' ? provider.probe : provider?.inspect
+  if (typeof check !== 'function') return blocked(seat, 'no_provider', '此席位没有已安装的连接器。')
+  try {
+    const report = await check.call(provider, { selection: structuredClone(selection), signal, allowCredits: allowCredits === true,
+      ...(signal ? { resumeSessionId } : {}) })
+    if (!report || (report.provider && report.provider !== seat) || !['ready', 'blocked'].includes(report.state)) {
+      return blocked(seat, 'invalid_inspection', '无法确认此席位的检查结果。')
+    }
+    return { provider: seat, state: report.state, code: report.code ?? report.state,
+      reason: report.reason ?? '', facts: structuredClone(report.facts ?? {}),
+      ...(signal && typeof report.authorize === 'function' ? {authorize:report.authorize.bind(report)} : {}),
+      ...(signal && typeof report.dispose === 'function' ? {dispose:report.dispose.bind(report)} : {}) }
+  } catch {
+    return blocked(seat, 'inspection_failed', '席位检查未完成，未发送。')
+  }
+}
+
+function cancellable(work, signal) {
+  if (signal.aborted) return Promise.reject(signal.reason)
+  return new Promise((ok, fail) => {
+    const onAbort = () => fail(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+    Promise.resolve().then(() => {
+      signal.throwIfAborted()
+      return work()
+    }).then(ok, fail).finally(() => signal.removeEventListener('abort', onAbort))
+  })
+}
+
+export async function openRoom({ directory, providers, mode = 'local' }) {
+  if (!['local', 'protocol-fixture'].includes(mode)) throw error('不支持的房间模式。', 400)
+  const db = openLedger(directory, mode)
+  let view = { selections: bySeat(null), credits: bySeat(false), events: [], task: null }
+  let closing = false
+  let fault = false
+  let pending = null
+  let controller = null
+  const lastChecks = new Map()
+  try {
+    for (const row of db.prepare('SELECT seq,body FROM events ORDER BY seq').iterate()) {
+      const entry = JSON.parse(row.body)
+      if (row.seq !== entry.seq) throw error('账本序号不一致。')
+      apply(view, entry, mode)
+      // A later real send supersedes an earlier "stopped before sending" note for that seat.
+      if (mode === 'local' && entry.kind === 'dispatch') lastChecks.delete(entry.seat)
+      if (mode === 'local' && entry.kind === 'blocked' && entry.code) {
+        lastChecks.set(entry.seat,{selection:structuredClone(view.selections[entry.seat]),
+          report:{...blocked(entry.seat,entry.code,'上次点名：'+entry.text),facts:{lastCheckEvent:entry.event_id}}})
+      }
+    }
+  } catch (cause) { db.close(); throw cause }
+
+  function revision() { return view.events.length }
+  function commit(...changes) {
+    const next = { selections: structuredClone(view.selections), credits: structuredClone(view.credits),
+      task: structuredClone(view.task), events: view.events.slice() }
+    const batch = []
+    for (const change of changes) {
+      const seq = next.events.length + 1
+      const event = { seq, event_id: 'evt-' + seq, taskId: next.task?.id ?? null,
+        seat: next.task?.seat ?? null, opId: next.task?.opId ?? null, ...change }
+      event.actor = ['message','original','selection','credits','resume','abort'].includes(event.kind) ||
+        (event.kind === 'session' && !event.auto) ? 'yan' :
+        ['artifact','handoff'].includes(event.kind) ? event.seat : 'system'
+      event.task_id = event.taskId
+      event.idempotency_key = event.opId && ['dispatch','artifact','receipt','handoff','complete'].includes(event.kind)
+        ? event.opId + '/' + event.kind : event.event_id
+      const previousForTask = event.taskId && next.events.findLast(e => e.taskId === event.taskId)
+      event.native_session_map = { ...(previousForTask?.native_session_map ?? bySeat(null)) }
+      if (event.nativeSessionId && event.seat) event.native_session_map[event.seat] = event.nativeSessionId
+      event.refs ??= []
+      event.attachments ??= []
+      event.handoff_refs ??= []
+      apply(next, event, mode)
+      batch.push(event)
+    }
+    try {
+      db.exec('BEGIN IMMEDIATE')
+      const insert = db.prepare('INSERT INTO events(seq, body) VALUES(?, ?)')
+      for (const event of batch) insert.run(event.seq, JSON.stringify(event))
+      db.exec('COMMIT')
+      view = next
+    } catch (cause) {
+      try { db.exec('ROLLBACK') } catch {}
+      fault = true
+      controller?.abort()
+      throw cause
+    }
+  }
+
+  function interrupt(reason) {
+    const task = view.task
+    if (!fault && task && ['ready','running'].includes(task.state)) {
+      commit({ kind:'interrupted', text: reason || (task.opId ? '已记录派发，缺少可靠终态。禁止再次执行该操作。' :
+        '上阶段记录已保留。核对原文和交接后可继续尚未派发的席位。') })
+    }
+    controller?.abort()
+  }
+  // An old process may have died after intent or after committing a handoff.
+  // Restoring never schedules a worker.
+  try { interrupt() } catch (cause) { db.close(); throw cause }
+
+  // A seat continues its last completed native session while the same model and effort stay selected,
+  // no new session was requested since, and no later turn of that seat was left without a reply. It has already seen the room up to that turn's dispatch.
+  function seatMemory(seat, selection = view.selections[seat]) {
+    const receipt = view.events.findLast(e => e.kind === 'receipt' && e.seat === seat)
+    if (!receipt || !equalChoice(receipt.selection, selection)) return null
+    if (view.events.findLast(e => e.kind === 'session' && e.seat === seat)?.seq > receipt.seq) return null
+    // A later turn that was sent but never completed leaves an unanswered message in that session. Start clean instead.
+    if (view.events.some(e => e.kind === 'dispatch' && e.seat === seat && e.seq > receipt.seq)) return null
+    const dispatch = view.events.findLast(e => e.kind === 'dispatch' && e.opId === receipt.opId)
+    return dispatch ? { sessionId: receipt.nativeSessionId, seenThrough: dispatch.seq } : null
+  }
+  // What was said in the room outside the current task, as plain lines for a seat that was not addressed.
+  function roomLines(taskId, afterSeq, skipOwnRepliesOf) {
+    const all = []
+    for (const e of view.events) {
+      if (e.seq <= afterSeq || e.taskId === taskId) continue
+      if (e.kind === 'message') all.push({ author:'yan', text:e.text })
+      else if (e.kind === 'original') all.push({ author:'yan', to:e.scope === 'single' ? e.seat : 'relay', text:e.text })
+      else if (e.kind === 'artifact' && e.seat !== skipOwnRepliesOf) all.push({ author:e.seat, text:e.text })
+    }
+    const lines = []
+    let size = 0
+    for (const line of all.reverse()) {
+      const text = line.text.length > 4000 ? line.text.slice(0,4000) + '…（已截断）' : line.text
+      if (lines.length >= 40 || size + text.length > 24000) break
+      size += text.length
+      lines.unshift({ ...line, text })
+    }
+    return { lines, omitted: all.length - lines.length }
+  }
+
+  async function snapshot() {
+    if (closing || fault) throw error('本次房间写入已关闭，请核对本地账本。',503)
+    const state = structuredClone(view)
+    const reports = await Promise.all(seats.map(seat => {
+      const last = lastChecks.get(seat)
+      const selection = state.selections[seat]
+      if (last && ((!selection && !last.selection) || equalChoice(last.selection,selection))) {
+        return structuredClone(last.report)
+      }
+      return inspected(providers[seat], seat, selection, undefined, state.credits[seat])
+    }))
+    return { ...state, revision: state.events.length, mode, providers: Object.fromEntries(seats.map((s,i) => [s,reports[i]])),
+      sessions: Object.fromEntries(seats.map(seat => [seat,{ continues: mode === 'local' && Boolean(seatMemory(seat)) }])) }
+  }
+
+  async function step(signal) {
+    let dispose
+    async function check(provider, seat, selection, resumeSessionId) {
+      const report = await inspected(provider,seat,selection,mode === 'local' ? signal : undefined,view.credits[seat],resumeSessionId)
+      if (report.dispose) {
+        if (signal.aborted) await report.dispose()
+        else dispose=report.dispose
+      }
+      return report
+    }
+    try { await runSeat(signal,check) }
+    finally { if (dispose) await dispose() }
+  }
+
+  async function runSeat(signal,check) {
+    const { id: taskId, seat } = view.task
+    const opId = taskId + '/' + seat
+    const provider = providers[seat]
+    const selection = structuredClone(view.selections[seat])
+    const allowCredits = view.credits[seat] === true
+    const memory = mode === 'local' && selection ? seatMemory(seat, selection) : null
+    const resumeSessionId = memory?.sessionId ?? null
+    const stop = (text,code) => commit({ kind:'blocked', text, ...(code ? {code} : {}) })
+    if (!selection && !(mode === 'local' && view.task.scope === 'single' && provider?.probeWithoutSelection)) {
+      stop('请为本席位手动选择型号和推理档位。','selection_required'); return
+    }
+    // A user-directed task can open the selected native client. UI polling calls only inspect().
+    const report = await cancellable(() => check(provider,seat,selection,resumeSessionId),signal)
+    signal.throwIfAborted()
+    if (mode === 'local' && provider?.probe) {
+      const {provider:seatName,state,code,reason,facts} = report
+      if (state === 'blocked') lastChecks.set(seat,{selection,report:{provider:seatName,state,code,reason,facts}})
+      else lastChecks.delete(seat)
+    }
+    if (report.state !== 'ready') { stop(report.reason || '该席位未满足发送条件。', report.code); return }
+    if (!selection) { stop('请为本席位手动选择型号和推理档位。','selection_required'); return }
+    const events = view.events.filter(event => event.taskId === taskId)
+    const original = events.find(event => event.kind === 'original')
+    let execute
+    let boundSession = null
+    let preflightEvidence = null
+    let resumed = false
+    if (mode === 'protocol-fixture') {
+      if (typeof provider.execute === 'function') execute = provider.execute.bind(provider)
+    } else if (report.authorize || typeof provider.authorize === 'function') {
+      // Only a trusted, server-side connector can return this per-operation capability.
+      // It owns its checked native process: inspect() and browser input cannot grant it.
+      const authorize = report.authorize ?? provider.authorize.bind(provider)
+      const permit = await cancellable(() => authorize({ taskId, opId, selection: structuredClone(selection),
+        text:original.text,scope:view.task.scope ?? 'relay',allowCredits,resumeSessionId,signal }),signal)
+      signal.throwIfAborted()
+      if (permit?.state === 'blocked') { stop(permit.reason || '当前原生会话无法派发。',permit.code); return }
+      if (permit?.provider === seat && permit.taskId === taskId && permit.opId === opId &&
+          equalChoice(permit, selection) && textValue(permit.nativeSessionId) && typeof permit.execute === 'function' &&
+          bothStated(permit.selectionEvidence)) {
+        boundSession = permit.nativeSessionId
+        resumed = permit.resumed === true && boundSession === resumeSessionId
+        preflightEvidence = sourcesOf(permit.selectionEvidence)
+        execute = permit.execute.bind(permit)
+      }
+    }
+    if (!execute) { stop('缺少绑定本次操作、有效选择和同一原生会话的发送许可。'); return }
+    if (!equalChoice(selection,view.selections[seat]) || allowCredits !== (view.credits[seat] === true)) {
+      stop('预检期间选择或额度设置已变更，请核对后继续。'); return
+    }
+    const handoffs = events.filter(event => event.kind === 'artifact').map(event => ({
+      seat:event.seat, opId:event.opId, nativeSessionId:event.nativeSessionId, text:event.text, eventId:event.event_id,
+    }))
+    const inputs = [original.event_id, ...handoffs.map(h => h.eventId)]
+    // A continued session only needs what happened since its last turn; a new one gets the recent room record.
+    const context = mode !== 'local' ? undefined : resumed ? roomLines(taskId, memory.seenThrough, seat) : roomLines(taskId, 0, null)
+    commit({ kind:'dispatch', opId, selection, text:'已登记本次派发意图。', refs:inputs, ...(allowCredits ? {allowCredits} : {}),
+      ...(resumed ? {resumed} : {}), ...(context?.lines.length ? {contextLines:context.lines.length} : {}),
+      ...(boundSession ? {nativeSessionId:boundSession,selectionEvidence:preflightEvidence} : {}) })
+    const dispatchId = view.events.at(-1).event_id
+    const result = await cancellable(() => execute({ taskId, opId, text:original.text, handoffs, selection: structuredClone(selection),
+      ...(context ? {context} : {}), signal }), signal)
+    signal.throwIfAborted()
+    if (result?.taskId !== taskId || result.opId !== opId) {
+      interrupt('回执无法关联本任务及原操作。停止交接，禁止补发。'); return
+    }
+    if (!textValue(result.nativeSessionId) || (boundSession && result.nativeSessionId !== boundSession)) {
+      interrupt('原生会话未知或与发送时不符。停止交接，禁止补发。'); return
+    }
+    if (result.sessionLost === true && textValue(result.stopped)) {
+      interrupt('没有发出：' + result.stopped.slice(0,200) + '。中止本任务后可重新点名。')
+      commit({ kind:'session', seat, taskId:null, opId:null, auto:true, text:'上一轮会话无法接续，下次点名这一席将开新会话。' })
+      return
+    }
+    if (textValue(result.stopped)) {
+      interrupt('席位已发出消息，但回复不能采用：' + result.stopped.slice(0,200) + '。停止交接，禁止补发。'); return
+    }
+    const resultSelectionEvidence = sourcesOf(result.selectionEvidence)
+    // A native response may omit effort. Preserve a same-process pre-send reading for that field,
+    // but never use it to erase a reported deviation or a claimed observation with no value.
+    const inconsistent = choiceFields.some(key => result[key] != null
+      ? result[key] !== selection[key]
+      : verifiedSource(resultSelectionEvidence[key]) || !preflightEvidence)
+    if (inconsistent) {
+      interrupt('回执中的型号或档位未确认或偏离手选组合。停止交接，保留原选择，禁止补发。'); return
+    }
+    if (!textValue(result.text)) {
+      interrupt('未收到可核对的正文。停止交接，禁止补发。'); return
+    }
+    const selectionEvidence = Object.fromEntries(choiceFields.map(key => [key,
+      verifiedSource(resultSelectionEvidence[key]) ? resultSelectionEvidence[key] : preflightEvidence?.[key] ?? resultSelectionEvidence[key],
+    ]))
+    if (mode === 'local' && !modelConfirmed(selectionEvidence)) {
+      interrupt('回执没有报告实际应答的型号。停止交接，保留原选择，禁止补发。'); return
+    }
+    const output = { opId, selection, selectionEvidence, resultSelectionEvidence, nativeSessionId: result.nativeSessionId }
+    const route = routeFacts(result.route)
+    const artifactId = 'evt-' + (revision()+1)
+    const receiptId = 'evt-' + (revision()+2)
+    const nextSeat = followingSeat(view.task)
+    commit({ ...output, kind:'artifact', text:result.text, refs:inputs,
+      attachments:[{id:artifactId + '/text',name:seat+'.txt',text:result.text}] },
+      { ...output, ...(route ? {route} : {}), kind:'receipt', text:'已按操作编号与原生会话登记回执；型号与档位的读数来源分别保存。', refs:[dispatchId,artifactId] },
+      nextSeat ? { kind:'handoff', opId, toSeat:nextSeat, text:'已把结果交给下一席。', refs:[receiptId], handoff_refs:[artifactId] } :
+        { kind:'complete', opId, text:view.task.scope === 'single' ? '已收到指定席位的回执。' : '三席回执已收齐。', refs:[receiptId], handoff_refs:[artifactId] })
+  }
+
+  function schedule() {
+    if (pending) return
+    controller = new AbortController()
+    const {signal} = controller
+    pending = (async () => {
+      await new Promise(resolve => setImmediate(resolve))
+      while (!closing && !fault && !signal.aborted && view.task?.state === 'ready') await step(signal)
+    })().catch(() => {
+      if (closing || fault || signal.aborted) return
+      if (view.task?.state === 'running') interrupt()
+      else if (view.task?.state === 'ready') commit({kind:'blocked',text:'连接器未完成发送前检查。'})
+    }).finally(() => {
+      pending = null
+      controller = null
+      if (!closing && !fault && view.task?.state === 'ready') schedule()
+    })
+  }
+  async function whenIdle() { while (pending) await pending }
+
+  async function dispatch(cmd) {
+    if (closing || fault) throw error('房间已停止写入。',503)
+    if (!cmd || !Number.isSafeInteger(cmd.revision) || cmd.revision !== revision()) throw error('房间已更新，请刷新读取最新记录。')
+    switch (cmd.type) {
+      case 'note':
+        if (!textValue(cmd.text)) throw error('请输入群聊原文。',400)
+        commit({kind:'message',taskId:null,seat:null,opId:null,text:cmd.text})
+        break
+      case 'pause':
+        if (!['ready','running'].includes(view.task?.state)) throw error('当前没有可暂停的派发。')
+        interrupt(view.task.opId ? '本机已暂停派发，远端取消与原提交结果未确认。禁止补发。' :
+          '本机已暂停。核对原文及已交接产物后，可继续尚未派发的席位。')
+        break
+      case 'select':
+        if (!seats.includes(cmd.seat) || !textValue(cmd.model) || !textValue(cmd.effort)) throw error('请提供有效席位、型号和档位。',400)
+        if (!equalChoice(view.selections[cmd.seat],cmd)) {
+          commit({ kind:'selection', seat:cmd.seat, taskId:null, opId:null, selection:choiceOf(cmd), text:'已保存手动选择。' })
+        }
+        break
+      case 'reset':
+        if (!seats.includes(cmd.seat)) throw error('请选择要开新会话的席位。',400)
+        if (seatMemory(cmd.seat)) commit({ kind:'session', seat:cmd.seat, taskId:null, opId:null, text:'已要求：下次点名这一席时开新会话。' })
+        break
+      case 'credits':
+        if (!seats.includes(cmd.seat) || typeof cmd.allow !== 'boolean') throw error('请提供有效席位和额度设置。',400)
+        if (view.credits[cmd.seat] !== cmd.allow) {
+          commit({ kind:'credits', seat:cmd.seat, taskId:null, opId:null, allow:cmd.allow,
+            text:cmd.allow ? '已允许：订阅额度用完后继续使用 credits。' : '已关闭：订阅额度用完后不使用 credits。' })
+          lastChecks.delete(cmd.seat)
+        }
+        break
+      case 'ask':
+      case 'start': {
+        if (!textValue(cmd.text)) throw error('请输入任务原文。',400)
+        const single = cmd.type === 'ask'
+        if (single && !seats.includes(cmd.seat)) throw error('请选择要提问的席位。',400)
+        const separateAsk = single && canAskAnotherSeat(view.task,cmd.seat)
+        if (active(view.task) && !separateAsk) throw error('当前已有活跃任务。')
+        commit({kind:'original',seat:single ? cmd.seat : seats[0],opId:null,taskId:randomUUID(),text:cmd.text,
+          ...(single ? {scope:'single'} : {}), ...(separateAsk ? {afterBlockedTask:view.task.id} : {})})
+        schedule()
+        break
+      }
+      case 'continue':
+        if (!['blocked','interrupted_needs_review'].includes(view.task?.state) || view.task.opId) throw error('当前操作不能继续或重发。')
+        commit({kind:'resume',text:'已确认继续尚未派发的阶段。'})
+        schedule()
+        break
+      case 'abort':
+        if (!active(view.task)) throw error('没有可中止的任务。')
+        commit({kind:'abort',text:view.task.opId ? '本机停止，原提交远端结果未确认。' : '任务已中止。'})
+        controller?.abort()
+        break
+      default: throw error('不支持的房间操作。',400)
+    }
+    return snapshot()
+  }
+  return {
+    snapshot, dispatch, whenIdle,
+    async disconnect() { interrupt(); await whenIdle(); return snapshot() },
+    async close() {
+      if (closing) return
+      closing = true
+      try { interrupt(); await whenIdle() } finally { db.close() }
+    },
+  }
+}

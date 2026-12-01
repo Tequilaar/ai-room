@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>AI Room · Claude Code 专项预检</title>
+  <style>
+    :root{font:15px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",sans-serif;color:#27372e;background:#f4f4ed}
+    *{box-sizing:border-box}body{margin:0}h1,h2,h3,p,dl,ul,ol{margin:0}button,select{font:inherit}
+    header{background:#243c31;color:#f1f5ea}header div{max-width:1120px;padding:13px 28px;margin:auto;display:flex;align-items:center;gap:14px}
+    header strong{font-size:21px;letter-spacing:-.7px}header span{font-size:13px;color:#d4dfd3;border-left:1px solid #7d9783;padding-left:14px}
+    main{max-width:1120px;margin:auto;padding:36px 28px 48px}h1{font-size:clamp(28px,4vw,40px);line-height:1.24;margin-bottom:8px;letter-spacing:-1px}
+    .lead{color:#5d6457;max-width:72ch}.grid{display:grid;grid-template-columns:minmax(245px,.8fr) minmax(0,1.7fr);gap:20px;align-items:start;margin-top:24px}
+    aside,section{background:#fff;border:1px solid #d5dccd;border-radius:15px;padding:20px}
+    .side{display:grid;gap:14px}h2{font-size:19px;color:#273c2c}h3,dt,.label{font-size:13px;color:#55664f;font-weight:630}
+    .evidence-copy p{margin:4px 0 9px}.evidence-copy p:last-child{margin-bottom:0}a{color:#255c42;text-underline-offset:3px}
+    .links{display:grid;gap:6px;margin-top:10px}.field{display:grid;gap:7px}.field span{font-weight:620;font-size:14px}
+    select{min-width:0;width:100%;padding:8px 6px;border-radius:8px;color:inherit;background:#fdfef9;border:1px solid #b9c9b8}
+    :focus-visible{outline:3px solid #3a8061;outline-offset:3px}button{margin-top:12px;width:100%;padding:9px 14px;border:0;border-radius:8px;background:#2c6548;color:white;font-weight:620;cursor:pointer}
+    button:hover{background:#204e35}.top{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+    .closed{padding:3px 10px;border-radius:14px;font-size:12px;font-weight:680;background:#f5e9d8;color:#774819}
+    .scope{color:#697360;font-size:13px;margin:6px 0 12px}.reason{font-size:16px}
+    .metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 15px;margin-top:16px;padding:14px 0;border-block:1px solid #e1e6db}
+    dd{margin:3px 0 0;font-weight:630;overflow-wrap:anywhere}.binding{margin:10px 0;color:#526348;overflow-wrap:anywhere}.detail{margin-top:17px}
+    ul,ol{padding-left:22px;overflow-wrap:anywhere}.checks{padding:0;list-style-type:none}.checks li{padding:8px 0;border-bottom:1px solid #e6e9e1}
+    .checks small{display:block;color:#596453}.flag{margin-left:8px;color:#68512e;font-size:12px}.flag[data-outcome=pass]{color:#306147}
+    @media(max-width:750px){main{padding:24px 16px}.grid{grid-template-columns:1fr;gap:12px}.side{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+    header div{padding:11px 16px}aside,section{padding:15px}.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
+    @media(max-width:480px){.side{display:flex;flex-direction:column}.metrics{gap:7px 10px}}
+  </style>
+</head>
+<body>
+  <header><div><strong>AI Room</strong><span>本地预检</span></div></header>
+  <main>
+    <h1>Claude Code 专项预检</h1>
+    <p class="lead">核对可执行文件来源，以及所选型号、推理档位与计费条件。所有剧本在浏览器内运行。</p>
+    <div class="grid">
+      <div class="side">
+        <aside>
+          <form aria-label="本地契约验收">
+            <label class="field"><span>验收剧本</span><select id="scenario"></select></label>
+            <button type="submit">运行离线检查</button>
+          </form>
+        </aside>
+        <aside class="evidence-copy" aria-label="本机证据">
+          <h2>证据与局限</h2>
+          <h3>已核实</h3><p id="verified">本机 arm64 版 2.1.317 的文件摘要与 Homebrew 同版记录一致。独立离线核对通过了代码页、CMS 签名与时间戳检查。</p>
+          <h3>待确认</h3><p id="uncertain">当前环境的 Apple 原生严格验签未通过。Anthropic 发布清单的 GPG 验签、实际订阅计费路径和整轮型号档位仍待核实。</p>
+          <nav class="links" aria-label="证据文件">
+            <a href="./README.md">预检结论与复核方式</a>
+            <a href="./evidence/signature.json">本机签名核验</a>
+            <a href="./evidence/cli-config.json">本机 CLI 配置核对</a>
+            <a href="./evidence/release.md">版本发布与校验记录</a>
+            <a href="./evidence/policy-official.md">官方政策与合同依据</a>
+          </nav>
+        </aside>
+      </div>
+      <section aria-labelledby="heading" aria-live="polite">
+        <div class="top"><h2 id="heading"></h2><strong id="status" class="closed"></strong></div>
+        <p id="scope" class="scope"></p><p id="reason" class="reason"></p>
+        <dl class="metrics">
+          <div><dt>客户端策略</dt><dd id="policy"></dd></div>
+          <div><dt>真实模型请求</dt><dd id="real"></dd></div>
+          <div><dt>拟发送次数</dt><dd id="sends"></dd></div>
+        </dl>
+        <p id="binding" class="binding"></p>
+        <div class="detail"><h3>逐项核对</h3><ul class="checks" id="checks"></ul></div>
+        <div class="detail"><h3>阻断原因</h3><ul id="blockers"></ul></div>
+        <div class="detail"><h3>本地记录</h3><ol id="trace"></ol></div>
+      </section>
+    </div>
+  </main>
+  <script type="module" id="entry">
+    import { scenarioNames, runScenario } from './policy.mjs'
+    const el = id => document.getElementById(id)
+    const scene = el('scenario')
+    const policies = { unverified: '尚未核实', rejected: '预检拒绝', client_only: '仅客户端条件满足' }
+    const verdicts = { pass: '通过', fail: '未通过', unknown: '待确认' }
+    for (const [key,label] of Object.entries(scenarioNames)) scene.add(new Option(label,key))
+    scene.value = 'current'
+    function textNode(tag,text) { const node = document.createElement(tag); node.textContent = text; return node }
+    function list(id,items) { el(id).replaceChildren(...items.map(item => textNode('li',item))) }
+    function render() {
+      const result = runScenario(scene.value)
+      el('heading').textContent = scene.selectedOptions[0].text
+      el('scope').textContent = scene.value === 'current' ? '当前放行判断 · 依据本次预检' : '合成配置 · 离线演练'
+      el('status').textContent = '真实派发阻断'
+      el('status').dataset.state = result.status
+      el('reason').textContent = result.reason
+      el('policy').textContent = policies[result.cliPolicy]
+      el('policy').dataset.policy = result.cliPolicy
+      el('real').textContent = result.realRequests
+      el('sends').textContent = result.simulatedSends
+      el('binding').textContent = '核对的型号与档位 · ' + [result.model, result.effort].join(' / ')
+      const checks = result.checks.map(check => {
+        const row = document.createElement('li')
+        row.dataset.check = check.id
+        const flag = textNode('span',verdicts[check.status]); flag.className = 'flag'; flag.dataset.outcome = check.status
+        row.append(textNode('strong',check.label), flag, textNode('small',check.detail))
+        return row
+      })
+      el('checks').replaceChildren(...checks)
+      list('blockers',result.blockers)
+      list('trace',result.trace)
+    }
+    scene.addEventListener('change',render)
+    document.querySelector('form').addEventListener('submit',event => { event.preventDefault(); render() })
+    render()
+  </script>
+</body>
+</html>

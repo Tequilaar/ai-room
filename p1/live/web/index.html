@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>AI Room · 四席协作房间</title>
+  <link rel="stylesheet" href="./room.css">
+  <script type="module" src="./room.js"></script>
+</head>
+<body>
+  <header class="window-bar">
+    <div class="brand"><span class="room-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>AI Room</div>
+    <div class="bar-content"><span>协作房间</span><button type="button" class="quiet" id="refresh">刷新状态</button></div>
+  </header>
+  <main class="room">
+    <aside class="rail" aria-label="房间席位">
+      <h2>房间成员</h2>
+      <ul class="roster" id="roster"></ul>
+      <div class="rail-mode"><span class="eyebrow">运行模式</span><strong id="mode" role="status">读取中</strong></div>
+    </aside>
+    <section class="conversation" aria-labelledby="room-title">
+      <h1 id="room-title">四席协作房间</h1>
+      <p class="mode-note" id="mode-note"></p>
+      <p id="notice" role="alert" hidden></p>
+      <section class="task-panel" aria-label="当前任务">
+        <div class="section-head"><h2>当前任务</h2><span class="badge" id="task-status" role="status">读取中</span></div>
+        <div id="task-detail"></div><p id="task-reason" hidden></p>
+        <div class="task-actions"><button type="button" class="quiet" id="pause" hidden>暂停派发</button><button type="button" class="quiet" id="continue" hidden>核对后继续</button><button type="button" class="danger" id="abort" hidden>中止任务</button></div>
+      </section>
+      <section class="thread" aria-labelledby="thread-title">
+        <div class="section-head"><h2 id="thread-title">群聊记录</h2><span class="count" id="event-count">—</span></div>
+        <p class="empty" id="empty-events">正在读取记录…</p>
+        <ol id="events" aria-label="按发生顺序排列的房间事件"></ol>
+      </section>
+      <form class="composer" id="start-form">
+        <label for="task-text">群聊输入</label>
+        <textarea id="task-text" rows="3" placeholder="输入发言或任务原文" required></textarea>
+        <div class="composer-foot">
+          <label for="recipient" class="recipient-label">召请对象
+            <select id="recipient" disabled>
+              <option value="relay">三席接力 · 基米氖 → Claude → Codex</option>
+              <option value="neon">仅基米氖</option><option value="claude">仅 Claude</option><option value="codex">仅 Codex</option>
+            </select>
+          </label>
+          <div class="composer-actions"><button id="note" type="submit" class="quiet" disabled>发言</button><button id="start" type="button" class="primary" disabled>@基米氖 开始接力</button></div>
+        </div>
+      </form>
+    </section>
+    <aside class="inspector" aria-label="设置与事件详情">
+      <section><h2>席位设置</h2><p class="hint">每席沿用上次保存的型号和档位。</p><div id="settings"></div></section>
+      <section id="inspection" aria-labelledby="inspection-title"><h2 id="inspection-title">事件详情</h2><div id="inspection-body"><p class="hint">选择一条群聊记录查看原文与交接。</p></div></section>
+    </aside>
+  </main>
+  <noscript>需要启用 JavaScript 才能读取本机房间。</noscript>
+</body>
+</html>

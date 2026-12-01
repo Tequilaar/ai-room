@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; connect-src 'none'; img-src data:; form-action 'none'; base-uri 'none'">
+  <link rel="icon" href="data:,">
+  <title>AI Room · Claude 单发准备单</title>
+  <style>
+    :root{font:16px/1.65 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:#212825;background:#f4f5f2}
+    *{box-sizing:border-box}main{max-width:780px;margin:32px auto;padding:32px clamp(18px,5vw,56px);background:white;border:1px solid #dfe3dd;border-radius:16px}
+    h1{font-size:clamp(25px,4vw,36px);line-height:1.2;margin:.4em 0}h2,summary{font-size:18px;font-weight:650}h2{margin:1.4em 0 .4em}
+    p,ul,ol{margin:.5em 0}li{margin:.4em 0}ul,ol{padding-left:1.5em}
+    a{color:#176250;text-underline-offset:3px}small{color:#4a5550}code,textarea{font: .92em/1.5 ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+    textarea{width:100%;height:4.7em;padding:12px;border:1px solid #abb8af;background:#f6faf6;color:#172e24;border-radius:8px;resize:vertical}
+    details{border-top:1px solid #dfe3dd;padding:12px 0;margin-top:8px}summary{cursor:pointer}footer{margin-top:20px}
+    @media(max-width:600px){main{margin:0;border:none;border-radius:0}}
+  </style>
+</head>
+<body><main>
+  <small>AI Room / Claude · 2026-12-01</small>
+  <h1>单次真实接入准备单</h1>
+  <p><strong>当前停在发送前。</strong> 目标由 Yan 确定。一次只提交下方这一条合成消息，使用现有个人订阅、标准速度和一个独立母会话。</p>
+
+  <h2>Yan 只需在 Claude 客户端查看三项</h2>
+  <ol>
+    <li><b>个人套餐。</b> 左下角的名字或头像 → Settings → Billing，查看当前个人套餐名称与有效状态。</li>
+    <li><b>Usage credits。</b> Settings → Usage → Usage credits，查看主开关是否为 Off。自动充值关闭、余额为零或设有消费上限，都不能代替主开关。若开启或无法查看，按原状说明即可。</li>
+    <li><b>本次指定的模型与 Effort。</b> 查看聊天发送按钮旁的模型菜单。候选示例有 Sonnet 5.5（<code>claude-sonnet-5-5</code>）与 Opus 5.5（<code>claude-opus-5-5</code>）。从该型号可选项中明确指定一个档位，例如 Medium 或 High。候选目录及客户端显示名还要与真实 CLI 会话核对。</li>
+  </ol>
+  <label for="reply">可复制到 AI Room 主对话的确认格式</label>
+  <textarea id="reply" readonly spellcheck="false">Claude 个人套餐＝____（有效／未知）；Usage credits＝Off／On／未看见；这次指定模型＝____，Effort＝____。是否授权预检通过后仅发送 1 条下列合成消息＝是／否。</textarea>
+  <p><small>只需上述文字。账号标识、订单、余额数字、订阅截图与令牌均无需提供。内部会话的标准速度由 AI Room 核对。</small></p>
+
+  <h2>交给 AI Room 的唯一业务消息</h2>
+  <label for="prompt">测试原文，可点入后按 ⌘A、⌘C 复制</label>
+  <textarea id="prompt" readonly spellcheck="false">Reply with exactly AI_ROOM_CLAUDE_OK_01 and nothing else.</textarea>
+  <p>期望正文为 <code>AI_ROOM_CLAUDE_OK_01</code>。单独在普通聊天中得到同样的文字，无法验证 AI Room 的接入。</p>
+
+  <details open><summary>发送前由 AI Room 核对</summary>
+    <ol>
+      <li><b>版本和来源。</b> 固定本机原版 <code>~/.local/share/claude/versions/2.1.317</code>。本轮只读核对文件仍可执行，软链接指向它，SHA-256 与既有 arm64 发布记录一致。Yan 的普通 Mac 会话对此版本严格验签退出 0。服务端当前接受度待测。<a href="../claude-preflight/evidence/user-session-signature.json">验签记录</a> · <a href="../claude-preflight/evidence/release.md">发布记录及摘要</a></li>
+      <li><b>订阅和费用。</b> 使用原版 CLI 自己的现有个人登录。受控启动不继承密钥、代理或云路由；由同进程报告的认证来源、个人套餐与直连供应商等非敏感读数正面确认。单独的 <code>apiKeySource=none</code> 无法排除网关或其他认证。与 Yan 看到的套餐、Usage credits Off 以及所选型号和上下文变体的套餐内权益对应。若有同会话用量报告，可交叉核对 <code>extra_usage.is_enabled=false</code>；缺失或 null 不能当作 Off。无法排除已有付费余额、独立 API credits 或 credits 专用变体时，发送量为零。</li>
+      <li><b>标准速度。</b> 在专用进程禁用 Fast mode，要求初始化控制响应明确报告 <code>fast_mode_state=off</code>。<code>on</code>、<code>cooldown</code> 或缺失均停止。本版本达到官方 2.1.219 的字段门槛。Effort 与速度分别核对。</li>
+      <li><b>型号和有效档位。</b> 用可用目录的 <code>resolvedModel</code> 与 <code>supportedEffortLevels</code> 核对候选组合。再从同一进程的 <code>system/init.model</code> 核对选中型号；普通集成收不到此消息的 effort。候选办法是先确认命令目录将 <code>/effort</code> 标为内置，单独读取 <code>/effort status</code> 并等待与该输入关联的命令结果。2.1.205 起此命令支持 <code>-p</code>。若不能在业务消息前取得这两项有效读数，或只能读到启动参数、默认别名、自动档，则停止。不得用一条探测模型消息取得首个读数。</li>
+      <li><b>干净上下文与零工具。</b> 新建空的临时非 Git 工作目录和新会话，使用固定合成系统提示。候选进程配置包括 <code>--safe-mode</code>、<code>--tools ""</code>、<code>--disallowedTools "mcp__*"</code>、严格空 MCP、<code>--no-session-persistence</code>、<code>--max-turns 1</code>。只给该进程禁更新和额外提示生成。发送前核对有效工具与 MCP 清单均为空；不能排除受管钩子、个人上下文或辅助生成就停止。<code>--bare</code> 跳过个人 OAuth，不用于此路线。</li>
+      <li><b>候补和次数。</b> 只在本次启动指定 <code>fallbackModel: []</code> 和 <code>switchModelsOnFlag: false</code>，核实最终生效来源。<code>/status</code> 不显示候补链，省略 <code>--fallback-model</code> 也不能证明链为空。常规重试上限设为零，不启用 retry watchdog，禁用流中断后改非流重发。官方仍记录了流端点返回 404 等例外，无法据此保证一个 HTTP 尝试。遇到额度已尽、受管配置冲突或无法验证时停止。本次不启用子代理或接力，不更改 AI Room 保存的母子分工。</li>
+    </ol>
+    <p>启动真实认证会话、读取账户用量和核对同进程生效值，均留在单独授权之后。本页没有启动器。</p>
+  </details>
+
+  <details><summary>发送一次以后，怎样判定结果</summary>
+    <ul>
+      <li><b>确认回复。</b> 先保存一条本地派发意图，将唯一操作关联到原会话和输入 UUID。核对同一主回复的 <code>assistant.message.model</code>、完整固定正文，以及关联的 <code>result/success</code> 和 <code>is_error=false</code>。输入回显或退出码 0 单独不算完成。确认没有工具调用、子任务或明确回退通知。</li>
+      <li><b>报告证据来源。</b> 型号分别保留发送前的有效值和回复报告值。档位保留同进程发送前的有效读数；若还有对应此次操作的可信请求观测，则另记。普通成功包缺失 effort 时原样标为“未报告”。无法从正文、思考时长或用量推断云端实际推理强度。</li>
+      <li><b>停止。</b> 套餐额度被拒、账单错误、型号不可用、明确换模或降档，立即结束后续派发；额度预警与明确拒绝分别记录。已收到 <code>model_refusal_fallback</code> 表示替代重试已经发生。断线或终态归属不清时记“已派发一次，结果待核对”。重开不补发，不换备用模型。</li>
+      <li><b>证据边界。</b> 记录 AI Room 送出的业务消息次数。固定文本能证明通路，单次测试不能审计供应商内部执行、隐含重试、最终账单或云端取消。CLI 的费用估算或用量汇总不替代订阅计费证据。</li>
+    </ul>
+  </details>
+  <details><summary>Anthropic 官方依据</summary>
+    <p><a href="https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan">个人订阅和非交互 CLI</a> · <a href="https://code.claude.com/docs/en/legal-and-compliance">原版 CLI 使用条件</a> · <a href="https://code.claude.com/docs/en/authentication">认证优先级</a> · <a href="https://support.claude.com/en/articles/12429409-manage-usage-credits-for-paid-claude-plans">Usage credits</a> · <a href="https://code.claude.com/docs/en/fast-mode">Fast mode</a></p>
+    <p><a href="https://support.claude.com/en/articles/8664678-change-the-model-effort-and-thinking-settings">客户端型号和档位</a> · <a href="https://code.claude.com/docs/en/model-config">模型、版本要求与回退</a> · <a href="https://code.claude.com/docs/en/commands">内置命令</a> · <a href="https://code.claude.com/docs/en/cli-reference">CLI 参数</a> · <a href="https://code.claude.com/docs/en/agent-sdk/typescript">初始化、用量和结果协议</a> · <a href="https://code.claude.com/docs/en/errors#tune-retry-behavior">重试边界</a></p>
+  </details>
+  <footer><a href="./index.html">打开已验收的分工模拟预览</a></footer>
+</main></body></html>

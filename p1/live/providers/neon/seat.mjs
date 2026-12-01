@@ -1,0 +1,204 @@
+// Neon seat: one real turn through the official Antigravity CLI (agy) in its stream-json mode, using
+// the Google login already on this Mac. The child gets a whitelisted environment and the per-session
+// setting useG1Credits, so whether AI Credits may be used after the plan quota runs out is decided
+// here and not by whatever the interactive CLI was last set to. agy reports the conversation and the
+// model before it has read any message; nothing is sent unless that model equals the manual choice.
+import { spawn } from 'node:child_process'
+import { constants } from 'node:fs'
+import { access, mkdir, readdir, writeFile } from 'node:fs/promises'
+import { userInfo } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { compose } from '../prompt.mjs'
+
+export const defaultBinary = () => join(userInfo().homedir, '.local', 'bin', 'agy')
+const seatDirectory = fileURLToPath(new URL('../../state/seats/neon/', import.meta.url))
+export const efforts = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max'])
+// agy model IDs carry the reasoning tier (gemini-4-neon-high). The two halves of a choice must agree.
+export const validSelection = selection => typeof selection?.model === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)+$/.test(selection.model) &&
+  efforts.includes(selection?.effort) && selection.model.endsWith('-' + selection.effort)
+export function cleanEnvironment() {
+  const account = userInfo()
+  return { HOME: account.homedir, USER: account.username, LOGNAME: account.username, PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8' }
+}
+export const launchArguments = ({ selection, useCredits = false, conversationId }) => ['--input-format', 'stream-json', '--output-format', 'stream-json',
+  '--model', selection.model, '--effort', selection.effort, '--sandbox', '--disable-slash-commands',
+  ...(conversationId ? ['--conversation', conversationId] : []),
+  '--settings', JSON.stringify({ useG1Credits: useCredits === true })]
+export const userMessage = text => JSON.stringify({ event: 'user', message: { role: 'user', content: [{ type: 'text', text }] } }) + '\n'
+
+const blocked = (code, reason, facts = {}) => ({ provider: 'neon', state: 'blocked', code, reason, facts })
+// system_message is the zero-length note agy inserts after the user's message when it continues a conversation.
+const plainSteps = ['user_input', 'agent_response', 'finish', 'system_message']
+
+// Global plugins can add rules and MCP tools to every agy session. Leave them out of this seat's
+// workspace by name; their contents are never read.
+async function excludeGlobalPlugins(cwd) {
+  let names = []
+  try {
+    names = (await readdir(join(userInfo().homedir, '.gemini', 'config', 'plugins'), { withFileTypes: true }))
+      .filter(entry => entry.isDirectory() && /^[a-zA-Z0-9._-]{1,128}$/.test(entry.name)).map(entry => entry.name).sort()
+  } catch {}
+  await mkdir(join(cwd, '.agents'), { recursive: true, mode: 0o700 })
+  await writeFile(join(cwd, '.agents', 'plugins.json'), JSON.stringify({ exclude: names }), { mode: 0o600 })
+}
+
+function open(child) {
+  const listeners = new Set()
+  let buffer = '', closed = false
+  const emit = event => { for (const listener of listeners) listener(event) }
+  const fail = () => { if (!closed) { closed = true; emit({ event: 'transport/closed' }) } }
+  child.stdout.setEncoding('utf8')
+  child.stdout.on('data', chunk => {
+    buffer += chunk
+    let end
+    while ((end = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, end).trim()
+      buffer = buffer.slice(end + 1)
+      if (!line) continue
+      try { emit(JSON.parse(line)) } catch { emit({ event: 'unreadable' }) }
+    }
+  })
+  child.stdin.on('error', fail)
+  child.once('error', fail)
+  child.once('close', fail)
+  return {
+    listen(listener) { listeners.add(listener); return () => listeners.delete(listener) },
+    write: text => { if (!closed) child.stdin.write(text) },
+    get closed() { return closed },
+    close() {
+      closed = true
+      if (child.exitCode !== null || child.signalCode !== null) return
+      child.stdin.end()
+      const fallback = setTimeout(() => child.kill('SIGKILL'), 1500)
+      child.once('close', () => clearTimeout(fallback))
+      child.kill('SIGTERM')
+    },
+  }
+}
+
+export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd = seatDirectory, startTimeoutMs = 30000,
+  turnTimeoutMs = 10 * 60 * 1000, offline = () => process.env.AIROOM_OFFLINE === '1' } = {}) {
+
+  async function inspect({ selection } = {}) {
+    if (!validSelection(selection)) {
+      return blocked('selection_required', '请为基米氖选择完整型号和档位，两者要一致（如 gemini-4-neon-high 配 high）。')
+    }
+    try { await access(binary, constants.X_OK) } catch { return blocked('cli_unavailable', '没有找到官方 agy CLI。') }
+    if (offline()) return blocked('offline', '本次运行关闭了真实发送。')
+    return { provider: 'neon', state: 'ready', code: 'ready', reason: '官方 CLI · 本机 Google 登录', facts: { loginChecked: false } }
+  }
+
+  // Called when the seat is addressed. Starts agy and waits for its start-up report; no message is written yet.
+  async function probe({ selection, signal, allowCredits, resumeSessionId } = {}) {
+    const report = await inspect({ selection })
+    if (report.state !== 'ready') return report
+    const credits = allowCredits === true
+    let link
+    // Starts agy and waits for its start-up report. Nothing has been written to it at this point.
+    const start = async conversation => {
+      const child = spawnFn(binary, launchArguments({ selection, useCredits: credits, conversationId: conversation }),
+        { cwd, shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnvironment() })
+      link = open(child)
+      signal?.addEventListener('abort', () => link.close(), { once: true })
+      return new Promise(resolve => {
+        const timer = setTimeout(() => done(null), startTimeoutMs)
+        const done = value => { clearTimeout(timer); unlisten(); resolve(value) }
+        const unlisten = link.listen(frame => {
+          if (frame.event === 'init') done(frame)
+          else done(null)
+        })
+      })
+    }
+    try {
+      await mkdir(cwd, { recursive: true, mode: 0o700 })
+      await excludeGlobalPlugins(cwd)
+      if (signal?.aborted) return blocked('probe_cancelled', '已中止本机基米氖检查。')
+      // Continue the seat's previous conversation when agy still has it; otherwise open a new one.
+      const wanted = typeof resumeSessionId === 'string' && resumeSessionId ? resumeSessionId : null
+      let init = wanted ? await start(wanted) : null
+      const resumed = init?.conversation_id === wanted && wanted !== null
+      if (!resumed) {
+        link?.close()
+        if (signal?.aborted) return blocked('probe_cancelled', '已中止本机基米氖检查。')
+        init = await start(null)
+      }
+      const conversationId = init?.conversation_id
+      if (!init || typeof conversationId !== 'string' || !conversationId) {
+        link.close()
+        return blocked(signal?.aborted ? 'probe_cancelled' : 'neon_start_failed',
+          signal?.aborted ? '已中止本机基米氖检查。' : '官方 agy 没有给出启动回执（可能未登录，或型号、档位不被接受），未发送。')
+      }
+      const facts = { loginChecked: true, model: typeof init.init?.model === 'string' ? init.init.model : null,
+        permissionMode: typeof init.init?.permission_mode === 'string' ? init.init.permission_mode : null, useCredits: credits, resumed }
+      if (facts.model !== selection.model) {
+        link.close()
+        return blocked('neon_selection_mismatch', '官方 agy 启动的型号是 ' + String(facts.model) + '，与手选不符，未发送。', facts)
+      }
+      return { ...report, facts, dispose: async () => link.close(),
+        authorize: input => authorize(link, conversationId, facts, input) }
+    } catch {
+      link?.close()
+      return blocked('neon_start_failed', '没有能启动官方 agy，未发送。')
+    }
+  }
+
+  async function authorize(link, conversationId, facts, { taskId, opId, selection, scope } = {}) {
+    if (offline() || !validSelection(selection) || link.closed || selection.model !== facts.model) return null
+    let used = false
+    return {
+      provider: 'neon', taskId, opId, model: selection.model, effort: selection.effort, nativeSessionId: conversationId,
+      selectionEvidence: { model: 'session', effort: 'session' }, resumed: facts.resumed,
+      execute: ({ text, handoffs, context, signal }) => {
+        const reply = { taskId, opId, nativeSessionId: conversationId }
+        if (used) return { ...reply, stopped: '同一许可不能发送两次' }
+        used = true
+        return runTurn({ link, conversationId, prompt: compose({ seat: 'neon', scope, text, handoffs, context, fresh: !facts.resumed }), signal, facts }).then(turn => turn.ok
+          ? { ...reply, model: selection.model, effort: selection.effort, text: turn.text, route: turn.route,
+            selectionEvidence: { model: 'session', effort: 'session' } }
+          : { ...reply, stopped: turn.reason, route: turn.route })
+      },
+    }
+  }
+
+  function runTurn({ link, conversationId, prompt, signal, facts }) {
+    return new Promise(resolve => {
+      let settled = false
+      const route = { login: 'google', useCredits: facts.useCredits, permissionMode: facts.permissionMode }
+      const finish = (reason, text) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        unlisten()
+        signal?.removeEventListener('abort', cancel)
+        resolve(reason ? { ok: false, reason, route } : { ok: true, text, route })
+      }
+      const cancel = () => finish('本机已取消，远端结果未知')
+      const timer = setTimeout(() => finish('等待回复超时，远端结果未知'), turnTimeoutMs)
+      const unlisten = link.listen(frame => {
+        if (frame.event === 'transport/closed') return finish('官方 agy 进程中断，远端结果未知')
+        if (frame.event === 'unreadable') return finish('官方 agy 输出了无法识别的内容')
+        const body = frame.event === 'step_update' ? frame.step_update : frame.event === 'result' ? frame.result : null
+        if (!body) return finish('官方 agy 输出了未知事件（' + String(frame.event) + '）')
+        if (body.conversation_id !== conversationId) return finish('回执属于另一个会话')
+        if (frame.event === 'step_update') {
+          if (body.state === 'ERROR') return finish('官方 agy 报告本轮出错')
+          if (body.tool_name !== undefined && body.tool_name !== 'finish') return finish('回复过程中出现了工具调用（' + String(body.tool_name) + '）')
+          if (!plainSteps.includes(body.step_type)) return finish('回复过程中出现了未识别的步骤（' + String(body.step_type) + '），可能是工具调用')
+          return
+        }
+        if (body.status !== 'SUCCESS' || body.error) return finish('官方 agy 报告本轮未成功')
+        if (Array.isArray(body.denied_actions) && body.denied_actions.length) return finish('本轮有被拒绝的操作请求')
+        // num_turns counts the whole conversation, so it grows when a conversation is continued. A second
+        // model call inside one turn only happens around a tool step, which is already refused above.
+        if (typeof body.response !== 'string' || !body.response.trim()) return finish('本轮结束但没有正文')
+        finish(null, body.response.trim())
+      })
+      if (signal?.aborted) return cancel()
+      signal?.addEventListener('abort', cancel, { once: true })
+      if (link.closed) return finish('官方 agy 进程中断，远端结果未知')
+      link.write(userMessage(prompt))
+    })
+  }
+  return { inspect, probe }
+}

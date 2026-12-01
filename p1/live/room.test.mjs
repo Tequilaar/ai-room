@@ -1,0 +1,686 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { DatabaseSync } from 'node:sqlite'
+import { openRoom } from './room.mjs'
+
+const seats = ['neon','claude','codex']
+const selection = seat => ({model: 'test-' + seat, effort:'test-high'})
+const inspect = async () => ({state:'ready',code:'fixture',reason:'local test',facts:{}})
+function fake(calls, impl) {
+  return Object.fromEntries(seats.map(seat => [seat,{ inspect, async execute(input) {
+    calls.push({seat,...structuredClone({...input,signal:undefined})})
+    const output = {taskId:input.taskId,opId:input.opId,...input.selection,text:'artifact '+seat,nativeSessionId:'test-session-'+seat}
+    return impl ? impl(seat,input,output) : output
+  } }]))
+}
+async function temporary(t) {
+  const directory = await mkdtemp(join(tmpdir(),'airoom-engine-'))
+  t.after(() => rm(directory,{force:true,recursive:true}))
+  return directory
+}
+async function command(room, cmd) {
+  return room.dispatch({...cmd,revision:(await room.snapshot()).revision})
+}
+async function choose(room) {
+  for (const seat of seats) await command(room,{type:'select',seat,...selection(seat)})
+}
+async function start(room) {
+  await choose(room)
+  await command(room,{type:'start',text:'  preserve\noriginal  '})
+}
+test('three seats retain pinned choices, original, handoffs, native sessions and receipts after restart',async t=>{
+  const directory=await temporary(t)
+  const calls=[]
+  const opts={directory,mode:'protocol-fixture',providers:fake(calls)}
+  const room=await openRoom(opts)
+  await start(room)
+  await room.whenIdle()
+  const done=await room.snapshot()
+  assert.equal(done.task.state,'completed')
+  assert.deepEqual(calls.map(c=>c.seat),seats)
+  assert.deepEqual(calls.map(c=>c.handoffs.map(h=>h.seat)),[[],['neon'],['neon','claude']])
+  assert(calls.every(c=>c.taskId===done.task.id && c.text==='  preserve\noriginal  '))
+  assert(calls.every(c=>c.selection.model==='test-'+c.seat && c.selection.effort==='test-high'))
+  assert.deepEqual(done.events.filter(e=>e.kind==='receipt').map(e=>e.seat),seats)
+  assert.deepEqual(done.events.at(-1).native_session_map,Object.fromEntries(seats.map(s=>[s,'test-session-'+s])))
+  assert.equal(new Set(done.events.map(e=>e.idempotency_key)).size,done.events.length)
+  done.selections.neon.model='tampered'
+  assert.equal((await room.snapshot()).selections.neon.model,'test-neon')
+  await room.close()
+  const restored=await openRoom(opts)
+  assert.deepEqual((await restored.snapshot()).events,done.events)
+  await restored.whenIdle()
+  assert.equal(calls.length,3)
+  await restored.close()
+  await assert.rejects(openRoom({...opts,mode:'local'}),/模式不一致/)
+})
+test('competing revision, second writer and automatic resume are rejected',async t=>{
+  const directory=await temporary(t)
+  const opts={directory,mode:'protocol-fixture',providers:fake([])}
+  const room=await openRoom(opts)
+  t.after(()=>room.close())
+  await assert.rejects(openRoom(opts),/已有写入进程/)
+  const outcomes=await Promise.allSettled(seats.slice(0,2).map(seat=>room.dispatch({type:'select',seat,...selection(seat),revision:0})))
+  assert.equal(outcomes.filter(o=>o.status==='fulfilled').length,1)
+  await command(room,{type:'start',text:'draft'})
+  await room.whenIdle()
+  assert.equal((await room.snapshot()).task.state,'blocked')
+  await assert.rejects(command(room,{type:'start',text:'second'}),/活跃任务/)
+  const seat=(await room.snapshot()).task.seat
+  await command(room,{type:'select',seat,...selection(seat)})
+  assert.equal((await room.snapshot()).task.state,'blocked')
+})
+test('production never calls fixture execute and no browser payload confers authority',async t=>{
+  const directory=await temporary(t)
+  const calls=[]
+  const room=await openRoom({directory,providers:fake(calls)})
+  t.after(()=>room.close())
+  await start(room)
+  await room.whenIdle()
+  assert.equal((await room.snapshot()).task.state,'blocked')
+  await command(room,{type:'continue',authorize:true,bindings:{},provider:'neon',allowPayment:true})
+  await room.whenIdle()
+  assert.equal((await room.snapshot()).events.filter(e=>e.kind==='dispatch').length,0)
+  assert.equal(calls.length,0)
+})
+test('a provider permit must bind its seat, operation, choice and native session',async t=>{
+  const directory=await temporary(t)
+  const providers=fake([])
+  let executeCalls=0
+  providers.neon.authorize=async ({taskId,opId,selection})=>({provider:'claude',taskId,opId,...selection,nativeSessionId:'S',execute:async()=>{executeCalls++}})
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  await start(room); await room.whenIdle()
+  assert.equal((await room.snapshot()).task.state,'blocked')
+  assert.equal(executeCalls,0)
+  providers.neon.authorize=async ({taskId,opId,selection})=>({provider:'neon',taskId,opId,...selection,nativeSessionId:'S',selectionEvidence:{model:'session',effort:'session'},async execute() {
+    executeCalls++
+    return {taskId,opId,...selection,nativeSessionId:'other-session',text:'x'}
+  }})
+  await command(room,{type:'continue'}); await room.whenIdle()
+  assert.equal((await room.snapshot()).task.state,'interrupted_needs_review')
+  assert.equal(executeCalls,1)
+  await assert.rejects(command(room,{type:'continue'}),/不能继续/)
+})
+test('wrong or ambiguous final receipt stops that exact operation without replay or next-seat handoff',async t=>{
+  const directory=await temporary(t)
+  const calls=[]
+  const opts={directory,mode:'protocol-fixture',providers:fake(calls,(seat,input,out)=>seat==='claude'?{...out,opId:'other'}:out)}
+  const room=await openRoom(opts)
+  await start(room); await room.whenIdle()
+  let snapshot=await room.snapshot()
+  assert.equal(snapshot.task.state,'interrupted_needs_review')
+  assert.equal(snapshot.task.seat,'claude')
+  assert.equal(snapshot.events.filter(e=>e.kind==='artifact').length,1)
+  await room.close()
+  const reopened=await openRoom(opts)
+  await assert.rejects(command(reopened,{type:'continue'}),/不能继续/)
+  snapshot=await command(reopened,{type:'abort'})
+  assert.equal(snapshot.task.state,'aborted')
+  assert.equal(calls.length,2)
+  await reopened.close()
+})
+test('disconnect after durable intent disregards a late result even when a transport ignores cancellation',async t=>{
+  const directory=await temporary(t)
+  const calls=[]
+  let started,finish
+  const startedWork = new Promise(resolve=>{started=resolve})
+  const opts={directory,mode:'protocol-fixture',providers:fake(calls,(_seat,_input,out)=>new Promise(resolve=>{
+    started();finish=()=>resolve(out)
+  }))}
+  const room=await openRoom(opts)
+  await start(room);await startedWork
+  const stopped=await room.disconnect()
+  const count=stopped.revision
+  assert.equal(stopped.task.state,'interrupted_needs_review')
+  finish()
+  await room.whenIdle()
+  assert.equal((await room.snapshot()).revision,count)
+  assert.equal((await room.snapshot()).events.filter(e=>e.kind==='receipt').length,0)
+  await room.close()
+  const reopened=await openRoom(opts)
+  assert.equal((await reopened.snapshot()).revision,count)
+  assert.equal(calls.length,1)
+  await reopened.close()
+})
+test('abrupt process death releases writer lock and restores an unknown submission without dispatching', {timeout:14000},async t=>{
+  const directory=await temporary(t)
+  const program=`
+    import {openRoom} from ${JSON.stringify(new URL('./room.mjs',import.meta.url).href)}
+    const stalled={inspect:()=>({state:'ready'}),execute:()=>{process.stdout.write('INTENT_COMMITTED\\n');return new Promise(()=>{})}}
+    const room=await openRoom({directory:process.argv[1],mode:'protocol-fixture',providers:{neon:stalled,claude:stalled,codex:stalled}})
+    await room.dispatch({type:'select',seat:'neon',model:'test-neon',effort:'test-high',revision:0})
+    await room.dispatch({type:'start',text:'crash after intent',revision:1})
+    setInterval(()=>{},1000)
+  `
+  const child=spawn(process.execPath,['--input-type=module','-e',program,directory],{stdio:['ignore','pipe','pipe']})
+  t.after(()=>child.kill('SIGKILL'))
+  const exited=once(child,'exit')
+  const gate=await Promise.race([once(child.stdout,'data').then(([s])=>s.toString()),exited.then(()=> 'exited')])
+  assert.match(gate,/INTENT_COMMITTED/)
+  child.kill('SIGKILL');await exited
+  const calls=[]
+  const reopened=await openRoom({directory,mode:'protocol-fixture',providers:fake(calls)})
+  t.after(()=>reopened.close())
+  assert.equal((await reopened.snapshot()).task.state,'interrupted_needs_review')
+  await reopened.whenIdle()
+  await assert.rejects(command(reopened,{type:'continue'}),/不能继续/)
+  assert.equal(calls.length,0)
+  assert.equal((await reopened.snapshot()).events.filter(e=>e.kind==='dispatch').length,1)
+})
+test('restart between seats preserves completed receipts and requires explicit continue for the next seat',async t=>{
+  const directory=await temporary(t)
+  const calls=[]
+  let holdNext=false
+  let reached
+  const atGate=new Promise(resolve=>{reached=resolve})
+  const providers=fake(calls,(seat,input,out)=>{
+    if (seat==='neon') holdNext=true
+    return {...out,selectionEvidence:{model:'response',effort:'session'}}
+  })
+  providers.claude.inspect=async ()=>{
+    if (holdNext) { reached(); return new Promise(()=>{}) }
+    return inspect()
+  }
+  const opts={directory,mode:'protocol-fixture',providers}
+  const room=await openRoom(opts)
+  await start(room); await atGate
+  holdNext=false
+  await room.close()
+  const restored=await openRoom(opts)
+  const saved=await restored.snapshot()
+  assert.equal(saved.task.seat,'claude')
+  assert.equal(saved.task.opId,null)
+  assert.equal(saved.task.state,'interrupted_needs_review')
+  assert.deepEqual(saved.events.find(e=>e.kind==='receipt').selectionEvidence,{model:'response',effort:'session'})
+  assert.deepEqual(calls.map(c=>c.seat),['neon'])
+  await command(restored,{type:'continue'})
+  await restored.whenIdle()
+  assert.equal((await restored.snapshot()).task.state,'completed')
+  assert.deepEqual(calls.map(c=>c.seat),seats)
+  await restored.close()
+})
+test('a provider-reported downgrade preserves the manual choice and blocks the next seat', async t=>{
+  const directory=await temporary(t)
+  const calls=[]
+  const room=await openRoom({directory,mode:'protocol-fixture',providers:fake(calls,(seat,input,out)=>({...out,effort:'low'}))})
+  t.after(()=>room.close())
+  await start(room); await room.whenIdle()
+  const state=await room.snapshot()
+  assert.match(state.task.reason,/型号或档位/)
+  assert.equal(state.task.state,'interrupted_needs_review')
+  assert.deepEqual(state.selections.neon,selection('neon'))
+  assert.deepEqual(calls.map(c=>c.seat),['neon'])
+  assert(!state.events.some(e=>e.kind==='receipt'))
+})
+test('live mode needs model and effort stated before a send and keeps the reported and requested sources apart',async t=>{
+  const directory=await temporary(t)
+  const providers=fake([])
+  let evidence={model:'request'}
+  let calls=0
+  providers.neon.authorize=async ({taskId,opId,selection})=>({
+    provider:'neon', taskId,opId,...selection,nativeSessionId:'one',selectionEvidence:evidence,
+    async execute(){
+      calls++
+      return {taskId,opId,model:selection.model,text:'body',nativeSessionId:'one',selectionEvidence:{model:'response'}}
+    },
+  })
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  await start(room); await room.whenIdle()
+  assert.equal((await room.snapshot()).task.state,'blocked')
+  assert.equal(calls,0)
+  evidence={model:'request',effort:'request'}
+  await command(room,{type:'continue'}); await room.whenIdle()
+  const receipt=(await room.snapshot()).events.find(e=>e.kind==='receipt')
+  assert.deepEqual(receipt.selectionEvidence,{model:'response',effort:'request'})
+  assert.deepEqual(receipt.resultSelectionEvidence,{model:'response',effort:'unknown'})
+  assert.equal(calls,1)
+})
+test('live mode stops when the reply does not report its model or the seat says the reply cannot be used',async t=>{
+  for (const [reply,reason] of [[{text:'body'},/没有报告实际应答的型号/],[{stopped:'应答型号与手选不符'},/回复不能采用：应答型号与手选不符/]]) {
+    const directory=await temporary(t)
+    const providers=fake([])
+    providers.neon.authorize=async ({taskId,opId,selection})=>({
+      provider:'neon',taskId,opId,...selection,nativeSessionId:'one',selectionEvidence:{model:'request',effort:'request'},
+      async execute(){return {taskId,opId,nativeSessionId:'one',...reply}},
+    })
+    const room=await openRoom({directory,providers})
+    t.after(()=>room.close())
+    await start(room); await room.whenIdle()
+    const state=await room.snapshot()
+    assert.equal(state.task.state,'interrupted_needs_review')
+    assert.match(state.task.reason,reason)
+    assert.equal(state.events.filter(e=>e.kind==='dispatch').length,1)
+    assert(!state.events.some(e=>e.kind==='receipt'))
+    await assert.rejects(command(room,{type:'continue'}),/不能继续/)
+  }
+})
+test('after reopening, a seat that has since sent is no longer shown with its earlier stop',async t=>{
+  const directory=await temporary(t)
+  const providers=fake([])
+  let login=false
+  providers.neon.probe=async()=>login ? {state:'ready',facts:{}} : {state:'blocked',code:'not_logged_in',reason:'未登录'}
+  providers.neon.authorize=async ({taskId,opId,selection})=>({
+    provider:'neon',taskId,opId,...selection,nativeSessionId:'one',selectionEvidence:{model:'request',effort:'request'},
+    async execute(){return {taskId,opId,nativeSessionId:'one',model:selection.model,text:'body',selectionEvidence:{model:'response',effort:'request'}}},
+  })
+  let room=await openRoom({directory,providers})
+  await command(room,{type:'select',seat:'neon',...selection('neon')})
+  await command(room,{type:'ask',seat:'neon',text:'first'}); await room.whenIdle()
+  assert.equal((await room.snapshot()).providers.neon.code,'not_logged_in')
+  login=true
+  await command(room,{type:'continue'}); await room.whenIdle()
+  assert.equal((await room.snapshot()).task.state,'completed')
+  await room.close()
+  room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  assert.equal((await room.snapshot()).providers.neon.state,'ready')
+})
+test('a seat continues its last session and is given only what it has not seen; a new choice or a reset starts over',async t=>{
+  const directory=await temporary(t)
+  const providers=fake([])
+  const seen=[]
+  let serial=0
+  for (const seat of seats) {
+    providers[seat].probe=async({resumeSessionId})=>{seen.push([seat,'probe',resumeSessionId ?? null]);return {state:'ready',facts:{}}}
+    providers[seat].authorize=async ({taskId,opId,selection,resumeSessionId})=>{
+      const nativeSessionId=resumeSessionId ?? 's'+(++serial)
+      return {provider:seat,taskId,opId,...selection,nativeSessionId,resumed:Boolean(resumeSessionId),selectionEvidence:{model:'request',effort:'request'},
+        async execute({text,context}){
+          seen.push([seat,'turn',nativeSessionId,context.lines.map(l=>(l.to ? l.author+'>'+l.to : l.author)+':'+l.text)])
+          return {taskId,opId,nativeSessionId,model:selection.model,text:'reply to '+text,selectionEvidence:{model:'response',effort:'request'}}}}
+    }
+  }
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  const ask=async(seat,text)=>{await command(room,{type:'ask',seat,text}); await room.whenIdle()}
+  await choose(room)
+  await command(room,{type:'note',text:'hello all'})
+  await ask('claude','first')
+  await command(room,{type:'note',text:'a note'})
+  await ask('codex','for codex')
+  assert.deepEqual((await room.snapshot()).sessions,{neon:{continues:false},claude:{continues:true},codex:{continues:true}})
+  await ask('claude','second')
+  assert.deepEqual(seen.filter(s=>s[0]==='claude'),[
+    ['claude','probe',null],['claude','turn','s1',['yan:hello all']],
+    ['claude','probe','s1'],['claude','turn','s1',['yan:a note','yan>codex:for codex','codex:reply to for codex']]])
+  assert.deepEqual(seen.find(s=>s[0]==='codex' && s[1]==='turn')[3],['yan:hello all','yan>claude:first','claude:reply to first','yan:a note'])
+  const dispatches=()=>room.snapshot().then(s=>s.events.filter(e=>e.kind==='dispatch'))
+  assert.deepEqual((await dispatches()).map(e=>[e.resumed,e.contextLines]),[[undefined,1],[undefined,4],[true,3]])
+
+  await command(room,{type:'reset',seat:'claude'})
+  assert.equal((await room.snapshot()).sessions.claude.continues,false)
+  const before=(await room.snapshot()).revision
+  await command(room,{type:'reset',seat:'claude'})
+  assert.equal((await room.snapshot()).revision,before)
+  await ask('claude','third')
+  assert.deepEqual(seen.at(-2),['claude','probe',null])
+  assert.equal(seen.at(-1)[2],'s3')
+  assert.ok(seen.at(-1)[3].includes('claude:reply to first'))
+
+  await command(room,{type:'select',seat:'codex',model:'test-codex-2',effort:'test-high'})
+  assert.equal((await room.snapshot()).sessions.codex.continues,false)
+})
+test('a turn that was sent but left without a reply ends that session for the seat',async t=>{
+  const directory=await temporary(t)
+  const providers=fake([])
+  let fail=false, serial=0
+  const started=[]
+  providers.neon.authorize=async ({taskId,opId,selection,resumeSessionId})=>{
+    const nativeSessionId=resumeSessionId ?? 'n'+(++serial)
+    started.push([nativeSessionId,Boolean(resumeSessionId)])
+    return {provider:'neon',taskId,opId,...selection,nativeSessionId,resumed:Boolean(resumeSessionId),selectionEvidence:{model:'request',effort:'request'},
+      async execute(){return fail ? {taskId,opId,nativeSessionId,stopped:'出现了工具调用'}
+        : {taskId,opId,nativeSessionId,model:selection.model,text:'body',selectionEvidence:{model:'response',effort:'request'}}}}
+  }
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  const ask=async text=>{await command(room,{type:'ask',seat:'neon',text}); await room.whenIdle()}
+  await choose(room)
+  await ask('one')
+  fail=true
+  await ask('two')
+  assert.equal((await room.snapshot()).task.state,'interrupted_needs_review')
+  assert.equal((await room.snapshot()).sessions.neon.continues,false)
+  await command(room,{type:'abort'})
+  fail=false
+  await ask('three')
+  await ask('four')
+  assert.deepEqual(started,[['n1',false],['n1',true],['n2',false],['n2',true]])
+})
+test('a seat that cannot find its earlier session reports nothing sent and starts over next time',async t=>{
+  const directory=await temporary(t)
+  const providers=fake([])
+  let lose=false
+  providers.neon.authorize=async ({taskId,opId,selection,resumeSessionId})=>({
+    provider:'neon',taskId,opId,...selection,nativeSessionId:resumeSessionId ?? 'one',resumed:Boolean(resumeSessionId),selectionEvidence:{model:'request',effort:'request'},
+    async execute(){return lose && resumeSessionId ? {taskId,opId,nativeSessionId:resumeSessionId,stopped:'找不到要接续的会话',sessionLost:true}
+      : {taskId,opId,nativeSessionId:resumeSessionId ?? 'one',model:selection.model,text:'body',selectionEvidence:{model:'response',effort:'request'}}},
+  })
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  await choose(room)
+  await command(room,{type:'ask',seat:'neon',text:'one'}); await room.whenIdle()
+  lose=true
+  await command(room,{type:'ask',seat:'neon',text:'two'}); await room.whenIdle()
+  const state=await room.snapshot()
+  assert.equal(state.task.state,'interrupted_needs_review')
+  assert.match(state.task.reason,/没有发出：找不到要接续的会话/)
+  assert.deepEqual([state.events.at(-1).kind,state.events.at(-1).actor],['session','system'])
+  assert.equal(state.sessions.neon.continues,false)
+  await command(room,{type:'abort'})
+  await command(room,{type:'ask',seat:'neon',text:'three'}); await room.whenIdle()
+  assert.equal((await room.snapshot()).task.state,'completed')
+})
+test('the credits setting is per seat, off by default, kept across reopening and handed to that seat only',async t=>{
+  const directory=await temporary(t)
+  const providers=fake([])
+  const seen=[]
+  for (const seat of seats) {
+    providers[seat].probe=async({allowCredits})=>{seen.push([seat,'probe',allowCredits]);return {state:'ready',facts:{}}}
+    providers[seat].authorize=async ({taskId,opId,selection,allowCredits})=>{
+      seen.push([seat,'authorize',allowCredits])
+      return {provider:seat,taskId,opId,...selection,nativeSessionId:'s-'+seat,selectionEvidence:{model:'request',effort:'request'},
+        async execute(){return {taskId,opId,nativeSessionId:'s-'+seat,model:selection.model,text:'body',selectionEvidence:{model:'response',effort:'request'}}}}
+    }
+  }
+  let room=await openRoom({directory,providers})
+  await choose(room)
+  assert.deepEqual((await room.snapshot()).credits,{neon:false,claude:false,codex:false})
+  await assert.rejects(command(room,{type:'credits',seat:'codex',allow:'yes'}),/额度设置/)
+  await command(room,{type:'credits',seat:'codex',allow:true})
+  const before=(await room.snapshot()).revision
+  await command(room,{type:'credits',seat:'codex',allow:true})
+  assert.equal((await room.snapshot()).revision,before)
+  await room.close()
+  room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  assert.deepEqual((await room.snapshot()).credits,{neon:false,claude:false,codex:true})
+  await command(room,{type:'ask',seat:'neon',text:'one'}); await room.whenIdle()
+  await command(room,{type:'ask',seat:'codex',text:'two'}); await room.whenIdle()
+  assert.deepEqual(seen,[['neon','probe',false],['neon','authorize',false],['codex','probe',true],['codex','authorize',true]])
+  const dispatches=(await room.snapshot()).events.filter(e=>e.kind==='dispatch')
+  assert.deepEqual(dispatches.map(e=>e.allowCredits),[undefined,true])
+  assert.equal((await room.snapshot()).events.find(e=>e.kind==='credits').actor,'yan')
+})
+test('live receipt keeps the route the seat observed and drops anything that is not a plain reading',async t=>{
+  const directory=await temporary(t)
+  const providers=fake([])
+  providers.neon.authorize=async ({taskId,opId,selection})=>({
+    provider:'neon',taskId,opId,...selection,nativeSessionId:'one',selectionEvidence:{model:'request',effort:'request'},
+    async execute(){return {taskId,opId,nativeSessionId:'one',model:selection.model,text:'body',selectionEvidence:{model:'response',effort:'request'},
+      route:{limitWindow:'five_hour',usingOverage:false,speed:null,nested:{secret:1},long:'x'.repeat(200)}}},
+  })
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  await start(room); await room.whenIdle()
+  const receipt=(await room.snapshot()).events.find(e=>e.kind==='receipt')
+  assert.deepEqual(receipt.route,{limitWindow:'five_hour',usingOverage:false,speed:null})
+})
+test('a claimed native observation with its value missing cannot fall back to preflight',async t=>{
+  const directory=await temporary(t)
+  const providers=fake([])
+  providers.neon.authorize=async ({taskId,opId,selection})=>({
+    provider:'neon',taskId,opId,...selection,nativeSessionId:'session',selectionEvidence:{model:'session',effort:'session'},
+    async execute(){return {taskId,opId,model:selection.model,nativeSessionId:'session',text:'body',selectionEvidence:{model:'response',effort:'response'}}},
+  })
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  await start(room); await room.whenIdle()
+  const state=await room.snapshot()
+  assert.equal(state.task.state,'interrupted_needs_review')
+  assert(!state.events.some(e=>e.kind==='receipt'))
+})
+test('a late result from an aborted unknown operation cannot attach to a new task',async t=>{
+  const directory=await temporary(t)
+  const calls=[]
+  let started,late
+  const startedWork = new Promise(resolve=>{started=resolve})
+  const providers=fake(calls,(seat,input,out)=>{
+    if (input.text==='old') return new Promise(resolve=>{late=()=>resolve({...out,text:'late-old-only'});started()})
+    return {...out,text:'new-task-only'}
+  })
+  const room=await openRoom({directory,mode:'protocol-fixture',providers})
+  t.after(()=>room.close())
+  await choose(room); await command(room,{type:'start',text:'old'}); await startedWork
+  const stopped=await room.disconnect()
+  await command(room,{type:'abort'})
+  await command(room,{type:'start',text:'new'})
+  late()
+  await room.whenIdle()
+  const state=await room.snapshot()
+  assert.equal(state.task.state,'completed')
+  assert.notEqual(state.task.id,stopped.task.id)
+  assert(!state.events.some(e=>e.kind==='artifact' && e.taskId===stopped.task.id))
+  assert.deepEqual(state.events.filter(e=>e.kind==='artifact').map(e=>[e.taskId,e.text]),
+    seats.map(()=>[state.task.id,'new-task-only']))
+})
+test('a damaged durable receipt referencing the wrong artifact prevents restore',async t=>{
+  const directory=await temporary(t)
+  const opts={directory,mode:'protocol-fixture',providers:fake([])}
+  const room=await openRoom(opts)
+  await start(room); await room.whenIdle()
+  const receipt=(await room.snapshot()).events.find(e=>e.kind==='receipt')
+  await room.close()
+  const db=new DatabaseSync(join(directory,'room.sqlite'))
+  try {
+    receipt.refs[1]='evt-1'
+    db.prepare('UPDATE events SET body=? WHERE seq=?').run(JSON.stringify(receipt),receipt.seq)
+  } finally { db.close() }
+  await assert.rejects(openRoom(opts),/回执未关联/)
+})
+test('a room-level selection inserted during a turn preserves earlier native sessions and handoff references',async t=>{
+  const directory=await temporary(t)
+  const calls=[]
+  let started,finish
+  const working=new Promise(resolve=>{started=resolve})
+  const providers=fake(calls,(seat,input,out)=>{
+    if (seat==='claude') return new Promise(resolve=>{finish=()=>resolve(out);started()})
+    return out
+  })
+  const opts={directory,mode:'protocol-fixture',providers}
+  const room=await openRoom(opts)
+  await start(room); await working
+  const changed=await command(room,{type:'select',seat:'codex',model:'test-codex-updated',effort:'test-low'})
+  const selected=changed.events.at(-1)
+  assert.equal(selected.kind,'selection')
+  assert.equal(selected.taskId,null)
+  finish(); await room.whenIdle()
+  const state=await room.snapshot()
+  const events=state.events.filter(e=>e.taskId===state.task.id)
+  const products=events.filter(e=>e.kind==='artifact')
+  assert.equal(products.length,3)
+  for (const e of events.filter(e=>e.seq>selected.seq)) {
+    assert.equal(e.native_session_map.neon,'test-session-neon')
+    assert.equal(e.native_session_map.claude,'test-session-claude')
+  }
+  assert.deepEqual(events.filter(e=>e.kind==='handoff').map(e=>e.handoff_refs),products.slice(0,2).map(p=>[p.event_id]))
+  assert.deepEqual(products[2].refs,[events[0].event_id,products[0].event_id,products[1].event_id])
+  assert.deepEqual(calls[2].selection,{model:'test-codex-updated',effort:'test-low'})
+  await room.close()
+  const reopened=await openRoom(opts)
+  assert.deepEqual((await reopened.snapshot()).events,state.events)
+  await reopened.close()
+})
+test('room notes preserve raw text without waking an agent before or during a live task',async t=>{
+  const directory=await temporary(t)
+  const calls=[]
+  let started,finish
+  const working=new Promise(resolve=>{started=resolve})
+  const providers=fake(calls,(seat,input,out)=>{
+    if (seat==='neon') return new Promise(resolve=>{finish=()=>resolve(out);started()})
+    return out
+  })
+  const opts={directory,mode:'protocol-fixture',providers}
+  const room=await openRoom(opts)
+  const note='  @Claude 仅留在群里的备忘\n  '
+  let state=await command(room,{type:'note',text:note})
+  await room.whenIdle()
+  assert.equal(state.task,null)
+  assert.equal(calls.length,0)
+  assert.equal(state.events[0].text,note)
+  await start(room); await working
+  const task=(await room.snapshot()).task
+  state=await command(room,{type:'note',text:'运行中\n@Codex'})
+  assert.deepEqual(state.task,task)
+  assert.equal(calls.length,1)
+  finish(); await room.whenIdle()
+  state=await room.snapshot()
+  assert.equal(state.task.state,'completed')
+  assert.deepEqual(calls.map(c=>c.seat),seats)
+  assert(calls.every(c=>c.text==='  preserve\noriginal  '))
+  const notes=state.events.filter(e=>e.kind==='message')
+  assert.deepEqual(notes.map(e=>e.text),[note,'运行中\n@Codex'])
+  assert(notes.every(e=>e.actor==='yan' && e.taskId===null && e.task_id===null && e.opId===null && e.seat===null))
+  await room.close()
+  const restored=await openRoom(opts)
+  assert.deepEqual((await restored.snapshot()).events,state.events)
+  await restored.close()
+})
+test('explicit pause before first intent preserves the option to continue, with no automatic dispatch',async t=>{
+  const directory=await temporary(t)
+  const calls=[]
+  const room=await openRoom({directory,mode:'protocol-fixture',providers:fake(calls)})
+  t.after(()=>room.close())
+  await assert.rejects(command(room,{type:'pause'}),/没有可暂停/)
+  await choose(room)
+  const startState=await command(room,{type:'start',text:'not submitted'})
+  const stop=await room.dispatch({type:'pause',revision:startState.revision})
+  await room.whenIdle()
+  assert.equal(stop.task.opId,null)
+  assert.equal(stop.task.state,'interrupted_needs_review')
+  assert.equal(calls.length,0)
+  await command(room,{type:'continue'}); await room.whenIdle()
+  assert.equal((await room.snapshot()).task.state,'completed')
+})
+test('explicit pause after submission records unknown remote outcome and never repeats the call',async t=>{
+  const directory=await temporary(t)
+  let started,finish
+  const working=new Promise(resolve=>{started=resolve})
+  const calls=[]
+  const room=await openRoom({directory,mode:'protocol-fixture',providers:fake(calls,(_seat,input,out)=>new Promise(resolve=>{
+    started();finish=()=>resolve(out)
+  }))})
+  t.after(()=>room.close())
+  await start(room);await working
+  const stop=await command(room,{type:'pause'})
+  assert.match(stop.task.reason,/远端取消与原提交结果未确认/)
+  assert.equal(stop.task.state,'interrupted_needs_review')
+  assert(stop.task.opId)
+  finish();await room.whenIdle()
+  await assert.rejects(command(room,{type:'continue'}),/不能继续/)
+  assert.equal(calls.length,1)
+  assert.equal((await room.snapshot()).events.filter(e=>e.kind==='receipt').length,0)
+})
+test('direct questions target only the named seat and retain a single receipt without handoff on reopen', async t=>{
+  const directory=await temporary(t)
+  const calls=[]
+  const opts={directory,mode:'protocol-fixture',providers:fake(calls)}
+  const room=await openRoom(opts)
+  await assert.rejects(command(room,{type:'ask',seat:'other',text:'?' }),/请选择/)
+  for (const seat of ['codex','claude','neon']) {
+    await command(room,{type:'select',seat,...selection(seat)})
+    await command(room,{type:'ask',seat,text:'  direct question to '+seat+'\n'})
+    await room.whenIdle()
+    const {events,task}=await room.snapshot()
+    assert.equal(task.scope,'single')
+    assert.equal(task.state,'completed')
+    assert.equal(task.seat,seat)
+    const turns=events.filter(e=>e.taskId===task.id)
+    assert.deepEqual(turns.map(e=>e.kind),['original','dispatch','artifact','receipt','complete'])
+    assert(turns.every(e=>e.seat===seat))
+    assert.equal(calls.at(-1).text,turns[0].text)
+    assert.deepEqual(calls.at(-1).handoffs,[])
+  }
+  assert.deepEqual(calls.map(c=>c.seat),['codex','claude','neon'])
+  const saved=await room.snapshot()
+  await room.close()
+  const restored=await openRoom(opts)
+  assert.deepEqual((await restored.snapshot()).events,saved.events)
+  assert.equal((await restored.snapshot()).task.scope,'single')
+  await restored.close()
+})
+test('unverified or interrupted direct operation never auto-starts another seat or replays on continue',async t=>{
+  const directory=await temporary(t)
+  const calls=[]
+  const providers=fake(calls,()=>{throw new Error('test transport disconnected')})
+  const opts={directory,mode:'protocol-fixture',providers}
+  const room=await openRoom(opts)
+  await command(room,{type:'ask',seat:'claude',text:'isolated'})
+  await room.whenIdle()
+  assert.equal((await room.snapshot()).task.state,'blocked')
+  await command(room,{type:'select',seat:'claude',...selection('claude')})
+  assert.equal(calls.length,0)
+  await command(room,{type:'continue'});await room.whenIdle()
+  await room.close()
+  const restored=await openRoom(opts)
+  const state=await restored.snapshot()
+  assert.equal(state.task.scope,'single')
+  assert.equal(state.task.state,'interrupted_needs_review')
+  await assert.rejects(command(restored,{type:'continue'}),/不能继续/)
+  assert.deepEqual(calls.map(c=>c.seat),['claude'])
+  assert(!state.events.some(e=>e.kind==='receipt'||e.kind==='handoff'))
+  await restored.close()
+})
+
+test('a blocked relay permits an independent seat check and remains resumable without replay after reopening',async t=>{
+  const directory=await temporary(t)
+  const probes=[]
+  const providers=Object.fromEntries(seats.map(seat=>[seat,{
+    inspect:async()=>({provider:seat,state:'blocked',code:'not_checked',reason:'尚未点名'}),
+    probe:async()=>{probes.push(seat);return {provider:seat,state:'blocked',code:'not_entitled',reason:'当前订阅未确认'}}
+  }]))
+  let room=await openRoom({directory,providers})
+  try {
+    await start(room)
+    await room.whenIdle()
+    const relay=(await room.snapshot()).task
+    assert.equal(relay.state,'blocked')
+    await command(room,{type:'ask',seat:'claude',text:'independent question'})
+    await room.whenIdle()
+    const done=await room.snapshot()
+    assert.deepEqual(done.task,relay)
+    assert.equal(done.events.at(-1).code,'not_entitled')
+    assert.equal(done.events.at(-1).seat,'claude')
+    assert.equal(done.events.filter(e=>e.kind==='dispatch').length,0)
+    await room.close()
+    room=await openRoom({directory,providers})
+    const restored=await room.snapshot()
+    assert.deepEqual(restored.task,relay)
+    assert.equal(restored.providers.claude.code,'not_entitled')
+    assert.equal(restored.providers.neon.code,'not_entitled')
+    assert.deepEqual(probes,['neon','claude'])
+  } finally {await room.close()}
+})
+
+test('new native seat check keeps its live session private through one receipt and releases it',async t=>{
+  const directory=await temporary(t)
+  const calls=[]
+  const expected=selection('claude')
+  const sources={model:'session',effort:'session'}
+  const providers={claude:{inspect,async probe(){
+    calls.push('probe')
+    return {state:'ready',facts:{},dispose:async()=>{calls.push('close')},async authorize({taskId,opId,selection:choice}){
+      calls.push('authorize')
+      return {provider:'claude',taskId,opId,...choice,nativeSessionId:'test-native-session',selectionEvidence:sources,async execute(){
+        calls.push('execute');return {taskId,opId,nativeSessionId:'test-native-session',...choice,selectionEvidence:sources,text:'synthetic'}
+      }}
+    }}
+  }}}
+  const room=await openRoom({directory,providers});t.after(()=>room.close())
+  await command(room,{type:'select',seat:'claude',...expected})
+  assert.deepEqual(calls,[])
+  await command(room,{type:'ask',seat:'claude',text:'synthetic'})
+  await room.whenIdle()
+  const snapshot=await room.snapshot()
+  assert.equal(snapshot.task.state,'completed')
+  assert.deepEqual(calls,['probe','authorize','execute','close'])
+  assert.equal(snapshot.events.filter(e=>e.kind==='receipt').length,1)
+  assert.equal(snapshot.providers.claude.authorize,undefined)
+})

@@ -1,0 +1,206 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { cleanEnvironment, createCodexSeat, launchArguments, validSelection } from './seat.mjs'
+
+// A stand-in for the official app-server that speaks the same newline-delimited protocol. Synthetic values only.
+const selection = { model: 'fixture-codex', effort: 'medium' }
+const limits = (used, credits = { hasCredits: true, unlimited: false, balance: '10' }) =>
+  ({ rateLimits: { limitId: 'codex', primary: { usedPercent: used }, secondary: null, credits } })
+function fakeServer(changes = {}) {
+  const log = { spawns: [], methods: [], killed: 0, turnInput: null }
+  const spawnFn = (binary, args, options) => {
+    const child = new EventEmitter()
+    log.spawns.push({ binary, args, options })
+    child.stdin = new PassThrough()
+    child.stdout = new PassThrough()
+    child.exitCode = null
+    child.signalCode = null
+    child.kill = () => { if (child.exitCode !== null) return; log.killed++; child.exitCode = 143; child.stdout.end(); setImmediate(() => child.emit('close', 143)) }
+    const send = message => { if (child.exitCode === null) child.stdout.write(JSON.stringify(message) + '\n') }
+    const note = (method, params) => send({ method, params })
+    let limitReads = 0, buffer = ''
+    child.stdin.on('data', chunk => {
+      buffer += chunk
+      let end
+      while ((end = buffer.indexOf('\n')) >= 0) {
+        const message = JSON.parse(buffer.slice(0, end))
+        buffer = buffer.slice(end + 1)
+        if (!message.method) continue
+        log.methods.push(message.method)
+        const reply = result => send({ id: message.id, result })
+        switch (message.method) {
+          case 'initialize': reply({}); break
+          case 'account/read': reply({ requiresOpenaiAuth: true, account: changes.account ?? { type: 'chatgpt', planType: 'plus', email: 'not-kept@example.invalid' } }); break
+          case 'account/rateLimits/read':
+            reply(limitReads++ === 0 ? (changes.limits ?? limits(40)) : (changes.limitsAfter ?? changes.limits ?? limits(41))); break
+          case 'model/list': reply({ data: [{ model: 'fixture-codex', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }] }], nextCursor: null }); break
+          case 'thread/resume':
+            if (changes.threadLost) { send({ id: message.id, error: { code: -32000, message: 'not found' } }); break }
+            reply({ thread: { id: message.params.threadId }, model: changes.resumeModel ?? message.params.model,
+              reasoningEffort: message.params.config.model_reasoning_effort }); break
+          case 'thread/start':
+            reply({ thread: { id: 'thread-1' }, model: changes.threadModel ?? message.params.model,
+              reasoningEffort: changes.threadEffort ?? message.params.config.model_reasoning_effort }); break
+          case 'turn/start': {
+            log.turnInput = message.params
+            if (changes.hang) break
+            const base = { threadId: 'thread-1', turnId: 'turn-1' }
+            // Some notifications arrive before the turn/start reply; the seat must still bind them to this turn.
+            note('item/started', { ...base, item: { type: 'agentMessage', id: 'm0', text: '' } })
+            reply({ turn: { id: 'turn-1' } })
+            for (const [method, params] of changes.during ?? []) {
+              if (method === 'server/request') send({ id: 'srv-1', method: params.method, params: base })
+              else note(method, { ...base, ...params })
+            }
+            note('item/completed', { ...base, item: { type: 'agentMessage', id: 'm1', phase: 'commentary', text: '思考中' } })
+            note('item/completed', { ...base, item: { type: 'agentMessage', id: 'm2', phase: 'final_answer', text: changes.answer ?? '收到' } })
+            note('turn/completed', { threadId: 'thread-1', turn: { id: 'turn-1', status: changes.turnStatus ?? 'completed', error: null } })
+            break
+          }
+        }
+      }
+    })
+    return child
+  }
+  return { log, spawnFn }
+}
+async function seatWith(t, server, options = {}) {
+  const cwd = await mkdtemp(join(tmpdir(), 'airoom-codex-seat-'))
+  t.after(() => rm(cwd, { force: true, recursive: true }))
+  return createCodexSeat({ binary: process.execPath, spawnFn: server.spawnFn, cwd, rpcTimeoutMs: 500, offline: () => false, ...options })
+}
+async function turn(t, changes, signal) {
+  const server = fakeServer(changes)
+  const seat = await seatWith(t, server)
+  const report = await seat.probe({ selection })
+  assert.equal(report.state, 'ready', report.reason)
+  const permit = await report.authorize({ taskId: 'T', opId: 'T/codex', selection })
+  const result = permit.execute ? await permit.execute({ text: '测试', handoffs: [], signal }) : null
+  await report.dispose()
+  return { server, report, permit, result }
+}
+
+test('launch forces the ChatGPT login, drops keys from the environment and switches tools off', () => {
+  assert.deepEqual(Object.keys(cleanEnvironment()).sort(), ['HOME', 'LANG', 'LOGNAME', 'PATH', 'USER'])
+  assert.ok(launchArguments.includes('forced_login_method="chatgpt"') && launchArguments.includes('mcp_servers={}'))
+  for (const name of ['shell_tool', 'plugins', 'apps', 'memories', 'fast_mode']) {
+    assert.equal(launchArguments[launchArguments.indexOf(name) - 1], '--disable')
+  }
+  assert.deepEqual(launchArguments.slice(-3), ['app-server', '--listen', 'stdio://'])
+  for (const value of [null, { model: 'auto', effort: 'high' }, { model: 'x', effort: '' }]) assert.equal(validSelection(value), false)
+})
+
+test('inspect starts nothing; probe reads account, usage window and catalogue without creating a thread', async t => {
+  const server = fakeServer()
+  const seat = await seatWith(t, server)
+  assert.equal((await seat.inspect({ selection: null })).code, 'selection_required')
+  assert.equal((await seat.inspect({ selection })).state, 'ready')
+  assert.equal(server.log.spawns.length, 0)
+  const report = await seat.probe({ selection })
+  assert.deepEqual(report.facts, { loginChecked: true, login: 'chatgpt', plan: 'plus', primaryUsedPercent: 40,
+    secondaryUsedPercent: null, limitReached: false, hasCredits: true, useCredits: false })
+  assert.equal(JSON.stringify(report.facts).includes('example.invalid'), false)
+  assert.deepEqual(server.log.methods, ['initialize', 'initialized', 'account/read', 'account/rateLimits/read', 'model/list'])
+  assert.equal(server.log.spawns[0].options.env.OPENAI_API_KEY, undefined)
+  await report.dispose()
+  assert.equal(server.log.killed, 1)
+})
+
+test('probe stops before a thread for a key login, a non-subscription plan, a nearly full window or an unknown choice', async t => {
+  for (const [changes, choice, code] of [
+    [{ account: { type: 'apiKey' } }, selection, 'codex_not_chatgpt_login'],
+    [{ account: { type: 'chatgpt', planType: 'enterprise' } }, selection, 'codex_plan_unconfirmed'],
+    [{ limits: limits(96) }, selection, 'codex_limit_reached'],
+    [{ limits: { rateLimits: null } }, selection, 'codex_limit_reached'],
+    [{}, { model: 'other-model', effort: 'medium' }, 'codex_model_unavailable'],
+    [{}, { model: 'fixture-codex', effort: 'high' }, 'codex_effort_unavailable'],
+  ]) {
+    const server = fakeServer(changes)
+    const seat = await seatWith(t, server)
+    const report = await seat.probe({ selection: choice })
+    assert.equal(report.code, code)
+    assert.equal(report.authorize, undefined)
+    assert.ok(!server.log.methods.includes('thread/start'))
+    assert.equal(server.log.killed, 1)
+  }
+  const noCredits = fakeServer({ limits: limits(97, { hasCredits: false, unlimited: false, balance: null }) })
+  assert.equal((await (await seatWith(t, noCredits)).probe({ selection })).state, 'ready')
+})
+
+test('one turn returns the final answer with model and effort echoed by the session', async t => {
+  const { server, permit, result } = await turn(t)
+  assert.equal(permit.nativeSessionId, 'thread-1')
+  assert.deepEqual(permit.selectionEvidence, { model: 'session', effort: 'session' })
+  assert.equal(result.text, '收到')
+  assert.deepEqual([result.model, result.effort, result.nativeSessionId], ['fixture-codex', 'medium', 'thread-1'])
+  assert.deepEqual(result.route, { login: 'chatgpt', plan: 'plus', limitUsedBefore: '40%', limitUsedAfter: '41%',
+    hasCredits: true, creditsBalanceChanged: false, useCredits: false })
+  assert.equal(server.log.turnInput.input[0].text, '测试')
+  assert.deepEqual([server.log.turnInput.approvalPolicy, server.log.turnInput.sandboxPolicy.type], ['never', 'readOnly'])
+  assert.equal((await permit.execute({ text: '再来', handoffs: [] })).stopped, '同一许可不能发送两次')
+})
+
+test('a session that echoes another model or effort never receives the message', async t => {
+  for (const changes of [{ threadModel: 'other-model' }, { threadEffort: 'low' }]) {
+    const { server, permit, result } = await turn(t, changes)
+    assert.equal(permit.code, 'codex_selection_mismatch')
+    assert.equal(result, null)
+    assert.ok(!server.log.methods.includes('turn/start'))
+  }
+})
+
+test('rerouting, tools, approvals, failure, spent credits and silence never yield a reply', async t => {
+  for (const [changes, pattern] of [
+    [{ during: [['model/rerouted', { fromModel: 'fixture-codex', toModel: 'other', reason: 'highRiskCyberActivity' }]] }, /改派到其它型号/],
+    [{ during: [['item/started', { item: { type: 'commandExecution', id: 'c1' } }]] }, /工具调用（commandExecution）/],
+    [{ during: [['server/request', { method: 'item/commandExecution/requestApproval' }]] }, /请求审批或工具调用/],
+    [{ during: [['error', { willRetry: false, error: { message: 'x' } }]] }, /本轮出错/],
+    [{ turnStatus: 'failed' }, /未成功/],
+    [{ answer: '  ' }, /没有正文/],
+    [{ limitsAfter: limits(41, { hasCredits: true, unlimited: false, balance: '9' }) }, /credits 余额/],
+  ]) {
+    const { result } = await turn(t, changes)
+    assert.match(result.stopped, pattern)
+    assert.equal(result.text, undefined)
+  }
+  const controller = new AbortController()
+  setTimeout(() => controller.abort(), 20)
+  assert.match((await turn(t, { hang: true }, controller.signal)).result.stopped, /已取消/)
+})
+
+test('with credits allowed, a full window no longer stops the seat and a changed balance is recorded, not refused', async t => {
+  const server = fakeServer({ limits: limits(100), limitsAfter: limits(100, { hasCredits: true, unlimited: false, balance: '9' }) })
+  const seat = await seatWith(t, server)
+  assert.equal((await seat.probe({ selection })).code, 'codex_limit_reached')
+  const report = await seat.probe({ selection, allowCredits: true })
+  assert.equal(report.state, 'ready')
+  assert.equal(report.facts.useCredits, true)
+  const permit = await report.authorize({ taskId: 'T', opId: 'T/codex', selection })
+  const result = await permit.execute({ text: '测试', handoffs: [] })
+  await report.dispose()
+  assert.equal(result.text, '收到')
+  assert.deepEqual([result.route.creditsBalanceChanged, result.route.useCredits], [true, true])
+})
+
+test('a previous thread is continued when the CLI still has it with the same choice, otherwise a new one is started', async t => {
+  for (const [changes, expected] of [[{}, ['thread-7', true]], [{ threadLost: true }, ['thread-1', false]], [{ resumeModel: 'other-model' }, ['thread-1', false]]]) {
+    const server = fakeServer(changes)
+    const report = await (await seatWith(t, server)).probe({ selection })
+    const permit = await report.authorize({ taskId: 'T', opId: 'T/codex', selection, scope: 'single', resumeSessionId: 'thread-7' })
+    assert.deepEqual([permit.nativeSessionId, permit.resumed], expected)
+    assert.equal(server.log.methods.includes('thread/start'), !expected[1])
+    await report.dispose()
+  }
+})
+
+test('the offline switch keeps the seat closed', async t => {
+  const server = fakeServer()
+  const seat = await seatWith(t, server, { offline: () => true })
+  assert.equal((await seat.probe({ selection })).code, 'offline')
+  assert.equal(server.log.spawns.length, 0)
+})

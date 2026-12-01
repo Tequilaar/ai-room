@@ -1,0 +1,98 @@
+{
+  "verified_utc": "2026-12-01T21:56:53.155263+00:00",
+  "runtime": "v24.20.0",
+  "tests": {
+    "tests": 76,
+    "pass": 76,
+    "fail": 0,
+    "cancelled": 0,
+    "skipped": 0
+  },
+  "by_suite": [
+    {
+      "suite": "p1/live/host.test.mjs",
+      "tests": 5,
+      "pass": 5,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0
+    },
+    {
+      "suite": "p1/live/providers/claude/index.test.mjs",
+      "tests": 11,
+      "pass": 11,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0
+    },
+    {
+      "suite": "p1/live/providers/claude/stream-output.test.mjs",
+      "tests": 7,
+      "pass": 7,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0
+    },
+    {
+      "suite": "p1/live/providers/codex/codex.test.mjs",
+      "tests": 16,
+      "pass": 16,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0
+    },
+    {
+      "suite": "p1/live/providers/neon/acp.test.mjs",
+      "tests": 12,
+      "pass": 12,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0
+    },
+    {
+      "suite": "p1/live/room.test.mjs",
+      "tests": 19,
+      "pass": 19,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0
+    },
+    {
+      "suite": "p1/live/wire-test/relay.test.mjs",
+      "tests": 6,
+      "pass": 6,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0
+    }
+  ],
+  "original_files_checked_against_prior_hashes": 49,
+  "changed_files_from_baseline": [],
+  "historical_claude_preflight": {
+    "file": "p1/claude-preflight/evidence/interactive-online-once-20261201.json",
+    "sha256": "4c662df28c2b424eddd4b5934b4140108e31d10f65351a5b1da12de293a01437"
+  },
+  "real_provider_model_messages": {
+    "claude": 0,
+    "neon": 0,
+    "codex": 0
+  },
+  "real_provider_receipts": 0,
+  "live_three_seat_relay": "not verified",
+  "room_recovery": "verified with protocol fixtures; abrupt room process termination tested with a real local Node child process",
+  "entry_points": {
+    "terminal": "tested via a new production-mode process, ordinary Chinese commands and JSONL, isolated ledger, then reopen",
+    "browser_http_handler": "tested directly, same handler and assets as normal launch",
+    "local_listener": "Yan's ordinary Mac terminal successfully served the loopback test room. The earlier managed environment denied the bind with EPERM.",
+    "browser_click_regression": "All five cases passed in the last local run reported by Yan."
+  },
+  "browser_acceptance": {
+    "source": "Terminal output supplied by Yan, ordinary Mac user session",
+    "date_local": "2026-12-01",
+    "timezone": "Europe/Berlin",
+    "command": "node p1/live/web/browser-check.mjs",
+    "passed_cases_in_last_run": ["local", "relay", "reopen", "pause", "single-seat"],
+    "coverage": "Production-mode room with sending blocked; simulated providers for relay, reopen, pause and single-seat."
+  },
+  "scope": "New p1/live checks. Native wire tests use local protocol peers. No supplier login or model request."
+}

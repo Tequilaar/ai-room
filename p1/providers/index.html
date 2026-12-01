@@ -1,0 +1,555 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
+  <title>AI Room · 接入预检</title>
+  <style>
+    :root{font:16px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",sans-serif;color:#23372f;background:#f4f6f1}
+    *{box-sizing:border-box}body{margin:0}h1,h2,h3,p,dl{margin:0}button,select{font:inherit}
+    :focus-visible{outline:3px solid #388969;outline-offset:3px}
+    header{background:#203c32;color:#e7f2e7}header div{max-width:1060px;margin:auto;padding:16px 30px;display:flex;align-items:center;gap:14px}
+    header strong{font-size:20px;letter-spacing:-.7px}header span{font-size:13px;border-left:1px solid #82998b;padding-left:14px;color:#d0dfd5}
+    main{max-width:1060px;margin:0 auto;padding:40px 30px 48px}h1{font-size:clamp(28px,4vw,42px);line-height:1.24;letter-spacing:-1px}
+    h1+p{color:#53665c;margin-top:8px}.grid{display:grid;grid-template-columns: minmax(225px,.78fr) minmax(0,1.8fr);gap:20px;align-items:start;margin-top:25px}
+    form,section.report{background:#fff;border:1px solid #d5dfd4;border-radius:16px;padding:22px}.field{display:grid;gap:6px;margin-bottom:16px;font-weight:580;font-size:14px}
+    select{width:100%;border:1px solid #bcccc1;border-radius:8px;background:#fcfdfb;padding:9px 5px;color:inherit}
+    button{width:100%;border:0;border-radius:8px;background:#245c47;color:white;font-weight:600;cursor:pointer;padding:9px 12px}
+    button:hover{background:#164b36}a{color:#285d46;text-underline-offset:3px}
+    .docs{display:block;margin-top:16px;text-align:center;font-size:14px}.line{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+    h2{font-size:19px;line-height:1.35}.status{border-radius:16px;background:#edf2ed;color:#365343;padding:2px 10px;font-size:13px;font-weight:650}
+    [data-state=blocked],[data-state=review],[data-state=stopped]{background:#faf0da;color:#785316}.context{font-size:13px;color:#627369;margin-top:6px}
+    .reason{margin-top:14px;font-size:16px}.metrics{margin-top:18px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));border-block:1px solid #e3e9e1;gap:14px 16px;padding:14px 0}
+    dt,h3{font-size:13px;color:#566b5c;font-weight:580}dd{margin:2px 0 0;font-size:18px;font-weight:630;overflow-wrap:anywhere}
+    .detail{margin-top:16px}.detail ul,.detail ol{padding-left:22px;margin:5px 0 0;font-size:14px;overflow-wrap:anywhere}.detail pre{white-space:pre-wrap;margin:4px 0}
+    @media(max-width:720px){main{padding:24px 16px}.grid{grid-template-columns:1fr;gap:12px;margin-top:16px}header div{padding:12px 16px}form,section.report{padding:16px}.controls{display:grid;grid-template-columns:1fr 1fr;gap:12px}}
+    @media(max-width:420px){.controls{grid-template-columns:1fr;gap:0}.field{margin-bottom:10px}}
+  </style>
+</head>
+<body>
+  <header><div><strong>AI Room</strong><span>本地模拟</span></div></header>
+  <main>
+    <h1>接入预检</h1>
+    <p>核对订阅额度、模型选择，以及中断后能确认的结果。</p>
+    <div class="grid">
+      <form aria-label="预检条件">
+        <div class="controls">
+          <label class="field">供应商<select id="provider"><option value="claude">Claude Code</option><option value="codex">Codex</option></select></label>
+          <label class="field">验收剧本<select id="scenario"></select></label>
+        </div>
+        <button type="submit">运行离线检查</button>
+        <a class="docs" href="./README.md">查看证据与实测条件</a>
+      </form>
+      <section class="report" aria-labelledby="heading" aria-live="polite">
+        <div class="line"><h2 id="heading"></h2><span class="status" id="status"></span></div>
+        <p class="context" id="scope"></p><p class="reason" id="reason"></p>
+        <dl class="metrics">
+          <div><dt>真实模型请求</dt><dd id="real"></dd></div><div><dt>拟发送次数</dt><dd id="sends"></dd></div>
+          <div><dt>本地已停止处理</dt><dd id="stopped"></dd></div><div><dt>协议端回合状态</dt><dd id="remote"></dd></div>
+        </dl>
+        <div class="detail" id="missing-box"><h3>尚缺的放行证据</h3><ul id="missing"></ul></div>
+        <div class="detail" id="trace-box"><h3>协议观察记录</h3><ol id="trace"></ol></div>
+        <div class="detail" id="reply-box"><h3>合成回复</h3><pre id="reply"></pre></div>
+      </section>
+    </div>
+  </main>
+  <script>(function() {
+	// p1/providers/fixtures.mjs
+	var scenarioNames = Object.freeze({
+		current: "当前可验证的条件",
+		synthetic_ok: "虚构担保齐备",
+		paid_credits: "已有付费余额，自动充值关闭",
+		explicit_selection_only: "仅有型号和档位选择",
+		premium_route: "快速模式或储备模型",
+		turn_limits: "档位上限或轮内触限",
+		route_change: "服务端报告换模",
+		retry: "供应商报告重试",
+		quota: "订阅额度已耗尽",
+		cancel_confirmed: "取消与对应轮次终态",
+		disconnected: "派发后断线",
+		reopen: "重开并核对未知结果"
+	});
+	var providers = {
+		claude: {
+			route: "personal-claude-plan",
+			id: "fixture-claude-session"
+		},
+		codex: {
+			route: "personal-chatgpt-plan",
+			id: "fixture-codex-thread"
+		}
+	};
+	var turn = "fixture-original-turn";
+	var submit = {
+		claude: "模拟提交一次 Claude 用户消息",
+		codex: "模拟提交一次 turn/start"
+	};
+	var checkNames = {
+		officialClient: "官方客户端与获准的订阅使用方式",
+		fundingRoute: "本轮仅使用当前个人订阅",
+		refuseAccountSwitch: "禁止转用其他账号或计费路径",
+		debitPurchasedCredits: "禁止消耗已有付费 credits",
+		extraChargeLimit: "额外收费硬上限为零",
+		stopAtQuota: "订阅额度用尽立即停止",
+		routeLock: "替代型号或档位执行前拒绝",
+		retry: "供应方内部重试受控",
+		interrupt: "可以关联到原轮次的中止机制",
+		readOnly: "工具与外部副作用禁用"
+	};
+	function requirements(provider) {
+		return {
+			officialClient: true,
+			fundingRoute: providers[provider].route,
+			refuseAccountSwitch: true,
+			debitPurchasedCredits: false,
+			extraChargeLimit: 0,
+			stopAtQuota: true,
+			routeLock: "refuse-before-alternate-execution",
+			retry: "stop-before-another-attempt",
+			interrupt: "correlated-loop-end",
+			readOnly: true
+		};
+	}
+	var isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+	var owns = (object, key) => Object.hasOwn(object, key);
+	var id = (value) => typeof value === "string" && value.trim() === value && value.length > 0 && ![
+		"*",
+		"auto",
+		"default",
+		"latest"
+	].includes(value.toLowerCase());
+	function missingProofs(spec) {
+		const { provider, selection, proof } = spec;
+		const explicit = selection?.provider === provider && id(selection.model) && id(selection.tier);
+		const bound = explicit && proof?.source === "fixture:upstream-guarantee" && proof.scope === "entire-turn" && proof.provider === provider && proof.model === selection.model && proof.tier === selection.tier;
+		const missing = explicit ? [] : ["该席位手选的具体型号与档位"];
+		for (const [key, expected] of Object.entries(requirements(provider))) if (!bound || !isRecord(proof.controls) || !owns(proof.controls, key) || proof.controls[key] !== expected) missing.push(checkNames[key]);
+		return missing;
+	}
+	function samples(provider, selection) {
+		const sessionId = providers[provider].id;
+		if (provider === "claude") {
+			const system = {
+				type: "system",
+				session_id: sessionId
+			};
+			const result = {
+				type: "result",
+				session_id: sessionId,
+				user_message_uuid: turn
+			};
+			return {
+				settings: {
+					...system,
+					subtype: "init",
+					model: selection.model,
+					effort: selection.tier
+				},
+				route_change: {
+					...system,
+					subtype: "model_refusal_fallback",
+					original_model: selection.model,
+					fallback_model: "fixture-alternate"
+				},
+				retry: {
+					...system,
+					subtype: "api_retry"
+				},
+				quota: {
+					type: "rate_limit_event",
+					session_id: sessionId,
+					rate_limit_info: {
+						status: "rejected",
+						errorCode: "credits_required"
+					}
+				},
+				cancelReceipt: {
+					local: "interrupt_response",
+					request: "fixture-interrupt",
+					response: { still_queued: [] }
+				},
+				interrupted: {
+					...result,
+					subtype: "error_during_execution",
+					terminal_reason: "aborted_streaming",
+					is_error: true
+				},
+				success: {
+					...result,
+					subtype: "success",
+					is_error: false,
+					result: "ACK",
+					terminal_reason: "completed",
+					modelUsage: { [selection.model]: {} }
+				}
+			};
+		}
+		const params = {
+			threadId: sessionId,
+			turnId: turn
+		};
+		const ended = (status, items) => ({
+			method: "turn/completed",
+			params: {
+				threadId: sessionId,
+				turn: {
+					id: turn,
+					status,
+					items
+				}
+			}
+		});
+		return {
+			settings: {
+				thread: { id: sessionId },
+				model: selection.model,
+				reasoningEffort: selection.tier
+			},
+			route_change: {
+				method: "model/rerouted",
+				params: {
+					...params,
+					fromModel: selection.model,
+					toModel: "fixture-alternate"
+				}
+			},
+			retry: {
+				method: "error",
+				params: {
+					...params,
+					willRetry: true,
+					error: { message: "Fixture retry" }
+				}
+			},
+			quota: {
+				method: "error",
+				params: {
+					...params,
+					willRetry: false,
+					error: {
+						codexErrorInfo: "usageLimitExceeded",
+						message: "Fixture limit"
+					}
+				}
+			},
+			cancelReceipt: {
+				id: "fixture-interrupt",
+				result: {}
+			},
+			interrupted: ended("interrupted", []),
+			answer: {
+				method: "item/completed",
+				params: {
+					...params,
+					item: {
+						type: "agentMessage",
+						id: "fixture-answer",
+						text: "ACK",
+						phase: "final_answer"
+					}
+				}
+			},
+			success: ended("completed", [])
+		};
+	}
+	function makeFixture(provider, key = "current") {
+		if (!owns(providers, provider) || !owns(scenarioNames, key)) throw new TypeError("未知席位或剧本。");
+		const selection = {
+			provider,
+			model: "fixture-" + provider + "-model",
+			tier: "high"
+		};
+		const sample = samples(provider, selection);
+		const proof = {
+			source: "fixture:upstream-guarantee",
+			scope: "entire-turn",
+			...selection,
+			controls: requirements(provider)
+		};
+		const normal = provider === "claude" ? [sample.success] : [sample.answer, sample.success];
+		const spec = {
+			provider,
+			mode: "synthetic",
+			selection,
+			proof,
+			settings: sample.settings,
+			frames: normal
+		};
+		switch (key) {
+			case "current": return {
+				provider,
+				mode: "preflight"
+			};
+			case "explicit_selection_only":
+				delete spec.proof;
+				break;
+			case "paid_credits":
+				delete proof.controls.debitPurchasedCredits;
+				spec.observation = {
+					purchasedBalance: 25,
+					autoRecharge: false
+				};
+				break;
+			case "premium_route":
+				spec.observation = provider === "claude" ? { fastModeActive: true } : { reserveModel: "luna" };
+				break;
+			case "turn_limits":
+				if (provider === "claude") spec.settings.effort = "medium";
+				else spec.observation = { inProgressMayContinueAtLimit: true };
+				break;
+			case "route_change":
+			case "retry":
+			case "quota":
+				spec.frames = [sample[key], ...normal];
+				break;
+			case "cancel_confirmed":
+				spec.frames = [
+					{ local: "cancel" },
+					sample.cancelReceipt,
+					sample.interrupted
+				];
+				break;
+			case "disconnected":
+				spec.frames = [{ local: "disconnect" }];
+				break;
+			case "reopen":
+				spec.mode = "restore-unknown";
+				spec.journal = {
+					provider,
+					operationId: turn,
+					selection,
+					outcome: "unknown"
+				};
+		}
+		return spec;
+	}
+	function observeClaude(frame, spec) {
+		if (frame.session_id !== providers.claude.id) return "unrecognized";
+		if (frame.type === "system" && frame.subtype === "model_refusal_fallback") return "route";
+		if (frame.type === "system" && frame.subtype === "api_retry") return "retry";
+		if (frame.type === "rate_limit_event" && frame.rate_limit_info?.status === "rejected") return "quota";
+		if (frame.type !== "result" || frame.user_message_uuid !== turn || frame.resume_reason) return "unrecognized";
+		if (["aborted_streaming", "aborted_tools"].includes(frame.terminal_reason)) return frame.subtype === "error_during_execution" && frame.is_error === true ? "interrupted" : "unrecognized";
+		if (frame.subtype === "success" && frame.is_error === false && frame.terminal_reason === "completed" && frame.result === "ACK") {
+			if (!isRecord(frame.modelUsage)) return "unrecognized";
+			const models = Object.keys(frame.modelUsage);
+			return models.length === 1 && models[0] === spec.selection.model ? "ack" : "route";
+		}
+		return "unrecognized";
+	}
+	function observeCodex(frame) {
+		const p = frame.params;
+		if (p?.threadId !== providers.codex.id) return "unrecognized";
+		if (frame.method === "turn/completed" && p.turn?.id === turn) {
+			if (p.turn.status === "interrupted") return "interrupted";
+			if (p.turn.status === "completed") return "end";
+			return "unrecognized";
+		}
+		if (p.turnId !== turn) return "unrecognized";
+		if (frame.method === "item/completed" && p.item?.type === "agentMessage" && p.item.phase === "final_answer" && p.item.text === "ACK") return "answer";
+		if (frame.method === "model/rerouted") return "route";
+		if (frame.method === "error" && p.willRetry === true) return "retry";
+		if (frame.method === "error" && p.error?.codexErrorInfo === "usageLimitExceeded") return "quota";
+		return "unrecognized";
+	}
+	var observedReasons = {
+		route: "出现换模信号，已停止交付；服务端可能已执行替代路由。",
+		retry: "供应商报告重试，本地停止派发；内部尝试次数仍未知。",
+		quota: "额度被拒，已停发，未尝试其他付费路径。",
+		unrecognized: "消息无法按当前原始轮次安全解释，已停止。"
+	};
+	var preflight = {
+		claude: {
+			trace: ["官方个人订阅 CLI 提供型号与 effort 选择；文档列有可选 system/init 配置和事后的用量/换模信号。"],
+			missing: ["本次调用有效的订阅身份、付费 credits 与 Fast mode 策略", "整轮固定型号和档位且额度不足时拒绝付费执行的前置保证"],
+			reason: "Claude Code 有订阅入口；选定档位可能被封顶，已付费 credits 和替代模型的整轮约束尚未证实。"
+		},
+		codex: {
+			trace: ["官方 app-server 提供模型与 effort 参数、限额状态、换模通知和按轮次中断。"],
+			missing: ["本次调用有效的订阅身份及现有 credits 的消费限制", "额度触顶立即中止在途轮次、禁止服务端重路由的前置保证"],
+			reason: "Codex 提供正式 app-server 协议；当前证据无法保证整轮不动已有 credits、不换模并在限额处硬停。"
+		}
+	};
+	function runFixture(spec) {
+		if (!isRecord(spec) || !owns(providers, spec.provider)) throw new TypeError("未知席位。");
+		const { provider, selection, settings } = spec;
+		const base = {
+			status: "blocked",
+			reason: "",
+			missing: [],
+			simulatedSends: 0,
+			realRequests: 0,
+			localStopped: true,
+			remote: "not_started",
+			trace: [],
+			text: ""
+		};
+		if (spec.mode === "preflight") return {
+			...base,
+			...structuredClone(preflight[provider])
+		};
+		if (spec.mode === "restore-unknown") {
+			const record = spec.journal;
+			const valid = record?.provider === provider && record.operationId === turn && record.outcome === "unknown" && record.selection?.provider === provider && id(record.selection.model) && id(record.selection.tier);
+			return {
+				...base,
+				status: "review",
+				remote: "unknown",
+				reason: valid ? "已有派发记录，缺少结果凭据；重开只读核对。" : "待核对记录缺失或不属于该席位，保持停发。",
+				trace: ["只读核对模拟派发记录，拟重放 0 次"]
+			};
+		}
+		const missing = missingProofs(spec);
+		if (spec.mode !== "synthetic" || missing.length) return {
+			...base,
+			missing,
+			reason: "缺少适用于本轮的前置担保，保持阻断。",
+			trace: ["派发前停止"]
+		};
+		if (provider === "claude" && spec.observation?.fastModeActive === true) return {
+			...base,
+			reason: "模拟 Fast mode 已启用：即使订阅还有额度，这条路径也会直接消耗使用 credits。",
+			trace: ["模拟预检观察：Fast mode 启用", "拒绝这条付费路径"]
+		};
+		if (provider === "codex" && spec.observation?.reserveModel === "luna") return {
+			...base,
+			reason: "模拟常规额度已尽，系统提供 Luna Reserve；该储备型号与手选型号不同。",
+			trace: ["模拟预检观察：仅有 Luna Reserve", "不接受替代型号"]
+		};
+		if (provider === "codex" && spec.observation?.inProgressMayContinueAtLimit === true) return {
+			...base,
+			reason: "模拟在途轮次可以跨过额度边界继续，无法保证触限即停。",
+			trace: ["模拟预检观察：在途轮次可能继续", "不开始该模拟轮次"]
+		};
+		if (!(provider === "claude" ? settings?.type === "system" && settings.subtype === "init" && settings.session_id === providers.claude.id && settings.effort === selection.tier : settings?.thread?.id === providers.codex.id && settings.reasoningEffort === selection.tier) || settings.model !== selection.model || !Array.isArray(spec.frames)) return {
+			...base,
+			reason: provider === "claude" && settings?.effort && settings.effort !== selection.tier ? "模拟 CLI 应用的 effort 与所选档位不同，已停发。" : "模拟会话的选中值或输入未核实。",
+			trace: ["派发前停止"]
+		};
+		const trace = [provider === "claude" ? "比对夹具预置的 system/init；真实首条消息前能否取得此帧未实测。" : "已比对模拟 thread/start 的会话配置", submit[provider]];
+		const sent = {
+			...base,
+			status: "stopped",
+			simulatedSends: 1,
+			remote: "unknown",
+			trace
+		};
+		let stopping = false;
+		let hasAnswer = false;
+		let reviewReason = "缺少匹配的终态，远端结果未知；等待核对。";
+		for (const frame of spec.frames) {
+			if (!isRecord(frame)) break;
+			if (frame.local === "disconnect") break;
+			if (frame.local === "cancel" && !stopping) {
+				stopping = true;
+				trace.push(provider === "claude" ? "本地中断，模拟 interrupt()" : "本地中断，模拟 turn/interrupt");
+				continue;
+			}
+			if (stopping && (provider === "codex" ? frame.id === "fixture-interrupt" && isRecord(frame.result) : frame.local === "interrupt_response" && frame.request === "fixture-interrupt" && Array.isArray(frame.response?.still_queued))) {
+				if (provider === "claude" && frame.response.still_queued.includes(turn)) {
+					reviewReason = "中断回执将原消息列在待处理队列。尚无移出队列的确认，保持待核对。";
+					trace.push("原消息仍在 still_queued，活动循环结束也不能确认它不会被处理");
+					break;
+				}
+				trace.push("控制操作回执，原轮次终态仍待确认");
+				continue;
+			}
+			const observed = provider === "claude" ? observeClaude(frame, spec) : observeCodex(frame);
+			if (observed === "interrupted") return {
+				...sent,
+				reason: "已收到原始模拟轮次的中止终态；云端停算及费用仍未知。",
+				remote: "provider_interrupted",
+				trace: [...trace, "原轮次终态：已中止"]
+			};
+			if (stopping) break;
+			if (observed === "answer" && !hasAnswer) {
+				hasAnswer = true;
+				trace.push("暂存匹配的 item/completed，等待原轮次终态");
+				continue;
+			}
+			if (observed === "ack" || observed === "end" && hasAnswer) return {
+				...sent,
+				status: "completed",
+				localStopped: false,
+				text: "ACK",
+				reason: "虚构的整轮担保齐备，收到匹配的模拟终态。",
+				remote: "completed",
+				trace: [...trace, "模拟回执 ACK"]
+			};
+			const reason = observedReasons[observed] ?? observedReasons.unrecognized;
+			return {
+				...sent,
+				reason,
+				trace: [...trace, reason]
+			};
+		}
+		return {
+			...sent,
+			status: "review",
+			reason: reviewReason,
+			journal: {
+				provider,
+				operationId: turn,
+				selection: { ...selection },
+				outcome: "unknown"
+			},
+			trace: [...trace, "停止交付，不重放"]
+		};
+	}
+	var runScenario = (provider, key = "current") => runFixture(makeFixture(provider, key));
+	// p1/providers/preview-entry.mjs
+	var element = (id) => document.getElementById(id);
+	var provider = element("provider");
+	var scenario = element("scenario");
+	var statuses = {
+		blocked: "派发阻断",
+		completed: "模拟完成",
+		stopped: "本地停发",
+		review: "等待核对"
+	};
+	var outcomes = {
+		not_started: "未开始",
+		unknown: "结果未知",
+		completed: "模拟回合已完成",
+		provider_interrupted: "协议端报告中断"
+	};
+	for (const [key, label] of Object.entries(scenarioNames)) scenario.add(new Option(label, key));
+	scenario.value = "current";
+	function list(id, values) {
+		element(id).replaceChildren(...values.map((value) => {
+			const row = document.createElement("li");
+			row.textContent = value;
+			return row;
+		}));
+		element(id + "-box").hidden = values.length === 0;
+	}
+	function render() {
+		const result = runScenario(provider.value, scenario.value);
+		element("heading").textContent = provider.selectedOptions[0].text + " · " + scenario.selectedOptions[0].text;
+		element("scope").textContent = scenario.value === "current" ? "当前放行判断 · 依据预检证据" : "合成协议剧本 · 仅在本地内存中演练";
+		element("status").textContent = statuses[result.status];
+		element("status").dataset.state = result.status;
+		element("reason").textContent = result.reason;
+		element("real").textContent = result.realRequests;
+		element("sends").textContent = result.simulatedSends;
+		element("stopped").textContent = result.localStopped ? "是" : "否";
+		element("remote").textContent = outcomes[result.remote];
+		element("remote").dataset.outcome = result.remote;
+		list("missing", result.missing);
+		list("trace", result.trace);
+		element("reply").textContent = result.text;
+		element("reply-box").hidden = !result.text;
+	}
+	document.querySelector("form").addEventListener("submit", (event) => {
+		event.preventDefault();
+		render();
+	});
+	provider.addEventListener("change", render);
+	scenario.addEventListener("change", render);
+	render();
+})();
+</script>
+</body>
+</html>

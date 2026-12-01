@@ -1,0 +1,46 @@
+{
+  "selection": { "model": "fixture-neon", "variant": "fixture-standard" },
+  "evidence": {
+    "officialCli": { "value": true, "source": "fixture:signature-and-integrity" },
+    "existingLogin": { "value": true, "source": "fixture:authenticated-status" },
+    "authMethod": { "value": "personal_oauth", "source": "fixture:effective-auth-method" },
+    "creditOverages": { "value": "never", "source": "fixture:effective-overage-policy" },
+    "cloudPayg": { "value": false, "source": "fixture:effective-billing-route" },
+    "model": { "value": "fixture-neon", "source": "fixture:provider-model-pin" },
+    "variant": { "value": "fixture-standard", "source": "fixture:provider-variant-pin" },
+    "noFallback": {
+      "value": "reject_before_alternate_execution",
+      "source": "fixture:provider-fallback-policy",
+      "scope": "whole_prompt_turn",
+      "model": "fixture-neon",
+      "variant": "fixture-standard"
+    },
+    "zeroExtraBilling": { "value": 0, "source": "fixture:provider-enforced-extra-spend-limit" },
+    "hardStop": { "value": true, "source": "fixture:provider-enforced-quota-stop" },
+    "readOnly": { "value": true, "source": "fixture:agent-tools-and-side-effects-disabled" }
+  },
+  "frames": [
+    { "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": 1, "agentCapabilities": {}, "agentInfo": { "name": "Antigravity ACP Server", "version": "fixture-only" } } },
+    {
+      "jsonrpc": "2.0", "id": 2,
+      "result": {
+        "sessionId": "fixture-session",
+        "configOptions": [
+          {
+            "id": "model", "category": "model", "name": "Model", "type": "select",
+            "currentValue": "fixture-neon", "options": [{ "value": "fixture-neon", "name": "Synthetic Neon" }]
+          },
+          {
+            "id": "reasoning", "category": "thought_level", "name": "Variant", "type": "select",
+            "currentValue": "fixture-standard", "options": [{ "value": "fixture-standard", "name": "Synthetic standard" }]
+          }
+        ]
+      }
+    },
+    {
+      "jsonrpc": "2.0", "method": "session/update",
+      "params": { "sessionId": "fixture-session", "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "ACK" } } }
+    },
+    { "jsonrpc": "2.0", "id": 3, "result": { "stopReason": "end_turn" } }
+  ]
+}
