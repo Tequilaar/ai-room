@@ -13,11 +13,12 @@ const kinds = {
   queued: '排队', unqueued: '取消排队', notice: '房间提示', access: '权限设置', workspace: '工作文件夹', mentions: '互相点名设置', intent: '派发意图', receipt: '回执', artifact: '产物', handoff: '交接',
   blocked: '已阻断', interrupted: '中断', recovered: '恢复核对', resume: '核对后继续', pause: '暂停派发', abort: '中止',
   complete: '完成', completed: '完成', decision: '决定', task_started: '任务开始',
-  roles: '分工设置', router: '分派设置', routed: '自动分派', memory: '房间记忆', exported: '导出纪要'
+  roles: '分工设置', router: '分派设置', routed: '自动分派', memory: '房间记忆', exported: '导出纪要', undone: '撤销改动'
 }
 // Conversation records get a full body; the room's own bookkeeping is one line each.
 const talk = new Set(['original', 'message', 'artifact', 'queued'])
-const alerts = new Set(['blocked', 'interrupted', 'notice', 'routed', 'recovered', 'memory', 'exported'])
+const alerts = new Set(['blocked', 'interrupted', 'notice', 'routed', 'recovered', 'memory', 'exported', 'undone'])
+const forcing = new Set()
 const tabs = ['seats', 'roles', 'room', 'detail']
 const store = {
   get(key) { try { return localStorage.getItem(key) } catch { return null } },
@@ -416,6 +417,31 @@ function renderInspector(event) {
   target.append(details)
 }
 
+// The files a turn changed in the working folder, with a way to undo that turn.
+function filesBlock(event) {
+  const changed = event.files?.changed ?? []
+  if (!changed.length) return null
+  const box = elt('div', 'files')
+  const verbs = { A: '新建', M: '修改', D: '删除' }
+  const names = changed.slice(0, 6).map(file => (verbs[file.status] ?? '改动') + ' ' + file.path).join('、') + (changed.length > 6 ? ' 等 ' + changed.length + ' 个' : '')
+  box.append(elt('span', '', '这一轮在工作文件夹里：' + names))
+  if (snapshot?.undone?.includes(event.event_id)) box.append(elt('small', '', '已撤销'))
+  else {
+    const undo = elt('button', 'small undo', forcing.has(event.event_id) ? '仍然撤销' : '撤销这一轮')
+    undo.type = 'button'
+    undo.dataset.ref = event.event_id
+    undo.addEventListener('click', () => {
+      const force = forcing.has(event.event_id)
+      mutate({ type: 'undo', ref: event.event_id, force }, () => forcing.delete(event.event_id), true, message => {
+        if (/仍然撤销/.test(message)) { forcing.add(event.event_id); undo.textContent = '仍然撤销'; return true }
+        return false
+      })
+    })
+    box.append(undo)
+  }
+  return box
+}
+
 // Replies and what Yan wrote are shown as Markdown; system notes stay plain text.
 function eventBody(event) {
   if (event.kind === 'artifact' && event.passed) return elt('div', 'event-body passed', '（没有要补充的）')
@@ -435,6 +461,8 @@ function eventBody(event) {
       panel.append(list)
       body.append(panel)
     }
+    const files = filesBlock(event)
+    if (files) body.append(files)
     return body
   }
   return elt('div', 'event-body plain', event.text ?? '')
@@ -534,6 +562,7 @@ function renderEvents(events) {
     action.append(head)
     item.append(action)
     if (!sys) item.append(eventBody(event))
+    else if (event.files?.changed?.length) item.append(filesBlock(event))
     rows.append(item)
   }
   list.replaceChildren(rows)
@@ -719,7 +748,7 @@ async function refresh(explicit) {
   }
 }
 
-async function mutate(command, success, announce = false) {
+async function mutate(command, success, announce = false, refused) {
   if (!token || !snapshot || busy || needRefresh) return
   busy = true
   clearTimeout(poll)
@@ -736,6 +765,7 @@ async function mutate(command, success, announce = false) {
     apply(payload, true)
     notify(announce ? payload.events.at(-1)?.text ?? '' : '')
   } catch (error) {
+    if (token && refused?.(error.message ?? '')) { notify(error.message); return }
     needRefresh = true
     notify(token ? (error.message || '未收到回执。') + ' 请先刷新并核对房间记录。本页不会自动重发。' : reopen)
   } finally {

@@ -3,6 +3,7 @@ import { constants, closeSync, lstatSync, mkdirSync, openSync, realpathSync, sta
 import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { createSnapshots } from './snapshots.mjs'
 
 const seats = ['neon', 'claude', 'codex']
 const bySeat = (value) => Object.fromEntries(seats.map(seat => [seat, value]))
@@ -172,6 +173,10 @@ function apply(view, event, mode) {
       if (index < 0) throw error('删除的房间记忆不存在。', 503)
       view.memory.splice(index, 1)
     } else throw error('房间记忆记录无效。', 503)
+  } else if (kind === 'undone') {
+    const source = view.events.find(e => e.event_id === event.ref)
+    if (taskId !== null || !source?.files?.changed?.length || view.undone.includes(event.ref)) throw error('撤销记录无效。', 503)
+    view.undone.push(event.ref)
   } else if (kind === 'exported') {
     if (taskId !== null || !textValue(event.path)) throw error('导出记录无效。', 503)
   } else if (kind === 'mentions') {
@@ -321,8 +326,9 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
   if (!['local', 'protocol-fixture'].includes(mode)) throw error('不支持的房间模式。', 400)
   const db = openLedger(directory, mode)
   let view = { selections: bySeat(null), credits: bySeat(false), auto: bySeat(false), access: bySeat('text'),
-    workspace: null, mentions: false, roles: structuredClone(defaultRoles), router: { ...defaultRouter }, memory: [], queue: [], events: [], task: null }
+    workspace: null, mentions: false, roles: structuredClone(defaultRoles), router: { ...defaultRouter }, memory: [], undone: [], queue: [], events: [], task: null }
   const defaultWorkspace = join(directory, 'workspace')
+  const snapshots = createSnapshots(join(directory, 'snapshots.git'))
   let title = null
   let closing = false
   let fault = false
@@ -401,10 +407,10 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
 
   // Automatic routing in progress: the message it is about, and how to wait for or stop it.
   let routing = null, routingWork = null, routingController = null
-  function interrupt(reason) {
+  function interrupt(reason, extra) {
     const task = view.task
     if (!fault && task && ['ready','running'].includes(task.state)) {
-      commit({ kind:'interrupted', text: reason || (task.opId ? '已记录派发，缺少可靠终态。禁止再次执行该操作。' :
+      commit({ kind:'interrupted', ...(extra ?? {}), text: reason || (task.opId ? '已记录派发，缺少可靠终态。禁止再次执行该操作。' :
         '上阶段记录已保留。核对原文和交接后可继续尚未派发的席位。') })
     }
     controller?.abort()
@@ -564,6 +570,11 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
       }
     }
     if (!execute) { stop('缺少绑定本次操作、有效选择和同一原生会话的发送许可。'); return }
+    // A seat that may write gets a snapshot of the folder first, so this turn can be undone.
+    const writes = ['write','ask'].includes(access.level) && access.workspace
+    let before = null
+    if (writes) { try { before = await snapshots.take(access.workspace, 'before ' + opId) } catch { before = null } }
+    signal.throwIfAborted()
     if (!equalChoice(selection,view.selections[seat]) || allowCredits !== (view.credits[seat] === true) || !sameAccess(access, accessOf(seat))) {
       stop('预检期间选择或额度设置已变更，请核对后继续。'); return
     }
@@ -596,20 +607,30 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
             text:names[seat] + (confirmed ? ' 的官方客户端确认已停止被取消的这一轮。' : ' 的官方客户端没有确认是否停止被取消的这一轮。') }) } catch {}
         } }), signal)
     } finally { if (live?.opId === opId) live = null }
+    // What changed in the folder during the turn, whether or not the reply is adopted.
+    let files = null
+    if (before) {
+      try {
+        const after = await snapshots.take(access.workspace, 'after ' + opId)
+        const changed = await snapshots.changes(access.workspace, before, after)
+        if (changed.length) files = { workspace: access.workspace, before, after, changed: changed.slice(0, 200) }
+      } catch { files = null }
+    }
+    const fail = text => interrupt(text, files ? { files } : undefined)
     signal.throwIfAborted()
     if (result?.taskId !== taskId || result.opId !== opId) {
-      interrupt('回执无法关联本任务及原操作。停止交接，禁止补发。'); return
+      fail('回执无法关联本任务及原操作。停止交接，禁止补发。'); return
     }
     if (!textValue(result.nativeSessionId) || (boundSession && result.nativeSessionId !== boundSession)) {
-      interrupt('原生会话未知或与发送时不符。停止交接，禁止补发。'); return
+      fail('原生会话未知或与发送时不符。停止交接，禁止补发。'); return
     }
     if (result.sessionLost === true && textValue(result.stopped)) {
-      interrupt('没有发出：' + result.stopped.slice(0,200) + '。中止本任务后可重新点名。')
+      fail('没有发出：' + result.stopped.slice(0,200) + '。中止本任务后可重新点名。')
       commit({ kind:'session', seat, taskId:null, opId:null, auto:true, text:'上一轮会话无法接续，下次点名这一席将开新会话。' })
       return
     }
     if (textValue(result.stopped)) {
-      interrupt('席位已发出消息，但回复不能采用：' + result.stopped.slice(0,200) + '。停止交接，禁止补发。'); return
+      fail('席位已发出消息，但回复不能采用：' + result.stopped.slice(0,200) + '。停止交接，禁止补发。'); return
     }
     const resultSelectionEvidence = sourcesOf(result.selectionEvidence)
     // A native response may omit effort. Preserve a same-process pre-send reading for that field,
@@ -618,16 +639,16 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
       ? result[key] !== selection[key]
       : verifiedSource(resultSelectionEvidence[key]) || !preflightEvidence)
     if (inconsistent) {
-      interrupt('回执中的型号或档位未确认或偏离手选组合。停止交接，保留原选择，禁止补发。'); return
+      fail('回执中的型号或档位未确认或偏离手选组合。停止交接，保留原选择，禁止补发。'); return
     }
     if (!textValue(result.text)) {
-      interrupt('未收到可核对的正文。停止交接，禁止补发。'); return
+      fail('未收到可核对的正文。停止交接，禁止补发。'); return
     }
     const selectionEvidence = Object.fromEntries(choiceFields.map(key => [key,
       verifiedSource(resultSelectionEvidence[key]) ? resultSelectionEvidence[key] : preflightEvidence?.[key] ?? resultSelectionEvidence[key],
     ]))
     if (mode === 'local' && !modelConfirmed(selectionEvidence)) {
-      interrupt('回执没有报告实际应答的型号。停止交接，保留原选择，禁止补发。'); return
+      fail('回执没有报告实际应答的型号。停止交接，保留原选择，禁止补发。'); return
     }
     const output = { opId, selection, selectionEvidence, resultSelectionEvidence, nativeSessionId: result.nativeSessionId }
     const route = routeFacts(result.route)
@@ -639,7 +660,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
     const artifactId = 'evt-' + (revision()+1)
     const receiptId = 'evt-' + (revision()+2)
     const nextSeat = followingSeat(view.task)
-    commit({ ...output, ...(passed ? {passed} : {}), ...(activity.length ? {activity} : {}), kind:'artifact', text:result.text, refs:inputs,
+    commit({ ...output, ...(passed ? {passed} : {}), ...(activity.length ? {activity} : {}), ...(files ? {files} : {}), kind:'artifact', text:result.text, refs:inputs,
       attachments:[{id:artifactId + '/text',name:seat+'.txt',text:result.text}] },
       { ...output, ...(route ? {route} : {}), kind:'receipt', text:'已按操作编号与原生会话登记回执；型号与档位的读数来源分别保存。', refs:[dispatchId,artifactId] },
       nextSeat ? { kind:'handoff', opId, toSeat:nextSeat, text:'已把结果交给下一席。', refs:[receiptId], handoff_refs:[artifactId] } :
@@ -979,6 +1000,21 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
         if (routing) throw error('上一条消息还在自动分派，请稍候。')
         commit({ kind:'message', taskId:null, seat:null, opId:null, text:cmd.text })
         routeMessage(view.events.at(-1))
+        break
+      }
+      case 'undo': {
+        if (view.task && ['ready','running'].includes(view.task.state)) throw error('有任务在进行，等它结束再撤销。')
+        const source = view.events.find(e => e.event_id === cmd.ref && e.files?.changed?.length)
+        if (!source) throw error('这条记录没有可撤销的改动。',404)
+        if (view.undone.includes(source.event_id)) throw error('这一轮的改动已经撤销过了。')
+        const { workspace, before, after, changed } = source.files
+        if (!cmd.force) {
+          const later = await snapshots.edited(workspace, after, changed)
+          if (later.length) throw error('这些文件在那之后又改过：' + later.slice(0, 10).join('、') + (later.length > 10 ? ' 等 ' + later.length + ' 个' : '') + '。要覆盖这些改动，请选“仍然撤销”。')
+        }
+        await snapshots.restore(workspace, before, changed)
+        commit({ kind:'undone', taskId:null, seat:null, opId:null, ref:source.event_id, files:changed,
+          text:'已撤销 #' + source.seq + ' 的改动（' + changed.length + ' 个文件）。' })
         break
       }
       case 'remember':

@@ -98,7 +98,8 @@ async function withSurface(server, profile, body) {
             access: ['level','revision','seat','type'], workspace: ['path','revision','type'], mentions: ['enabled','revision','type'],
             next: ['revision','type'], unqueue: ['id','revision','type'], newroom: ['name','revision','type'], openroom: ['id','revision','type'],
             roles: ['order','parts','preset','revision','type'], router: ['effort','model','revision','seat','type'], route: ['revision','text','type'],
-            remember: ['revision','text','type'], forget: ['id','revision','type'], export: ['revision','since','type']
+            remember: ['revision','text','type'], forget: ['id','revision','type'], export: ['revision','since','type'],
+            undo: ['force','ref','revision','type']
           }[command.type]
           if (!fields || Object.keys(command).sort().join(',') !== fields.join(',') ||
               !Number.isSafeInteger(command.revision)) violations.push('unexpected command fields')
@@ -443,9 +444,37 @@ async function checkRoles(directory, profile) {
   })
 }
 
+// A turn with write access shows the files it changed and can be undone; a later hand edit asks first.
+async function checkUndo(directory, profile) {
+  const fixture = createRelayFixture()
+  const { writeFileSync, readFileSync, existsSync } = await import('node:fs')
+  const original = fixture.providers.claude.execute
+  fixture.providers.claude.execute = async input => { writeFileSync(join(input.access.workspace, 'note.txt'), 'v1\n'); return original(input) }
+  const room = await openRoom({ directory, mode: 'protocol-fixture', providers: fixture.providers })
+  const server = await serveBrowserRoom(room)
+  await withSurface(server,profile,async (page,calls) => {
+    await visit(page,server.entry,'protocol-fixture')
+    await choose(page,'claude')
+    await page.locator('#access-claude').selectOption('write')
+    await page.locator('#recipient').selectOption('claude')
+    await page.locator('#task-text').fill('写一个文件')
+    await page.locator('#start').click()
+    await expect(page.locator('#events li[data-kind=artifact] .files')).toContainText('新建 note.txt')
+    const file = join(directory, 'workspace', 'note.txt')
+    writeFileSync(file, 'by hand\n')
+    await page.locator('#events li[data-kind=artifact] button.undo').click()
+    await expect(page.locator('#notice')).toContainText('又改过：note.txt')
+    await expect(page.locator('#events li[data-kind=artifact] button.undo')).toHaveText('仍然撤销')
+    await page.locator('#events li[data-kind=artifact] button.undo').click()
+    await expect(page.locator('#events li[data-kind=artifact] .files')).toContainText('已撤销')
+    assert.equal(existsSync(file), false)
+    assert.deepEqual(uiPosts(calls),['select','access','ask','undo','undo'])
+  })
+}
+
 const root = await mkdtemp(join(tmpdir(),'airoom-browser-check-'))
 try {
-  for (const [label,check] of [['local',checkLocal],['relay',checkRelay],['reopen',checkReopen],['pause',checkPause],['single-seat',checkSingleSeat],['round',checkRound],['rooms',checkRooms],['queue',checkQueue],['roles',checkRoles]]) {
+  for (const [label,check] of [['local',checkLocal],['relay',checkRelay],['reopen',checkReopen],['pause',checkPause],['single-seat',checkSingleSeat],['round',checkRound],['rooms',checkRooms],['queue',checkQueue],['roles',checkRoles],['undo',checkUndo]]) {
     const directory = join(root,label)
     await mkdir(directory)
     await check(directory,join(root,'profile-' + label))

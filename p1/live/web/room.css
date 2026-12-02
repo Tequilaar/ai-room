@@ -206,3 +206,5 @@ button.ref { justify-self: start }
 .memory-list li { display: flex; justify-content: space-between; align-items: start; gap: 8px; font-size: 12px; padding: 4px 0; border-bottom: 1px solid var(--soft); overflow-wrap: anywhere }
 .memory-list small { color: var(--muted) }
 #memory-form { align-items: center }
+.files { margin-top: 6px; display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; color: var(--muted); background: var(--sunk); border: 1px solid var(--soft); border-radius: 4px; padding: 4px 8px; overflow-wrap: anywhere }
+.event-item.sys .files { margin-left: calc(2.8em + 8px) }
