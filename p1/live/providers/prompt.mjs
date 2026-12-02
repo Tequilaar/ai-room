@@ -7,7 +7,9 @@ const seats = {
   claude: { name: 'Claude', part: '执行：根据任务原文和前面整理出的要求，完成任务本身' },
   codex: { name: 'Codex', part: '验收：逐条核对前面的产物是否满足任务原文和要求，指出问题并给出结论' },
 }
-const nameOf = id => id === 'yan' ? 'Yan' : seats[id]?.name ?? id
+// Display names Yan gave the seats, for the call being composed (compose is synchronous).
+let given = null
+const nameOf = id => id === 'yan' ? 'Yan' : given?.[id] ?? seats[id]?.name ?? id
 const label = line => nameOf(line.author) + (line.to ? ' → ' + (line.to === 'relay' ? '三席接力' : '@' + nameOf(line.to)) : '')
 
 function unread(context, fresh) {
@@ -37,15 +39,28 @@ export function memorySection(memory) {
     memory.notes.map(item => '- ' + item.note + '（' + nameOf(item.by) + '）').join('\n')
 }
 
+export const chatInstruction = '这是群聊，其他席位也在同时回答，你看不到他们的回答。像群聊一样自然、简短地回应，不要套用任务或报告的格式，也不要替别人回答。' +
+  'Yan 打招呼或问大家时，你也回应一句；只有确实没什么可说时，才只回复 PASS（四个大写字母）。'
+
 export const passInstruction = '你没有被单独点名。只在你能补充新东西时发言：回答还没人答好的问题、纠正错误、补上别人漏掉的要点，' +
   '或者 Yan 明显在问你。发言要简短，像群聊。如果没有要补充的，只回复 PASS（四个大写字母，不加任何其它内容）。不要为了附和而发言。'
 
-export function compose({ seat, scope, text, handoffs = [], context, fresh = true, access, mentions = false, askedBy, roles, memory, review }) {
+export function compose(input) {
+  given = input?.names && typeof input.names === 'object' ? input.names : null
+  try {
+    const body = composeBody(input)
+    // A persona Yan set for this seat in the current scene; a new session hears it first.
+    const persona = typeof input?.persona === 'string' ? input.persona.trim() : ''
+    return persona && input.fresh !== false ? '你在这个房间里的人设：\n' + persona + '\n\n' + body : body
+  } finally { given = null }
+}
+
+function composeBody({ seat, scope, text, handoffs = [], context, fresh = true, access, mentions = false, askedBy, roles, memory, review }) {
   const earlier = handoffs.map(item => '【' + nameOf(item.seat) + ' 的产物】\n' + item.text).join('\n\n')
   const recalled = memorySection(memory)
   const room = [recalled, unread(context, fresh)].filter(Boolean).join('\n\n') || null
   const notes = [accessNote(access), mentions && scope !== 'relay' ? mentionNote : null, memory && memory.fresh !== false ? memoryNote : null].filter(Boolean)
-  const who = seats[seat] ? '你在 AI Room 群聊房间里，成员有 Yan（使用者）、基米氖、Claude、Codex。你是 ' + seats[seat].name + ' 席。' : null
+  const who = seats[seat] ? '你在 AI Room 群聊房间里，成员有 Yan（使用者）、' + ['neon', 'claude', 'codex'].map(nameOf).join('、') + '。你是 ' + nameOf(seat) + ' 席。' : null
   if (scope === 'review' && seats[seat]) {
     // A review round: answer alone, then judge anonymous answers, then (the chair) combine them.
     const stage = review?.stage ?? 'answer'
@@ -60,6 +75,10 @@ export function compose({ seat, scope, text, handoffs = [], context, fresh = tru
     return [...(fresh ? [who] : []), lead, ...notes, ...(room ? [room] : []), '【问题】\n' + text,
       ...(answers.length ? ['以下是各方案：\n\n' + material(answers)] : []),
       ...(reviews.length ? ['以下是各份评审：\n\n' + material(reviews)] : [])].join('\n\n')
+  }
+  if (scope === 'chat' && seats[seat]) {
+    // A simultaneous chat: everyone answers at once, nobody sees the others' answers.
+    return [...(fresh ? [who] : []), ...(room ? [room] : []), 'Yan 在群里说：\n' + text, ...notes, chatInstruction].join('\n\n')
   }
   if (scope === 'round' && seats[seat]) {
     // A discussion round: Yan spoke to the room, and this seat decides whether it has anything to add.
@@ -78,7 +97,10 @@ export function compose({ seat, scope, text, handoffs = [], context, fresh = tru
   const part = name => roles?.parts?.[name] ?? seats[name].part
   return [
     '这是 AI Room 里的一次接力：' + order.map(name => nameOf(name) + '（' + part(name).split('：')[0] + '）').join(' → ') + '。',
-    '你是其中的 ' + seats[seat].name + ' 席，负责' + part(seat) + '。只完成你这一席的部分。',
+    '你是其中的 ' + nameOf(seat) + ' 席，负责' + part(seat) + '。只完成你这一席的部分；职责只是分工参考，不必套固定的格式。',
+    order[0] === seat
+      ? '如果【任务原文】只是打招呼、闲聊或简单确认，并不需要分工完成，就像聊天一样自然、简短地回应，并在最后单独一行写“（无需接力）”，接力就到此为止。'
+      : '如果前面的人已经说清楚、你没有要补充的，只回复 PASS（四个大写字母）。',
     ...notes,
     ...(room ? [room] : []),
     '【任务原文】\n' + text,

@@ -284,11 +284,11 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
     return {
       provider: 'neon', taskId, opId, model: selection.model, effort: selection.effort, nativeSessionId: conversationId,
       selectionEvidence: { model: 'session', effort: 'session' }, resumed: facts.resumed,
-      execute: ({ text, handoffs, context, onText, onStopped, mentions, askedBy, roles, memory, review, approve, onSteerReady, signal }) => {
+      execute: ({ text, handoffs, context, onText, onStopped, mentions, askedBy, roles, memory, review, persona, names, approve, onSteerReady, signal }) => {
         const reply = { taskId, opId, nativeSessionId: conversationId }
         if (used) return { ...reply, stopped: '同一许可不能发送两次' }
         used = true
-        return runTurn({ link, conversationId, prompt: compose({ seat: 'neon', scope, text, handoffs, context, fresh: !facts.resumed, access: files, mentions, askedBy, roles, memory, review }), signal, facts, onText, files,
+        return runTurn({ link, conversationId, prompt: compose({ seat: 'neon', scope, text, handoffs, context, fresh: !facts.resumed, access: files, mentions, askedBy, roles, memory, review, persona, names }), signal, facts, onText, files,
           approve, onSteerReady, onStopped, ...extra }).then(turn => turn.ok
           ? { ...reply, model: selection.model, effort: selection.effort, text: turn.text, route: turn.route, activity: turn.activity,
             selectionEvidence: { model: 'session', effort: 'session' }, ...(turn.steerMissed?.length ? { steerMissed: turn.steerMissed } : {}) }

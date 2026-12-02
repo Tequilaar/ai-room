@@ -2,7 +2,8 @@ import http from 'node:http'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
-import { openRoom } from './room.mjs'
+import { openRoom, rolePresets } from './room.mjs'
+import { openProfile } from './profile.mjs'
 import { openRoomSet } from './rooms.mjs'
 import { createNeonSeat } from './providers/neon/seat.mjs'
 import * as claude from './providers/claude/index.mjs'
@@ -19,14 +20,14 @@ const assets = new Map([
 const headers = {
   'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY',
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
 }
 const limit = 64 * 1024
 export const stateDirectory = fileURLToPath(new URL('./state/',import.meta.url))
 const codex = createCodexSeat()
 const neon = createNeonSeat()
-export function openLocalRoom(directory = stateDirectory, onChange) {
-  return openRoom({ directory, mode: 'local', providers: {neon, claude, codex}, onChange })
+export function openLocalRoom(directory = stateDirectory, onChange, profile) {
+  return openRoom({ directory, mode: 'local', providers: {neon, claude, codex}, onChange, profile })
 }
 // All rooms kept in a state directory; the window and the terminal open the current one.
 // What each seat is doing is mirrored to an activity file other local apps can read (see activity.mjs):
@@ -36,19 +37,25 @@ export async function openLocalRooms(directory = stateDirectory) {
   const writer = file === 'off' ? null : createActivityWriter(file, { stateDirectory: directory })
   let set = null
   const changed = () => { if (set) writer?.write(() => set.snapshot()) }
-  set = await openRoomSet({ directory, open: dir => openLocalRoom(dir, changed) })
+  // Names, pictures, scenes and model sets are shared by every room in the folder.
+  const profile = openProfile(directory, rolePresets)
+  set = await openRoomSet({ directory, open: dir => openLocalRoom(dir, changed, profile) })
   changed()
   // Opening or creating a room changes what the file should show even before anything is recorded there.
   const { create, switchTo } = set
+  const { snapshot } = set
   return Object.assign(set, {
+    profile,
+    snapshot: async () => ({ ...(await snapshot()), profile: profile.view() }),
     create: async name => { const result = await create(name); changed(); return result },
     switchTo: async id => { const result = await switchTo(id); changed(); return result },
   })
 }
 // A single already-open room behaves as a set of one (tests and the protocol-fixture mode).
-function asSet(target) {
+function asSet(target, profile = null) {
   if (typeof target?.current === 'function') return target
-  return { current: () => target, snapshot: () => target.snapshot(), close: () => target.close(),
+  return { current: () => target, profile, close: () => target.close(),
+    snapshot: async () => ({ ...(await target.snapshot()), ...(profile ? { profile: profile.view() } : {}) }),
     create: async () => { throw Object.assign(new Error('这个入口只有一个房间。'), {status:409}) },
     switchTo: async () => { throw Object.assign(new Error('这个入口只有一个房间。'), {status:409}) } }
 }
@@ -65,7 +72,9 @@ const commands = {
   auto: ['type','revision','seat','enabled'], catalog: ['type','revision','seat','refresh'],
   access: ['type','revision','seat','level'], workspace: ['type','revision','path'], mentions: ['type','revision','enabled'],
   next: ['type','revision'], unqueue: ['type','revision','id'], newroom: ['type','revision','name'], openroom: ['type','revision','id'],
-  roles: ['type','revision','preset','order','parts'], router: ['type','revision','seat','model','effort'], route: ['type','revision','text'],
+  roles: ['type','revision','preset','order','parts'], router: ['type','revision','seat','model','effort'], route: ['type','revision','text'], say: ['type','revision','text'],
+  name: ['type','revision','seat','name'], scene: ['type','revision','id'], scenesave: ['type','revision','scene'], scenedelete: ['type','revision','id'],
+  combosave: ['type','revision','combo'], combodelete: ['type','revision','id'], picturereset: ['type','revision','seat'],
   undo: ['type','revision','ref','force'], approve: ['type','revision','id','allow'], fallback: ['type','revision','enabled'], review: ['type','revision','text'], chair: ['type','revision','seat'], steer: ['type','revision','text'], remember: ['type','revision','text'], forget: ['type','revision','id'], export: ['type','revision','since'],
 }
 const shortText = (value, max) => typeof value === 'string' && value.length <= max && !/[\x00-\x1f\x7f]/.test(value)
@@ -81,6 +90,10 @@ export function checkCommand(cmd) {
   if (cmd.type === 'access') return ['text','read','ask','write'].includes(cmd.level)
   if (cmd.type === 'approve') return shortText(cmd.id, 64) && cmd.id.length > 0 && typeof cmd.allow === 'boolean'
   if (cmd.type === 'workspace') return shortText(cmd.path, 1024)
+  if (cmd.type === 'name') return typeof cmd.name === 'string' && cmd.name.length <= 20
+  if (['scene', 'scenedelete', 'combodelete'].includes(cmd.type)) return typeof cmd.id === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(cmd.id)
+  if (cmd.type === 'scenesave') return Boolean(cmd.scene) && typeof cmd.scene === 'object' && !Array.isArray(cmd.scene)
+  if (cmd.type === 'combosave') return Boolean(cmd.combo) && typeof cmd.combo === 'object' && !Array.isArray(cmd.combo)
   if (cmd.type === 'undo') return shortText(cmd.ref, 64) && cmd.ref.length > 0 && typeof cmd.force === 'boolean'
   if (cmd.type === 'remember') return shortText(cmd.text, 300) && cmd.text.trim().length > 0
   if (cmd.type === 'export') return ['all','new'].includes(cmd.since)
@@ -95,14 +108,32 @@ export function checkCommand(cmd) {
 }
 
 // All browser paths go through this boundary. Only the local host selects the providers and storage.
-export function makeHandler(target, origin, token) {
-  const rooms = asSet(target)
+const pictureTypes = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp' }
+const newId = () => 'u-' + randomBytes(5).toString('hex')
+export function makeHandler(target, origin, token, profile = null) {
+  const rooms = asSet(target, profile)
   const authority = new URL(origin).host
-  return async function handle({method, path, host, callerOrigin, authorization, contentType, body=''}) {
+  return async function handle({method, path, host, callerOrigin, authorization, contentType, body='', raw}) {
     if (host !== authority || (callerOrigin != null && callerOrigin !== origin)) return failure(403,'非本房间来源。')
     if (method === 'GET' && assets.has(path)) {
       const [file,type]=assets.get(path)
       return {status:200,type,body:await readFile(new URL('./web/'+file,import.meta.url),'utf8')}
+    }
+    // Seat pictures: the one Yan uploaded, or the default that ships with the page.
+    const picture = /^\/avatars\/(neon|claude|codex)(?:\?v=\d{1,16})?$/.exec(path)
+    if (method === 'GET' && picture) {
+      const found = rooms.profile?.picture(picture[1]) ?? { path: fileURLToPath(new URL('./web/avatars/' + picture[1] + '.webp', import.meta.url)) }
+      try { return { status:200, type:pictureTypes[found.path.split('.').pop()] ?? 'application/octet-stream', body:await readFile(found.path) } }
+      catch { return failure(404,'没有这个头像。') }
+    }
+    const upload = /^\/api\/avatar\?seat=(neon|claude|codex)$/.exec(path)
+    if (upload) {
+      if (!permittedToken(authorization,token)) return failure(401,'请从本次启动给出的房间地址打开。')
+      if (method !== 'POST' || callerOrigin !== origin) return failure(403,'只接受来自本房间的上传。')
+      if (!rooms.profile) return failure(409,'这个入口不能改头像。')
+      try { rooms.profile.setPicture(upload[1], contentType?.split(';')[0].trim(), raw ?? Buffer.from(body)) }
+      catch (e) { return failure(e.status ?? 400, e.message) }
+      return {status:200,type:'application/json',body:JSON.stringify(await rooms.snapshot())}
     }
     if (path !== '/api/room') return failure(404,'不存在的入口。')
     if (!permittedToken(authorization,token)) return failure(401,'请从本次启动给出的房间地址打开。')
@@ -114,8 +145,22 @@ export function makeHandler(target, origin, token) {
       let cmd
       try { cmd=JSON.parse(body) } catch { return failure(400,'JSON 无效。') }
       if (!checkCommand(cmd)) return failure(400,'命令字段无效。')
+      const shared = ['name', 'scene', 'scenesave', 'scenedelete', 'combosave', 'combodelete', 'picturereset']
+      if (shared.includes(cmd.type) && !rooms.profile) return failure(409,'这个入口没有共享的情景和席位设置。')
       if (cmd.type === 'newroom') await rooms.create(cmd.name)
       else if (cmd.type === 'openroom') await rooms.switchTo(cmd.id)
+      else if (cmd.type === 'name') rooms.profile.rename(cmd.seat, cmd.name)
+      else if (cmd.type === 'picturereset') rooms.profile.resetPicture(cmd.seat)
+      else if (cmd.type === 'scenesave') rooms.profile.saveScene({ ...cmd.scene, id: cmd.scene.id || newId() })
+      else if (cmd.type === 'scenedelete') rooms.profile.deleteScene(cmd.id)
+      else if (cmd.type === 'combosave') rooms.profile.saveCombo({ ...cmd.combo, id: cmd.combo.id || newId() })
+      else if (cmd.type === 'combodelete') rooms.profile.deleteCombo(cmd.id)
+      else if (cmd.type === 'scene') {
+        // The browser names a scene; the room receives the stored scene itself.
+        const scene = rooms.profile.scene(cmd.id)
+        if (!scene) return failure(404,'找不到这个情景。')
+        await rooms.current().dispatch({ type:'scene', revision:cmd.revision, scene })
+      }
       else await rooms.current().dispatch(cmd)
       return {status:200,type:'application/json',body:JSON.stringify(await rooms.snapshot())}
     } catch (e) {
@@ -130,12 +175,12 @@ export function serveRoom(directory=stateDirectory) {
 }
 
 // Tests can supply an already-open isolated room; HTTP clients cannot choose this factory.
-export async function serveBrowserRoom(room) {
-  try { return await listenForRoom(() => room) }
+export async function serveBrowserRoom(room, { profile = null } = {}) {
+  try { return await listenForRoom(() => room, profile) }
   catch (error) { await room.close(); throw error }
 }
 
-async function listenForRoom(open) {
+async function listenForRoom(open, profile = null) {
   const token=randomBytes(32).toString('base64url')
   let handle
   let room
@@ -145,13 +190,15 @@ async function listenForRoom(open) {
     try {
       let size=0
       const chunks=[]
+      const most = req.url?.startsWith('/api/avatar') ? 4 * 1024 * 1024 : limit
       for await (const chunk of req) {
         size+=chunk.length
-        if (size>limit) return send(failure(413,'命令过长。'))
+        if (size>most) return send(failure(413,'内容过大。'))
         chunks.push(chunk)
       }
+      const raw=Buffer.concat(chunks)
       send(await handle({method:req.method,path:req.url,host:req.headers.host,callerOrigin:req.headers.origin,
-        authorization:req.headers.authorization,contentType:req.headers['content-type'],body:Buffer.concat(chunks).toString('utf8')}))
+        authorization:req.headers.authorization,contentType:req.headers['content-type'],body:raw.toString('utf8'),raw}))
     } catch { if (!res.headersSent) send(failure(500,'请求中断。请核对记录。')) }
   })
   server.requestTimeout=10000
@@ -161,7 +208,7 @@ async function listenForRoom(open) {
   try {
     room=await open()
     const origin='http://127.0.0.1:'+server.address().port
-    handle=makeHandler(room,origin,token)
+    handle=makeHandler(room,origin,token,profile)
     return {entry:origin+'/#room='+token, close:async()=>{
       handle=null
       const closed=new Promise(resolve=>server.close(resolve))

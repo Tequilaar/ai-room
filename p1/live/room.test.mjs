@@ -989,10 +989,11 @@ test('a routed message is kept first, then handed to the seat or relay the small
   assert.equal(state.task.state,'completed')
   assert.match(prompts[0],/codex（Codex）：验收/)
   assert.doesNotMatch(prompts[0],/最近的房间记录/)
-  answer='{"action":"relay","reason":"多步"}'
+  answer='{"action":"chat","reason":"问大家"}'
   state=await route('做一个完整的方案')
   assert.match(prompts[1],/最近的房间记录（只供判断，不需要回应）：\n\[Yan\]: 帮我核对一下这份清单\n\[Codex\]: /)
-  assert.equal(state.events.findLast(e=>e.kind==='original').order.join(','),'neon,claude,codex')
+  assert.deepEqual([state.events.findLast(e=>e.kind==='original').scope,state.events.findLast(e=>e.kind==='original').members],['chat',['neon','claude','codex']])
+  assert.match(state.events.findLast(e=>e.kind==='routed').text,/大家各回一句/)
   answer='{"action":"none","reason":"只是告知"}'
   state=await route('我下午不在')
   assert.equal(state.events.at(-1).kind,'routed')
@@ -1263,4 +1264,80 @@ test('words Neon could not take mid-reply are queued as its next message',async 
   const state=await room.snapshot()
   assert.equal(state.events.find(e=>e.kind==='queued').text,'补充给 基米氖：这一轮没来得及接收，排在下一条')
   assert.deepEqual(seen.map(s=>[s.seat,s.text]),[['neon','写一段'],['neon','（补充上一条）改短一点']])
+})
+
+test('say: a message answers the way the scene says; @name goes to that seat alone; switching scenes changes models openly',async t=>{
+  const directory=await temporary(t)
+  const {providers,seen}=liveProviders()
+  const room=await openRoom({directory,providers,profile:{names:()=>({codex:'白龙'})}})
+  t.after(()=>room.close())
+  await choose(room)
+  // Default scene: everyone answers at once.
+  await command(room,{type:'say',text:'你们好'})
+  await room.whenIdle()
+  let state=await room.snapshot()
+  const chat=state.events.findLast(e=>e.kind==='original')
+  assert.deepEqual([chat.scope,chat.members],['chat',['neon','claude','codex']])
+  assert.deepEqual(seen.map(s=>s.scope).sort(),['chat','chat','chat'])
+  assert.equal(state.events.at(-1).text,'群聊回复已收齐。')
+  assert.equal(state.task.state,'completed')
+  // @ with a display name: that seat only.
+  await command(room,{type:'say',text:'@白龙 帮我看一下'})
+  await room.whenIdle()
+  state=await room.snapshot()
+  assert.deepEqual([state.events.findLast(e=>e.kind==='original').scope,seen.at(-1).seat],['single','codex'])
+  // A relay scene with its own models.
+  await room.dispatch({type:'scene',revision:(await room.snapshot()).revision,scene:{id:'mine',key:'4',name:'我的接力',mode:'relay',members:['claude','codex'],order:['claude','codex'],
+    parts:{neon:'旁观：x',claude:'执行：写',codex:'验收：查'},personas:{codex:'说话简洁。'},models:{codex:{model:'test-codex-2',effort:'low'}}}})
+  state=await room.snapshot()
+  assert.equal(state.events.at(-2).text,'切换到情景 4：我的接力（接力）')
+  assert.deepEqual(state.selections.codex,{model:'test-codex-2',effort:'low'})
+  assert.deepEqual(state.roles.order,['claude','codex'])
+  await command(room,{type:'say',text:'写个通知'})
+  await room.whenIdle()
+  state=await room.snapshot()
+  assert.deepEqual(state.events.findLast(e=>e.kind==='original').order,['claude','codex'])
+  assert.deepEqual(seen.slice(-2).map(s=>s.seat),['claude','codex'])
+  assert.equal(state.events.filter(e=>e.kind==='dispatch').at(-1).persona.length,16)
+})
+
+test('a simultaneous chat really runs together; one seat failing voids only its own answer; PASS stays out',async t=>{
+  const directory=await temporary(t)
+  let release
+  const gate=new Promise(r=>{release=r})
+  const started=[]
+  const {providers}=liveProviders({claude:'PASS'})
+  for (const seat of seats) { const authorize=providers[seat].authorize; providers[seat].authorize=async input=>{const permit=await authorize(input); return {...permit,execute:async args=>{
+    started.push(seat)
+    if (started.length===3) release()
+    await gate
+    if (seat==='codex') return {taskId:args.taskId,opId:args.opId,nativeSessionId:'s-codex',stopped:'官方 CLI 报告本轮出错'}
+    return permit.execute(args)}}} }
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  await choose(room)
+  await command(room,{type:'say',text:'大家怎么看'})
+  await room.whenIdle()
+  const state=await room.snapshot()
+  assert.deepEqual(started.sort(),['claude','codex','neon'])
+  const task=state.events.filter(e=>e.taskId===state.task.id)
+  assert.deepEqual(task.filter(e=>e.kind==='dispatch').map(e=>e.seat).sort(),['claude','codex','neon'])
+  assert.equal(task.find(e=>e.kind==='artifact'&&e.seat==='claude').passed,true)
+  assert.equal(task.find(e=>e.kind==='interrupted').seat,'codex')
+  assert.deepEqual([state.task.state,state.task.ops.neon.state,state.task.ops.codex.state],['completed','done','failed'])
+})
+
+test('a relay that is not a task ends after the first seat; later seats may pass',async t=>{
+  const directory=await temporary(t)
+  const {providers,seen}=liveProviders({neon:'你好呀！\n（无需接力）'})
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  await choose(room)
+  await command(room,{type:'start',text:'你们好'})
+  await room.whenIdle()
+  let state=await room.snapshot()
+  assert.deepEqual(seen.map(s=>s.seat),['neon'])
+  assert.equal(state.events.findLast(e=>e.kind==='artifact').text,'你好呀！')
+  assert.equal(state.events.at(-1).text,'这不是需要分工的任务，接力到此结束。')
+  assert.equal(state.task.state,'completed')
 })

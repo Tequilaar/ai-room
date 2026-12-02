@@ -16,7 +16,7 @@ test('unread room lines come first; a new session is also told where it is', () 
   const fresh = compose({ seat: 'codex', scope: 'single', text: '你怎么看', context })
   assert.match(fresh, /^你在 AI Room 群聊房间里，成员有 Yan（使用者）、基米氖、Claude、Codex。你是 Codex 席。\n\n以下是房间里最近的记录/)
   assert.equal(compose({ seat: 'codex', scope: 'single', text: '你怎么看', context: { lines: [], omitted: 0 } }), '你怎么看')
-  assert.match(compose({ seat: 'neon', scope: 'relay', text: '写通知', context, fresh: false }), /只完成你这一席的部分。\n\n以下是房间里在你上次发言之后的记录[\s\S]*【任务原文】\n写通知$/)
+  assert.match(compose({ seat: 'neon', scope: 'relay', text: '写通知', context, fresh: false }), /只完成你这一席的部分；职责只是分工参考[\s\S]*（无需接力）[\s\S]*以下是房间里在你上次发言之后的记录[\s\S]*【任务原文】\n写通知$/)
 })
 
 test('file access and seat-to-seat mentions are explained; a mention-originated ask says who asked', () => {
@@ -67,4 +67,14 @@ test('review prompts: answer alone; judge anonymous answers with a ranking line;
   const chair = compose({ seat: 'codex', scope: 'review', text: '哪个好？', review: { stage: 'chair' },
     handoffs: [...answers, { seat: 'claude', label: '评审 1', part: 'review', text: 'A 更好' }] })
   assert.match(chair, /你是主席[\s\S]*【方案 B】\n乙[\s\S]*以下是各份评审：\n\n【评审 1】\nA 更好/)
+})
+
+test('chat prompts: everyone answers at once without seeing the others; a persona comes first in a new session; display names are used', () => {
+  const chat = compose({ seat: 'codex', scope: 'chat', text: '你们好', names: { codex: '白龙' }, persona: '说话简洁。' })
+  assert.match(chat, /^你在这个房间里的人设：\n说话简洁。\n\n你在 AI Room 群聊房间里，成员有 Yan（使用者）、基米氖、Claude、白龙。你是 白龙 席。/)
+  assert.match(chat, /Yan 在群里说：\n你们好[\s\S]*其他席位也在同时回答/)
+  assert.doesNotMatch(compose({ seat: 'codex', scope: 'chat', text: '你们好', fresh: false, persona: '说话简洁。' }), /人设/)
+  const later = compose({ seat: 'claude', scope: 'relay', text: '写通知', roles: { order: ['neon', 'claude'], parts: { neon: '整理：x', claude: '执行：y' } } })
+  assert.match(later, /没有要补充的，只回复 PASS/)
+  assert.doesNotMatch(later, /无需接力/)
 })

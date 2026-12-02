@@ -51,7 +51,7 @@ function fakeServer(changes = {}) {
             supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }] }, { model: 'no-efforts', supportedReasoningEfforts: [] }], nextCursor: null }); break
           case 'thread/resume':
             if (changes.threadLost) { send({ id: message.id, error: { code: -32000, message: 'not found' } }); break }
-            reply({ thread: { id: message.params.threadId }, model: changes.resumeModel ?? message.params.model,
+            reply({ thread: { id: message.params.threadId, cwd: message.params.cwd, ...(changes.resumePath ? { path: changes.resumePath } : {}) }, model: changes.resumeModel ?? message.params.model,
               reasoningEffort: message.params.config.model_reasoning_effort }); break
           case 'thread/start':
             log.threadStart = message.params
@@ -383,4 +383,19 @@ test('every thread starts in the one fixed project folder; the room folder is th
   await permit.execute({ text: '看看', handoffs: [], approve: async () => true })
   await report.dispose()
   assert.deepEqual(server.log.turnInput.sandboxPolicy.writableRoots, [folder])
+})
+
+test('a thread created outside the fixed project folder is not continued; a new one starts there', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'airoom-codex-rollout-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const { writeFile } = await import('node:fs/promises')
+  await writeFile(join(dir, 'rollout-old.jsonl'), JSON.stringify({ type: 'session_meta', payload: { cwd: '/somewhere/else' } }) + '\n{}\n')
+  const server = fakeServer({ resumePath: join(dir, 'rollout-old.jsonl') })
+  const seat = await seatWith(t, server)
+  const report = await seat.probe({ selection })
+  const permit = await report.authorize({ taskId: 'T', opId: 'T/codex', selection, resumeSessionId: 'old-thread' })
+  await report.dispose()
+  assert.equal(permit.resumed, false)
+  assert.equal(permit.nativeSessionId, 'thread-1')
+  assert.ok(server.log.methods.includes('thread/start'))
 })

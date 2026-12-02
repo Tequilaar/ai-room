@@ -1,9 +1,10 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { constants, closeSync, lstatSync, mkdirSync, openSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { createSnapshots } from './snapshots.mjs'
+import { defaultScene, normalizeScene, sceneModes } from './scenes.mjs'
 
 const seats = ['neon', 'claude', 'codex']
 const bySeat = (value) => Object.fromEntries(seats.map(seat => [seat, value]))
@@ -49,22 +50,36 @@ const sameAccess = (a, b) => (a?.level ?? 'text') === (b?.level ?? 'text') && (a
 const names = { neon: '基米氖', claude: 'Claude', codex: 'Codex' }
 // Seat-to-seat hand-offs: a reply line that starts with @name (outside code) asks that seat next.
 export const mentionLimit = 3
-export function mentionsIn(text, self) {
+// Other names a seat answers to (display names chosen by Yan), as { seat: [names] }.
+const aliasPattern = aliases => ['基米氖', 'neon', 'gemini', 'claude', 'codex',
+  ...Object.values(aliases ?? {}).flat().filter(name => typeof name === 'string' && name)]
+  .map(name => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).sort((a, b) => b.length - a.length).join('|')
+const seatOf = (word, aliases) => {
+  const lower = word.toLowerCase()
+  for (const [seat, list] of Object.entries(aliases ?? {})) if ((list ?? []).some(name => name.toLowerCase() === lower)) return seat
+  return lower === 'claude' ? 'claude' : lower === 'codex' ? 'codex' : ['基米氖', 'neon', 'gemini'].includes(lower) ? 'neon' : null
+}
+export function mentionsIn(text, self, aliases) {
   const found = []
   let fence = false
+  const pattern = new RegExp('^[@＠]\\s*(' + aliasPattern(aliases) + ')(?![A-Za-z0-9_])', 'i')
   for (const raw of String(text ?? '').split('\n')) {
     if (/^\s*(```|~~~)/.test(raw)) { fence = !fence; continue }
     if (fence) continue
     const line = raw.replace(/^\s*(?:>\s*|[-*+]\s+|\d+[.)]\s+)*/, '').trim()
-    const match = /^[@＠]\s*(基米氖|neon|gemini|claude|codex)(?![A-Za-z0-9_])/i.exec(line)
+    const match = pattern.exec(line)
     if (!match) continue
-    const word = match[1].toLowerCase()
-    const seat = word === 'claude' ? 'claude' : word === 'codex' ? 'codex' : 'neon'
-    if (seat === self || found.some(item => item.seat === seat)) continue
+    const seat = seatOf(match[1], aliases)
+    if (!seat || seat === self || found.some(item => item.seat === seat)) continue
     found.push({ seat, line: line.slice(0, 2000) })
     if (found.length >= 2) break
   }
   return found
+}
+// The seat a message opens with, as in "@Claude 看一下" (display names count too), or null.
+export function addressedSeat(text, aliases) {
+  const match = new RegExp('^\\s*[@＠]\\s*(' + aliasPattern(aliases) + ')(?![A-Za-z0-9_])', 'i').exec(String(text ?? ''))
+  return match ? seatOf(match[1], aliases) : null
 }
 export const reviewStages = Object.freeze({ answer: '各自回答', judge: '匿名互评', chair: '主席汇总' })
 // A seat adds to the room's memory with a line of its own that starts with 记住： (outside code).
@@ -91,7 +106,9 @@ const validReview = request => reviewStage(request.stage) && seats.includes(requ
   (request.stage !== 'chair' || textValue(request.judgedIn))
 const validRequest = request => request && textValue(request.text) && (
   (request.type === 'ask' && seats.includes(request.seat)) || request.type === 'start' || (request.type === 'review' && validReview(request)) ||
+  (request.type === 'chat' && distinctMembers(request.members)) ||
   (request.type === 'round' && validMembers(request.members, request.members?.[0])))
+const distinctMembers = members => Array.isArray(members) && members.length > 0 && new Set(members).size === members.length && members.every(seat => seats.includes(seat))
 const validMembers = (members, first) => Array.isArray(members) && members.length > 0 && members[0] === first &&
   members.every((seat, i) => seats.includes(seat) && (i === 0 || seats.indexOf(members[i - 1]) < seats.indexOf(seat)))
 const active = task => task && !['completed', 'aborted'].includes(task.state)
@@ -185,6 +202,12 @@ function apply(view, event, mode) {
       if (index < 0) throw error('删除的房间记忆不存在。', 503)
       view.memory.splice(index, 1)
     } else throw error('房间记忆记录无效。', 503)
+  } else if (kind === 'scene') {
+    // Switching scenes: how the room answers, who takes part, each seat's part and persona.
+    const scene = normalizeScene(event.scene)
+    if (taskId !== null || !scene) throw error('情景记录无效。', 503)
+    view.scene = scene
+    view.roles = { preset: 'scene:' + scene.id, order: [...scene.order], parts: { ...scene.parts } }
   } else if (kind === 'chair') {
     if (taskId !== null || (event.chair !== null && !seats.includes(event.chair))) throw error('评审主席设置记录无效。', 503)
     view.chair = event.chair
@@ -223,11 +246,12 @@ function apply(view, event, mode) {
     const single = event.scope === 'single'
     const round = event.scope === 'round'
     const review = event.scope === 'review'
+    const chat = event.scope === 'chat'
     const previous = view.task
     if (event.fromQueue !== undefined) {
       const index = view.queue.findIndex(entry => entry.id === event.fromQueue)
       const queued = view.queue[index]
-      const type = single ? 'ask' : round ? 'round' : review ? 'review' : 'start'
+      const type = single ? 'ask' : round ? 'round' : review ? 'review' : chat ? 'chat' : 'start'
       if (!queued || queued.request.type !== type || queued.request.text !== event.text || (single && queued.request.seat !== seat)) {
         throw error('排队任务与开始记录不符。', 503)
       }
@@ -238,17 +262,66 @@ function apply(view, event, mode) {
     if ((active(previous) && !separateAsk) || (event.afterBlockedTask && !separateAsk) ||
         !textValue(taskId) || (single ? !seats.includes(seat) : round ? !validMembers(event.members, seat)
           : review ? !validReview(event) || seat !== (event.stage === 'chair' ? event.chair : event.members[0])
+          : chat ? !distinctMembers(event.members) || seat !== event.members[0]
           : event.scope !== undefined || seat !== (event.order ?? seats)[0] || (event.order !== undefined && !validOrder(event.order)))) {
       throw error('账本任务顺序无效。', 503)
     }
     view.task = { id: taskId, state: 'ready', seat, opId: null, reason: '', ...(single ? {scope:'single'} : {}),
       ...(!single && !round && event.order ? {order:[...event.order]} : {}),
-      ...(round ? {scope:'round', members:[...event.members]} : {}), hop: event.hop ?? 0,
+      ...(round ? {scope:'round', members:[...event.members], ...(event.chat ? {chat:true} : {})} : {}), hop: event.hop ?? 0,
+      ...(chat ? {scope:'chat', members:[...event.members], ops:{}} : {}),
       ...(review ? {scope:'review', stage:event.stage, members:[...event.members], chair:event.chair,
         ...(event.reviewOf ? {reviewOf:event.reviewOf, labels:{ ...event.labels }} : {}), ...(event.judgedIn ? {judgedIn:event.judgedIn} : {})} : {}),
       ...(event.mentionedBy ? {mentionedBy:{ seat:event.mentionedBy.seat, eventId:event.mentionedBy.eventId }} : {}),
       ...(Array.isArray(event.tried) ? {tried:event.tried.filter(name => seats.includes(name))} : {}),
       ...(separateAsk && previous.scope !== 'single' ? {returnTo:previous} : {}) }
+  } else if (view.task?.scope === 'chat' && active(view.task) && taskId === view.task.id) {
+    // A chat where every member answers at once: each seat has its own operation inside the one task.
+    const task = view.task
+    const op = seat ? task.ops[seat] : null
+    switch (kind) {
+      case 'dispatch':
+        if (!task.members.includes(seat) || op || !['ready', 'running'].includes(task.state) || opId !== taskId + '/' + seat ||
+            !equalChoice(event.selection, view.selections[seat])) throw error('派发记录无效。', 503)
+        if (mode === 'local' && (!textValue(event.nativeSessionId) || !bothStated(event.selectionEvidence))) throw error('缺少发送进程的型号或档位依据。',503)
+        task.ops[seat] = { opId, state: 'running' }
+        task.state = 'running'
+        break
+      case 'skipped':
+        if (!task.members.includes(seat) || op || !['ready', 'running'].includes(task.state)) throw error('跳过记录无效。', 503)
+        task.ops[seat] = { opId: null, state: 'skipped' }
+        break
+      case 'artifact':
+      case 'receipt': {
+        const dispatch = view.events.findLast(e => e.kind === 'dispatch' && e.opId === opId)
+        if (!op || op.opId !== opId || op.state !== 'running' || !dispatch || !equalChoice(event.selection, dispatch.selection) ||
+            !textValue(event.nativeSessionId) || (dispatch.nativeSessionId && event.nativeSessionId !== dispatch.nativeSessionId) ||
+            (mode === 'local' && !modelConfirmed(event.selectionEvidence))) throw error('回执或产物与派发记录不符。', 503)
+        if (kind === 'artifact') {
+          const attachment = event.attachments?.[0]
+          if (view.events.findLast(e => e.opId === opId) !== dispatch || !refsEqual(event.refs, dispatch.refs) || event.attachments?.length !== 1 ||
+              attachment?.id !== event.event_id + '/text' || attachment.text !== event.text) throw error('产物记录或原文引用不一致。', 503)
+        } else {
+          const artifact = view.events.at(-1)
+          if (artifact?.kind !== 'artifact' || artifact.opId !== opId || !refsEqual(event.refs, [dispatch.event_id, artifact.event_id])) throw error('回执未关联对应的产物。', 503)
+          op.state = 'done'
+        }
+        break
+      }
+      case 'interrupted':
+        // Without an operation the whole chat stops (pause, closing); with one, only that seat's answer is void.
+        if (opId === null) Object.assign(task, { state: 'interrupted_needs_review', reason: event.text })
+        else if (!op || op.opId !== opId || op.state !== 'running') throw error('中断记录的操作编号不符。', 503)
+        else Object.assign(op, { state: 'failed', reason: event.text })
+        break
+      case 'complete':
+        if (!task.members.every(name => task.ops[name] && task.ops[name].state !== 'running')) throw error('群聊还有席位没回完。', 503)
+        task.state = 'completed'
+        break
+      case 'abort':
+        Object.assign(task, { state: 'aborted', reason: event.text }); break
+      default: throw error('群聊里不支持这个记录。', 503)
+    }
   } else {
     if (!active(view.task) || taskId !== view.task.id || seat !== view.task.seat) throw error('账本事件与活跃任务不符。', 503)
     const task = view.task
@@ -295,7 +368,7 @@ function apply(view, event, mode) {
             !refsEqual(event.refs,[receipt.event_id]) || !refsEqual(event.handoff_refs,[receipt.refs[1]])) throw error('缺少对应回执。', 503)
         const nextSeat = followingSeat(task)
         if (kind === 'handoff' && nextSeat === event.toSeat) Object.assign(task, { state: 'ready', seat: nextSeat, opId: null })
-        else if (kind === 'complete' && !nextSeat) Object.assign(task, { state: 'completed', opId: null })
+        else if (kind === 'complete' && (!nextSeat || (event.early === true && !task.scope))) Object.assign(task, { state: 'completed', opId: null })
         else throw error('交接顺序无效。', 503)
         break
       }
@@ -359,11 +432,15 @@ function cancellable(work, signal) {
   })
 }
 
-export async function openRoom({ directory, providers, mode = 'local', onChange }) {
+export async function openRoom({ directory, providers, mode = 'local', onChange, profile }) {
+  // Display names come from the shared profile (Yan may rename seats); the built-in names are the fallback.
+  const shown = () => { try { return { ...names, ...(profile?.names?.() ?? {}) } } catch { return { ...names } } }
+  const nameOf = seat => shown()[seat] ?? seat
+  const aliases = () => Object.fromEntries(seats.map(seat => [seat, [shown()[seat]]]))
   if (!['local', 'protocol-fixture'].includes(mode)) throw error('不支持的房间模式。', 400)
   const db = openLedger(directory, mode)
   let view = { selections: bySeat(null), credits: bySeat(false), auto: bySeat(false), access: bySeat('text'),
-    workspace: null, mentions: false, roles: structuredClone(defaultRoles), router: { ...defaultRouter }, memory: [], undone: [], fallback: false, chair: null, queue: [], events: [], task: null }
+    workspace: null, mentions: false, roles: structuredClone(defaultRoles), router: { ...defaultRouter }, memory: [], undone: [], fallback: false, chair: null, scene: structuredClone(defaultScene), queue: [], events: [], task: null }
   const defaultWorkspace = join(directory, 'workspace')
   const snapshots = createSnapshots(join(directory, 'snapshots.git'))
   // Requests waiting for Yan's approval while a seat replies. Not in the ledger until asked or answered.
@@ -379,7 +456,8 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
   // that is being generated right now, and the latest quota reading each seat reported.
   const catalogs = new Map()
   const catalogLoads = new Map()
-  let live = null
+  // Replies being written right now, one per operation (a simultaneous chat has several at once).
+  const lives = new Map()
   const quotas = new Map()
   try {
     for (const row of db.prepare('SELECT seq,body FROM events ORDER BY seq').iterate()) {
@@ -415,7 +493,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
       event.at ??= new Date().toISOString()
       event.actor = ['memory','approval','approval_result','steered'].includes(event.kind) ? event.by ?? 'yan'
         : ['queued','original'].includes(event.kind) && event.mentionedBy ? event.mentionedBy.seat
-        : ['message','original','selection','credits','auto','access','workspace','mentions','roles','router','resume','abort','queued','exported','fallback','chair'].includes(event.kind) ||
+        : ['message','original','selection','credits','auto','access','workspace','mentions','roles','router','resume','abort','queued','exported','fallback','chair','scene'].includes(event.kind) ||
           (event.kind === 'session' && !event.auto) || (event.kind === 'unqueued' && event.byYan) ? 'yan'
         : ['artifact','handoff'].includes(event.kind) ? event.seat : 'system'
       event.task_id = event.taskId
@@ -471,8 +549,12 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
     const dispatch = view.events.findLast(e => e.kind === 'dispatch' && e.opId === receipt.opId)
     // A session opened with other file access (or another folder) is not continued.
     if (!dispatch || !sameAccess(dispatch.access, accessOf(seat))) return null
+    // A persona that changed since that turn starts a new session, so the new one takes hold.
+    if ((dispatch.persona ?? null) !== personaKey(seat)) return null
     return { sessionId: receipt.nativeSessionId, seenThrough: dispatch.seq }
   }
+  const personaOf = seat => view.scene?.personas?.[seat] ?? ''
+  const personaKey = seat => personaOf(seat) ? createHash('sha256').update(personaOf(seat)).digest('hex').slice(0, 16) : null
   function accessOf(seat) {
     const level = view.access[seat] ?? 'text'
     return level === 'text' ? { level } : { level, workspace: view.workspace ?? defaultWorkspace }
@@ -513,7 +595,11 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
       sessions: Object.fromEntries(seats.map(seat => [seat,{ continues: mode === 'local' && Boolean(seatMemory(seat)) }])),
       catalogs: Object.fromEntries(seats.map(seat => [seat, structuredClone(catalogs.get(seat) ?? null)])),
       quotas: Object.fromEntries(seats.map(seat => [seat, structuredClone(quotas.get(seat) ?? null)])),
-      live: live && view.task?.opId === live.opId ? { opId: live.opId, seat: live.seat, text: live.text, canSteer: typeof live.steer === 'function' } : null,
+      ...(() => {
+        const current = [...lives.values()].filter(entry => entry.taskId === view.task?.id)
+          .map(entry => ({ opId: entry.opId, seat: entry.seat, text: entry.text, canSteer: typeof entry.steer === 'function' }))
+        return { live: current[0] ?? null, lives: current }
+      })(),
       approvals: [...approvals.values()].map(({ id, seat, kind, summary, at }) => ({ id, seat, kind, summary, at })),
       workspaceInUse: view.workspace ?? defaultWorkspace, workspaceIsDefault: !view.workspace,
       routing: routing ? { ...routing } : null, presets: rolePresets }
@@ -546,6 +632,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
   }
 
   async function step(signal) {
+    if (view.task?.scope === 'chat') return runChat(signal)
     let dispose
     async function check(provider, seat, selection, resumeSessionId, access) {
       const report = await inspected(provider,seat,selection,mode === 'local' ? signal : undefined,view.credits[seat],resumeSessionId,access)
@@ -558,6 +645,37 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
     try { await runSeat(signal,check) }
     finally { if (dispose) await dispose() }
   }
+
+  // A simultaneous chat: every member is checked and sent to at the same time; each answers on its own,
+  // without seeing the others. One seat failing voids only its own answer.
+  async function runChat(signal) {
+    const task = view.task
+    const waiting = task.members.filter(seat => !task.ops[seat])
+    await Promise.allSettled(waiting.map(seat => runMember(signal, seat)))
+    if (closing || fault || signal.aborted || view.task?.id !== task.id || !active(view.task) || view.task.state === 'interrupted_needs_review') return
+    const answered = task.members.filter(seat => view.task.ops[seat]?.state === 'done').length
+    commit({ kind:'complete', opId:null, text: answered ? '群聊回复已收齐。' : '这次群聊没有席位能回应。' })
+  }
+  async function runMember(signal, seat) {
+    let dispose
+    const check = async (provider, name, selection, resumeSessionId, access) => {
+      const report = await inspected(provider, name, selection, mode === 'local' ? signal : undefined, view.credits[name], resumeSessionId, access)
+      if (report.dispose) { if (signal.aborted) await report.dispose(); else dispose = report.dispose }
+      return report
+    }
+    try { await runSeat(signal, check, seat) }
+    catch {
+      // Anything unexpected for this seat: record it for this seat only, unless the whole chat was stopped.
+      if (!closing && !fault && !signal.aborted && view.task?.scope === 'chat' && active(view.task)) {
+        const op = view.task.ops[seat]
+        try {
+          if (!op) commit({ kind:'skipped', seat, opId:null, text:'本轮未参与：连接器没有完成发送前检查。' })
+          else if (op.state === 'running') commit({ kind:'interrupted', seat, opId:op.opId, text:'席位已发出消息，但这一席的回复没能完成，不会重发。' })
+        } catch {}
+      }
+    } finally { if (dispose) await dispose() }
+  }
+
 
   // What a review stage sees: nothing while answering; the answers under letters while judging; the answers
   // and the numbered reviews for the chair. Who wrote what is not shown.
@@ -605,15 +723,15 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
     if (task.scope === 'single') {
       const tried = [...(original?.tried ?? []), seat]
       const to = preference.find(name => usable(name) && !tried.includes(name))
-      if (!to) { commit({ kind:'notice', taskId:null, seat:null, opId:null, text:names[seat] + ' 的额度用完了，没有别的席位可以接手。' }); return }
-      commit({ kind:'handover', taskId:null, seat:null, opId:null, from:seat, to, text:names[seat] + ' 的额度用完了，这条转交给 ' + names[to] + '。' })
+      if (!to) { commit({ kind:'notice', taskId:null, seat:null, opId:null, text:nameOf(seat) + ' 的额度用完了，没有别的席位可以接手。' }); return }
+      commit({ kind:'handover', taskId:null, seat:null, opId:null, from:seat, to, text:nameOf(seat) + ' 的额度用完了，这条转交给 ' + nameOf(to) + '。' })
       request({ type:'ask', seat:to, text:original.text, tried })
     } else if (!task.scope) {
       const order = task.order ?? seats
       const to = preference.find(name => usable(name) && !order.includes(name))
-      if (!to) { commit({ kind:'notice', taskId:null, seat:null, opId:null, text:names[seat] + ' 的额度用完了，接力里没有空着的席位能接替这一棒。' }); return }
+      if (!to) { commit({ kind:'notice', taskId:null, seat:null, opId:null, text:nameOf(seat) + ' 的额度用完了，接力里没有空着的席位能接替这一棒。' }); return }
       const part = { ...view.roles.parts, ...(task.parts ?? {}) }[seat]
-      commit({ kind:'substituted', to, part, text:names[seat] + ' 的额度用完了，这一棒由 ' + names[to] + ' 接替（' + part.split('：')[0] + '）。' })
+      commit({ kind:'substituted', to, part, text:nameOf(seat) + ' 的额度用完了，这一棒由 ' + nameOf(to) + ' 接替（' + part.split('：')[0] + '）。' })
     }
   }
 
@@ -635,30 +753,37 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
         resolve(allow)
       }
       const onAbort = () => settle(false, null)
-      const timer = setTimeout(() => settle(false, names[seat] + ' 的请求十分钟没有答复，已拒绝：' + summary, 'system'), approvalTimeoutMs)
+      const timer = setTimeout(() => settle(false, nameOf(seat) + ' 的请求十分钟没有答复，已拒绝：' + summary, 'system'), approvalTimeoutMs)
       approvals.set(id, { id, seat, opId, kind, summary, at: new Date().toISOString(), timer, settle })
       signal?.addEventListener('abort', onAbort, { once: true })
       try {
         commit({ kind:'approval', taskId:null, seat:null, opId:null, ref:id, by:seat, aboutOp:opId, request:{ kind, summary },
-          text:names[seat] + ' 请求' + (kind === 'command' ? '运行命令' : '改动文件') + '：' + summary })
+          text:nameOf(seat) + ' 请求' + (kind === 'command' ? '运行命令' : '改动文件') + '：' + summary })
       } catch { settle(false, null) }
     })
   }
 
-  async function runSeat(signal,check) {
-    const { id: taskId, seat } = view.task
+  async function runSeat(signal, check, member) {
+    // member: one seat of a simultaneous chat, answering alongside the others in the same task.
+    const taskId = view.task.id
+    const seat = member ?? view.task.seat
     const opId = taskId + '/' + seat
     const provider = providers[seat]
     const selection = structuredClone(view.selections[seat])
     const allowCredits = view.credits[seat] === true
     const memory = mode === 'local' && selection ? seatMemory(seat, selection) : null
-    const access = accessOf(seat)
+    // Chatting is conversation: the seats answer in text whatever file access they have for tasks.
+    const textOnly = Boolean(member) || (view.task.scope === 'round' && view.task.chat === true)
+    const accessFor = () => textOnly ? { level: 'text' } : accessOf(seat)
+    const access = accessFor()
     if (access.workspace === defaultWorkspace) mkdirSync(defaultWorkspace, { recursive: true, mode: 0o700 })
     const resumeSessionId = memory?.sessionId ?? null
     const round = view.task.scope === 'round'
     const reviewing = view.task.scope === 'review'
-    const skips = round || (reviewing && view.task.stage !== 'chair')
-    const stop = (text,code) => commit({ kind: skips ? 'skipped' : 'blocked', text: skips ? '本轮未参与：' + text : text, ...(code ? {code} : {}) })
+    const skips = round || Boolean(member) || (reviewing && view.task.stage !== 'chair')
+    const relay = !view.task.scope
+    const stop = (text,code) => commit({ kind: skips ? 'skipped' : 'blocked', text: skips ? '本轮未参与：' + text : text, ...(code ? {code} : {}),
+      ...(member ? { seat, opId: null } : {}) })
     if (!selection && !(mode === 'local' && view.task.scope === 'single' && provider?.probeWithoutSelection)) {
       stop('请为本席位手动选择型号和推理档位。','selection_required'); return
     }
@@ -704,23 +829,24 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
     let before = null
     if (writes) { try { before = await snapshots.take(access.workspace, 'before ' + opId) } catch { before = null } }
     signal.throwIfAborted()
-    if (!equalChoice(selection,view.selections[seat]) || allowCredits !== (view.credits[seat] === true) || !sameAccess(access, accessOf(seat))) {
+    if (!equalChoice(selection,view.selections[seat]) || allowCredits !== (view.credits[seat] === true) || !sameAccess(access, accessFor())) {
       stop('预检期间选择或额度设置已变更，请核对后继续。'); return
     }
     // In a round, the earlier seats' replies are what this seat should see; seats that passed said nothing.
-    const handoffs = reviewing ? reviewMaterial(view.task) : events.filter(event => event.kind === 'artifact' && !event.passed).map(event => ({
+    const handoffs = member ? [] : reviewing ? reviewMaterial(view.task) : events.filter(event => event.kind === 'artifact' && !event.passed).map(event => ({
       seat:event.seat, opId:event.opId, nativeSessionId:event.nativeSessionId, text:event.text, eventId:event.event_id,
     }))
     const inputs = [original.event_id, ...handoffs.map(h => h.eventId)]
     // A continued session only needs what happened since its last turn; a new one gets the recent room record.
     const context = mode !== 'local' ? undefined : resumed ? roomLines(taskId, memory.seenThrough, seat) : roomLines(taskId, 0, null)
     commit({ kind:'dispatch', opId, selection, text:'已登记本次派发意图。', refs:inputs, ...(allowCredits ? {allowCredits} : {}),
+      ...(member ? {seat} : {}), ...(personaKey(seat) ? {persona:personaKey(seat)} : {}),
       ...(resumed ? {resumed} : {}), ...(context?.lines.length ? {contextLines:context.lines.length} : {}),
       ...(access.level !== 'text' ? {access} : {}),
       ...(boundSession ? {nativeSessionId:boundSession,selectionEvidence:preflightEvidence} : {}) })
     const dispatchId = view.events.at(-1).event_id
-    live = { opId, seat, text:'' }
-    const onText = text => { if (live?.opId === opId && typeof text === 'string') live.text = text.slice(-200000) }
+    lives.set(opId, { opId, seat, taskId, text:'', steer:null })
+    const onText = text => { const entry = lives.get(opId); if (entry && typeof text === 'string') entry.text = text.slice(-200000) }
     let result
     try {
       result = await cancellable(() => execute({ taskId, opId, text:original.text, handoffs, selection: structuredClone(selection),
@@ -730,15 +856,16 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
         mentions: view.mentions && ['single','round'].includes(view.task.scope) && (view.task.hop ?? 0) < mentionLimit,
         ...(view.task.mentionedBy ? {askedBy:view.task.mentionedBy.seat} : {}), onText, signal,
         approve: request => askYan(seat, opId, request, signal),
-        onSteerReady: fn => { if (live?.opId === opId && typeof fn === 'function') live.steer = fn },
+        persona: personaOf(seat), names: shown(),
+        onSteerReady: fn => { const entry = lives.get(opId); if (entry && typeof fn === 'function') entry.steer = fn },
         memory: { notes: view.memory.filter(item => !resumed || item.seq > memory.seenThrough).map(({ note, by }) => ({ note, by })), fresh: !resumed },
         // After a pause or abort, the seat reports whether its CLI confirmed that the turn stopped.
         onStopped: (confirmed, note) => {
           if (closing || fault) return
           try { commit({ kind:'notice', taskId:null, seat:null, opId:null, aboutOp:opId,
-            text:names[seat] + (typeof note === 'string' && note ? note : confirmed ? ' 的官方客户端确认已停止被取消的这一轮。' : ' 的官方客户端没有确认是否停止被取消的这一轮。') }) } catch {}
+            text:nameOf(seat) + (typeof note === 'string' && note ? note : confirmed ? ' 的官方客户端确认已停止被取消的这一轮。' : ' 的官方客户端没有确认是否停止被取消的这一轮。') }) } catch {}
         } }), signal)
-    } finally { if (live?.opId === opId) live = null }
+    } finally { lives.delete(opId) }
     // What changed in the folder during the turn, whether or not the reply is adopted.
     let files = null
     if (before) {
@@ -748,12 +875,13 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
         if (changed.length) files = { workspace: access.workspace, before, after, changed: changed.slice(0, 200) }
       } catch { files = null }
     }
-    const fail = text => interrupt(text, files ? { files } : undefined)
+    // A chat member's failure voids only its own answer; anywhere else the task stops.
+    const fail = text => member ? commit({ kind:'interrupted', seat, opId, text, ...(files ? { files } : {}) }) : interrupt(text, files ? { files } : undefined)
     // Words Yan added that the seat could not take mid-reply go to it as its next message.
     const missed = Array.isArray(result?.steerMissed) ? result.steerMissed.filter(textValue).slice(0, 5) : []
     if (missed.length && !closing && !fault) {
       for (const text of missed.reverse()) commit({ kind:'queued', taskId:null, seat:null, opId:null, front:true, hop:0,
-        request:{ type:'ask', seat, text:'（补充上一条）' + text }, text:'补充给 ' + names[seat] + '：这一轮没来得及接收，排在下一条' })
+        request:{ type:'ask', seat, text:'（补充上一条）' + text }, text:'补充给 ' + nameOf(seat) + '：这一轮没来得及接收，排在下一条' })
     }
     signal.throwIfAborted()
     if (result?.taskId !== taskId || result.opId !== opId) {
@@ -791,21 +919,31 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
     const output = { opId, selection, selectionEvidence, resultSelectionEvidence, nativeSessionId: result.nativeSessionId }
     const route = routeFacts(result.route)
     if (typeof route?.quota === 'string') quotas.set(seat, { quota:route.quota, at:new Date().toISOString() })
-    const passed = round && isPass(result.text)
+    // Nothing to add: a discussion seat, a chat member, or a later relay seat may answer PASS.
+    const passed = (round || Boolean(member) || (relay && seat !== (view.task.order ?? seats)[0])) && isPass(result.text)
+    // A relay that turns out not to be a task ends after the first seat answers it plainly.
+    const notTask = relay && !passed && /^\s*[（(]?\s*无需接力\s*[）)]?\s*$/m.test(result.text)
+    const replyText = notTask ? result.text.replace(/^\s*[（(]?\s*无需接力\s*[）)]?\s*$/gm, '').trim() || result.text : result.text
     // What the seat did in its folder: files read or changed, commands run. Plain lines only.
     const activity = Array.isArray(result.activity) ? result.activity.filter(line => typeof line === 'string' && line.trim())
       .slice(0, 60).map(line => line.slice(0, 300)) : []
     const artifactId = 'evt-' + (revision()+1)
     const receiptId = 'evt-' + (revision()+2)
-    const nextSeat = followingSeat(view.task)
-    commit({ ...output, ...(passed ? {passed} : {}), ...(activity.length ? {activity} : {}), ...(files ? {files} : {}), kind:'artifact', text:result.text, refs:inputs,
-      attachments:[{id:artifactId + '/text',name:seat+'.txt',text:result.text}] },
-      { ...output, ...(route ? {route} : {}), kind:'receipt', text:'已按操作编号与原生会话登记回执；型号与档位的读数来源分别保存。', refs:[dispatchId,artifactId] },
+    const nextSeat = notTask ? undefined : followingSeat(view.task)
+    const artifact = { ...output, ...(passed ? {passed} : {}), ...(activity.length ? {activity} : {}), ...(files ? {files} : {}), kind:'artifact', text:replyText, refs:inputs,
+      attachments:[{id:artifactId + '/text',name:seat+'.txt',text:replyText}], ...(member ? {seat} : {}) }
+    const receipt = { ...output, ...(route ? {route} : {}), kind:'receipt', text:'已按操作编号与原生会话登记回执；型号与档位的读数来源分别保存。', refs:[dispatchId,artifactId], ...(member ? {seat} : {}) }
+    if (member) {
+      commit(artifact, receipt)
+      if (!passed) remember(notesIn(replyText), seat, artifactId)
+      return
+    }
+    commit(artifact, receipt,
       nextSeat ? { kind:'handoff', opId, toSeat:nextSeat, text:'已把结果交给下一席。', refs:[receiptId], handoff_refs:[artifactId] } :
         { kind:'complete', opId, text:view.task.scope === 'single' ? '已收到指定席位的回执。' : round ? '本轮讨论结束。'
-          : reviewing ? '评审：' + reviewStages[view.task.stage] + '完成。' : '接力回执已收齐。',
-          refs:[receiptId], handoff_refs:[artifactId] })
-    if (!passed) remember(notesIn(result.text), seat, artifactId)
+          : reviewing ? '评审：' + reviewStages[view.task.stage] + '完成。' : notTask ? '这不是需要分工的任务，接力到此结束。' : '接力回执已收齐。',
+          refs:[receiptId], handoff_refs:[artifactId], ...(notTask ? {early:true} : {}) })
+    if (!passed) remember(notesIn(replyText), seat, artifactId)
   }
 
   // Room memory: kept in the ledger, mirrored to MEMORY.md beside it for people and other tools.
@@ -820,7 +958,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
   function writeMemory() {
     try {
       const lines = ['# 房间记忆', '', '由 AI Room 维护；在房间里增删，这里只是副本。', '',
-        ...view.memory.map(item => '- ' + item.note + '（' + (item.by === 'yan' ? 'Yan' : names[item.by]) + '，#' + item.seq + '）')]
+        ...view.memory.map(item => '- ' + item.note + '（' + (item.by === 'yan' ? 'Yan' : nameOf(item.by)) + '，#' + item.seq + '）')]
       writeFileSync(join(directory, 'MEMORY.md'), lines.join('\n') + '\n', { mode: 0o600 })
     } catch { /* The ledger stays the record. */ }
   }
@@ -829,11 +967,11 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
   // room's own decisions. Bookkeeping (dispatches, receipts) is left out.
   function exportMarkdown(since) {
     const when = at => at ? new Date(at).toLocaleString('zh-CN', { hour12:false }) : ''
-    const who = seat => seat === 'yan' ? 'Yan' : names[seat] ?? seat
+    const who = seat => seat === 'yan' ? 'Yan' : nameOf(seat) ?? seat
     const quote = text => text.split('\n').map(line => '> ' + line).join('\n')
     const out = ['# ' + (title ?? 'AI Room') + ' 纪要', '', '导出时间：' + when(new Date().toISOString()) +
       (since ? '（第 ' + (since + 1) + ' 条之后）' : ''), '', '## 成员', '', '- Yan',
-      ...seats.map(seat => '- ' + names[seat] + '：' + (view.selections[seat] ? view.selections[seat].model + ' · ' + view.selections[seat].effort : '未选择')),
+      ...seats.map(seat => '- ' + nameOf(seat) + '：' + (view.selections[seat] ? view.selections[seat].model + ' · ' + view.selections[seat].effort : '未选择')),
       '', '## 记录', '']
     let count = 0
     for (const e of view.events) {
@@ -907,11 +1045,12 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
     const order = req.type === 'start' ? view.roles.order : null
     const review = req.type === 'review'
     commit({ kind:'original', opId:null, taskId:randomUUID(), text:req.text,
-      seat: req.type === 'ask' ? req.seat : req.type === 'round' ? req.members[0] : review ? (req.stage === 'chair' ? req.chair : req.members[0]) : order[0],
+      seat: req.type === 'ask' ? req.seat : req.type === 'round' || req.type === 'chat' ? req.members[0] : review ? (req.stage === 'chair' ? req.chair : req.members[0]) : order[0],
       ...(review ? { scope:'review', stage:req.stage, members:req.members, chair:req.chair,
         ...(req.reviewOf ? { reviewOf:req.reviewOf, labels:req.labels } : {}), ...(req.judgedIn ? { judgedIn:req.judgedIn } : {}) } : {}),
       ...(order ? {order} : {}), ...(fromMessage ? {fromMessage} : {}),
-      ...(req.type === 'ask' ? {scope:'single'} : req.type === 'round' ? {scope:'round', members:req.members} : {}),
+      ...(req.type === 'ask' ? {scope:'single'} : req.type === 'round' ? {scope:'round', members:req.members, ...(req.scene ? {chat:true} : {})}
+        : req.type === 'chat' ? {scope:'chat', members:req.members} : {}),
       ...(hop ? {hop} : {}), ...(mentionedBy ? {mentionedBy} : {}), ...(fromQueue ? {fromQueue} : {}),
       ...(Array.isArray(req.tried) ? {tried:req.tried} : {}) })
     schedule()
@@ -921,7 +1060,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
     const next = view.queue[0]
     let req = next.request
     // A queued discussion goes to the seats that take part when it starts.
-    if (req.type === 'round') {
+    if (req.type === 'round' && !req.scene) {
       const members = seats.filter(seat => view.auto[seat])
       if (!members.length) {
         commit({ kind:'unqueued', taskId:null, seat:null, opId:null, queueRef:next.id, text:'没有主动参与的席位，排队的讨论已取消。' })
@@ -934,12 +1073,12 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
   }
   function followMentions() {
     const task = view.task
-    if (!view.mentions || task.followed || !['single','round'].includes(task.scope)) return
+    if (!view.mentions || task.followed || !['single','round','chat'].includes(task.scope)) return
     task.followed = true
     const replies = view.events.filter(e => e.taskId === task.id && e.kind === 'artifact' && !e.passed)
     const asks = []
     for (const reply of replies) {
-      for (const { seat, line } of mentionsIn(reply.text, reply.seat)) {
+      for (const { seat, line } of mentionsIn(reply.text, reply.seat, aliases())) {
         if (!asks.some(item => item.seat === seat)) asks.push({ seat, line, by: reply })
       }
     }
@@ -952,7 +1091,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
     // Queued at the front, in the order the replies named them.
     for (const { seat, line, by } of asks.reverse()) {
       commit({ kind:'queued', taskId:null, seat:null, opId:null, front:true, hop, mentionedBy:{ seat:by.seat, eventId:by.event_id },
-        request:{ type:'ask', seat, text:names[by.seat] + ' 在房间里点名你：' + line }, text:names[by.seat] + ' 点名 ' + names[seat] })
+        request:{ type:'ask', seat, text:nameOf(by.seat) + ' 在房间里点名你：' + line }, text:nameOf(by.seat) + ' 点名 ' + nameOf(seat) })
     }
   }
 
@@ -965,21 +1104,21 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
   async function decide(message, controller) {
     const router = { ...view.router }
     const provider = providers[router.seat]
-    const options = seats.map(seat => '- ' + seat + '（' + names[seat] + '）：' + view.roles.parts[seat]).join('\n')
-    const relay = view.roles.order.map(seat => names[seat]).join(' → ')
+    const options = seats.filter(seat => view.selections[seat]).map(seat => '- ' + seat + '（' + nameOf(seat) + '）：' + view.roles.parts[seat]).join('\n') || '- （还没有选好型号的席位）'
     // The last few things said in the room, shortened, so a follow-up like "继续" can be placed.
     const recent = []
     for (const e of view.events) {
       if (e.seq >= message.seq) break
       if (e.kind === 'message') recent.push('[Yan]: ' + e.text)
-      else if (e.kind === 'original' && !e.fromMessage && !e.fromQueue) recent.push('[Yan → ' + (e.scope === 'single' ? names[e.seat] : e.scope === 'review' ? '评审' : e.scope === 'round' ? '群聊' : '接力') + ']: ' + e.text)
-      else if (e.kind === 'artifact' && !e.passed) recent.push('[' + names[e.seat] + ']: ' + e.text)
+      else if (e.kind === 'original' && !e.fromMessage && !e.fromQueue) recent.push('[Yan → ' + (e.scope === 'single' ? nameOf(e.seat) : e.scope === 'review' ? '评审' : e.scope === 'round' ? '群聊' : '接力') + ']: ' + e.text)
+      else if (e.kind === 'artifact' && !e.passed) recent.push('[' + nameOf(e.seat) + ']: ' + e.text)
     }
     const context = recent.slice(-6).map(line => line.replace(/\s+/g, ' ').slice(0, 300))
-    const prompt = ['你是 AI Room 的分派员，只负责判断这条消息该交给谁，不回答消息本身。', '席位和职责：\n' + options,
-      '三席接力的顺序是：' + relay + '。',
+    const prompt = ['你是 AI Room 的分派员，只负责判断 Yan 的这条消息该由谁回应，不回答消息本身。', '席位：\n' + options,
       ...(context.length ? ['最近的房间记录（只供判断，不需要回应）：\n' + context.join('\n')] : []), 'Yan 的消息：\n' + message.text,
-      '只输出一行 JSON，不要任何别的文字。格式之一：{"action":"single","seat":"neon|claude|codex","reason":"一句话"}、{"action":"relay","reason":"一句话"}、{"action":"none","reason":"一句话"}。只是闲聊或告知、不需要任何席位回应时用 none；需要多步、多种能力配合时用 relay；其余选最合适的一席。'].join('\n\n')
+      '只输出一行 JSON，不要任何别的文字。格式之一：{"action":"single","seat":"neon|claude|codex","reason":"一句话"}、{"action":"chat","reason":"一句话"}、{"action":"none","reason":"一句话"}。',
+      '规则：打招呼、问大家（比如“你们看得到吗”）、征求意见时用 chat，让大家各回一句；问了一个具体问题或点了某一席时，选最合适的一席（single）；' +
+      '只有 Yan 明确说不用回复、或只是留一条记录时才用 none。Yan 在提问、点名或要求回复时绝不能用 none；拿不准时选一席简短回答。'].join('\n\n')
     routing = { eventId: message.event_id, seat: router.seat }
     let decision = null, failure = null
     try {
@@ -1005,19 +1144,23 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
     routing = null
     if (closing || fault) return
     if (controller.signal.aborted) failure = '分派被中止'
-    const valid = decision && !controller.signal.aborted && (decision.action === 'relay' || decision.action === 'none' || (decision.action === 'single' && seats.includes(decision.seat)))
+    // The router no longer starts relays (switch scenes for that); an old "relay" answer counts as everyone replying.
+    if (decision?.action === 'relay') decision.action = 'chat'
+    const valid = decision && !controller.signal.aborted && (decision.action === 'chat' || decision.action === 'none' || (decision.action === 'single' && seats.includes(decision.seat) && view.selections[decision.seat]))
     const reason = typeof decision?.reason === 'string' ? decision.reason.slice(0, 200) : ''
-    const by = names[router.seat] + ' ' + router.model
+    const by = nameOf(router.seat) + ' ' + router.model
     if (!valid) {
       commit({ kind:'routed', taskId:null, seat:null, opId:null, about:message.event_id, by:router, decision:null,
         text:'自动分派没有完成（' + (failure ?? '结果无效') + '），这条消息按普通发言保留。' })
       return
     }
-    const target = decision.action === 'single' ? '交给 ' + names[decision.seat] : decision.action === 'relay' ? '交给三席接力（' + view.roles.order.map(seat => names[seat]).join(' → ') + '）' : '不需要席位回应'
+    const chatMembers = seats.filter(seat => view.selections[seat])
+    const target = decision.action === 'single' ? '交给 ' + nameOf(decision.seat) : decision.action === 'chat' ? '大家各回一句' : '不需要席位回应'
     commit({ kind:'routed', taskId:null, seat:null, opId:null, about:message.event_id, by:router, decision:{ action:decision.action, ...(decision.seat ? {seat:decision.seat} : {}), reason },
       text:'自动分派（' + by + '）：' + target + (reason ? '。' + reason : '') })
     if (decision.action === 'none') return
-    const req = decision.action === 'single' ? { type:'ask', seat:decision.seat, text:message.text } : { type:'start', text:message.text }
+    if (decision.action === 'chat' && !chatMembers.length) return
+    const req = decision.action === 'single' ? { type:'ask', seat:decision.seat, text:message.text } : { type:'chat', text:message.text, members:chatMembers }
     if (view.task && ['ready','running'].includes(view.task.state)) {
       commit({ kind:'queued', taskId:null, seat:null, opId:null, request:req, hop:0, text:req.text })
       return
@@ -1099,6 +1242,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
       }
       case 'continue':
         if (!['blocked','interrupted_needs_review'].includes(view.task?.state) || view.task.opId) throw error('当前操作不能继续或重发。')
+        if (view.task.scope === 'chat') throw error('群聊不会补发，请重新说一句。')
         commit({kind:'resume',text:'已确认继续尚未派发的阶段。'})
         schedule()
         break
@@ -1119,7 +1263,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
       }
       case 'access':
         if (!seats.includes(cmd.seat) || !accessLevels.includes(cmd.level)) throw error('请提供有效席位和权限。',400)
-        if (cmd.level === 'ask' && !askingSeats.includes(cmd.seat)) throw error(names[cmd.seat] + ' 的官方客户端在房间用的模式下不能先停下来问你，不能选“改动前问我”。',400)
+        if (cmd.level === 'ask' && !askingSeats.includes(cmd.seat)) throw error(nameOf(cmd.seat) + ' 的官方客户端在房间用的模式下不能先停下来问你，不能选“改动前问我”。',400)
         if (view.access[cmd.seat] !== cmd.level) {
           commit({ kind:'access', seat:cmd.seat, taskId:null, opId:null, level:cmd.level,
             text:{ text:'这一席只回文字。', read:'这一席可以读取工作文件夹里的文件。', write:'这一席可以读取和修改工作文件夹里的文件。',
@@ -1141,13 +1285,13 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
         const parts = { ...(preset?.parts ?? view.roles.parts), ...(cmd.parts ?? {}) }
         if ((!preset && cmd.preset !== 'custom') || !validOrder(order) || !validParts(parts)) throw error('请提供有效的分工：2 到 3 席的接力顺序，每席一句职责（200 字以内）。',400)
         commit({ kind:'roles', taskId:null, seat:null, opId:null, preset:cmd.preset, order, parts,
-          text:'接力分工：' + order.map(seat => names[seat] + '（' + parts[seat].split('：')[0] + '）').join(' → ') })
+          text:'接力分工：' + order.map(seat => nameOf(seat) + '（' + parts[seat].split('：')[0] + '）').join(' → ') })
         break
       }
       case 'router':
         if (!seats.includes(cmd.seat) || !textValue(cmd.model) || !textValue(cmd.effort)) throw error('请提供有效的分派席位、型号和档位。',400)
         commit({ kind:'router', taskId:null, seat:null, opId:null, ...{ seat:cmd.seat }, model:cmd.model, effort:cmd.effort,
-          text:'自动分派用 ' + names[cmd.seat] + ' 的 ' + cmd.model + ' / ' + cmd.effort + ' 判断。' })
+          text:'自动分派用 ' + nameOf(cmd.seat) + ' 的 ' + cmd.model + ' / ' + cmd.effort + ' 判断。' })
         break
       case 'route': {
         // The message is kept first; the small model then decides who, if anyone, takes it.
@@ -1169,9 +1313,37 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
         if (cmd.seat !== '' && !seats.includes(cmd.seat)) throw error('请选择评审主席。',400)
         if ((cmd.seat || null) !== view.chair) {
           commit({ kind:'chair', taskId:null, seat:null, opId:null, chair:cmd.seat || null,
-            text:cmd.seat ? '评审由 ' + names[cmd.seat] + ' 做主席汇总。' : '评审主席用分工顺序里的最后一席。' })
+            text:cmd.seat ? '评审由 ' + nameOf(cmd.seat) + ' 做主席汇总。' : '评审主席用分工顺序里的最后一席。' })
         }
         break
+      case 'scene': {
+        // Sent by the host with the stored scene; the browser only names the scene it wants.
+        const scene = normalizeScene(cmd.scene)
+        if (!scene) throw error('情景设置不完整。',400)
+        commit({ kind:'scene', taskId:null, seat:null, opId:null, scene,
+          text:'切换到情景' + (scene.key ? ' ' + scene.key.toUpperCase() : '') + '：' + scene.name + '（' + sceneModes[scene.mode] + '）' })
+        // A scene with models changes each listed seat's choice, openly and on the record.
+        for (const [seat, choice] of Object.entries(scene.models ?? {})) {
+          if (!equalChoice(view.selections[seat], choice)) commit({ kind:'selection', seat, taskId:null, opId:null, selection:choiceOf(choice), text:'情景 ' + scene.name + ' 的型号选择。' })
+        }
+        break
+      }
+      case 'say': {
+        // What Yan writes in the room: a message that opens with @seat goes to that seat alone; anything else
+        // is answered the way the current scene says.
+        if (!textValue(cmd.text)) throw error('请输入内容。',400)
+        const seat = addressedSeat(cmd.text, aliases())
+        if (seat) { request({ type:'ask', seat, text:cmd.text }); break }
+        const scene = view.scene ?? defaultScene
+        const members = scene.members.filter(name => view.selections[name])
+        if (scene.mode === 'chat' || scene.mode === 'round') {
+          if (!members.length) throw error('这个情景里还没有选好型号的席位。',400)
+          request(scene.mode === 'chat' ? { type:'chat', text:cmd.text, members } : { type:'round', text:cmd.text, members, scene:true })
+        } else if (scene.mode === 'relay') request({ type:'start', text:cmd.text })
+        else if (scene.mode === 'review') return dispatch({ type:'review', text:cmd.text, revision:cmd.revision })
+        else return dispatch({ type:'route', text:cmd.text, revision:cmd.revision })
+        break
+      }
       case 'fallback':
         if (typeof cmd.enabled !== 'boolean') throw error('请提供转交设置。',400)
         if (view.fallback !== cmd.enabled) {
@@ -1182,20 +1354,22 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
       case 'approve': {
         const entry = approvals.get(cmd.id)
         if (!entry || typeof cmd.allow !== 'boolean') throw error('这个请求已经处理过或已失效。',404)
-        entry.settle(cmd.allow, (cmd.allow ? '已允许 ' : '已拒绝 ') + names[entry.seat] + '：' + entry.summary, 'yan')
+        entry.settle(cmd.allow, (cmd.allow ? '已允许 ' : '已拒绝 ') + nameOf(entry.seat) + '：' + entry.summary, 'yan')
         break
       }
       case 'steer': {
         if (!textValue(cmd.text)) throw error('请输入要补充的内容。',400)
-        const current = live && view.task?.opId === live.opId ? live : null
-        if (!current) throw error('现在没有正在回复的席位。')
-        if (typeof current.steer === 'function' && await current.steer(cmd.text)) {
-          commit({ kind:'steered', taskId:null, seat:null, opId:null, aboutOp:current.opId, toSeat:current.seat, by:'yan', note:cmd.text,
-            text:'在 ' + names[current.seat] + ' 回复途中补充：' + cmd.text })
-        } else {
-          // A seat that cannot take words mid-reply gets them as its next message, right after this turn.
-          commit({ kind:'queued', taskId:null, seat:null, opId:null, front:true, hop:0, request:{ type:'ask', seat:current.seat, text:'（补充上一条）' + cmd.text },
-            text:'补充给 ' + names[current.seat] + '：这一席不能中途接收，会在这一轮结束后发出' })
+        const current = [...lives.values()].filter(entry => entry.taskId === view.task?.id)
+        if (!current.length) throw error('现在没有正在回复的席位。')
+        // Every seat replying right now gets the words: mid-reply where it can take them, otherwise right after.
+        for (const entry of current) {
+          if (typeof entry.steer === 'function' && await entry.steer(cmd.text)) {
+            commit({ kind:'steered', taskId:null, seat:null, opId:null, aboutOp:entry.opId, toSeat:entry.seat, by:'yan', note:cmd.text,
+              text:'在 ' + nameOf(entry.seat) + ' 回复途中补充：' + cmd.text })
+          } else {
+            commit({ kind:'queued', taskId:null, seat:null, opId:null, front:true, hop:0, request:{ type:'ask', seat:entry.seat, text:'（补充上一条）' + cmd.text },
+              text:'补充给 ' + nameOf(entry.seat) + '：这一席不能中途接收，会在这一轮结束后发出' })
+          }
         }
         break
       }

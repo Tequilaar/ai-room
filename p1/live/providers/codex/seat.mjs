@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process'
 import { constants } from 'node:fs'
 import { access, mkdir } from 'node:fs/promises'
 import { userInfo } from 'node:os'
-import { readFileSync } from 'node:fs'
+import { closeSync, openSync, readFileSync, readSync } from 'node:fs'
 import { isAbsolute, join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { compose } from '../prompt.mjs'
@@ -69,6 +69,21 @@ const writable = level => level === 'write' || level === 'ask'
 const pacerReport = item => item?.type === 'mcpToolCall' && /pacer/i.test(String(item.server)) && item.tool === 'report_progress'
 const changeVerb = kind => ({ add: '新建', delete: '删除', update: '修改' })[kind?.type] ?? '改动'
 const blocked = (code, reason, facts = {}) => ({ provider: 'codex', state: 'blocked', code, reason, facts })
+
+// The folder a thread was created in, from the first line (session metadata) of its own record file. On resume
+// Codex reports the folder it is given now, not that one. Only the first 256 KB are read; null when unknown.
+function createdIn(path) {
+  if (typeof path !== 'string' || !path.endsWith('.jsonl')) return null
+  let handle
+  try {
+    handle = openSync(path, 'r')
+    const buffer = Buffer.alloc(256 * 1024)
+    const size = readSync(handle, buffer, 0, buffer.length, 0)
+    const first = buffer.subarray(0, size).toString('utf8').split('\n', 1)[0]
+    const cwd = JSON.parse(first)?.payload?.cwd
+    return typeof cwd === 'string' ? cwd : null
+  } catch { return null } finally { if (handle !== undefined) closeSync(handle) }
+}
 
 // Newline-delimited JSON-RPC (without the jsonrpc member) over the child's stdio.
 function connect(child, timeoutMs) {
@@ -252,7 +267,10 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
       // Continue the seat's previous thread when the CLI still has it and echoes the same choice; otherwise start anew.
       try {
         const again = await link.call('thread/resume', { ...session, threadId: resumeSessionId, excludeTurns: true })
-        if (again?.thread?.id === resumeSessionId && again.model === selection.model && again.reasoningEffort === selection.effort) {
+        // A thread started in another folder (before every thread moved to the fixed project) is not continued,
+        // so the Codex app lists the seat's conversation under the one project from now on.
+        const sameProject = createdIn(again?.thread?.path) === null || normalize(createdIn(again.thread.path)) === normalize(project)
+        if (again?.thread?.id === resumeSessionId && again.model === selection.model && again.reasoningEffort === selection.effort && sameProject) {
           start = again
           resumed = true
         }
@@ -270,11 +288,11 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
     return {
       provider: 'codex', taskId, opId, model: selection.model, effort: selection.effort, nativeSessionId: threadId,
       selectionEvidence: { model: 'session', effort: 'session' }, resumed,
-      execute: ({ text, handoffs, context, onText, onStopped, mentions, askedBy, roles, memory, review, approve, onSteerReady, signal }) => {
+      execute: ({ text, handoffs, context, onText, onStopped, mentions, askedBy, roles, memory, review, persona, names, approve, onSteerReady, signal }) => {
         const reply = { taskId, opId, nativeSessionId: threadId }
         if (used) return { ...reply, stopped: '同一许可不能发送两次' }
         used = true
-        return runTurn({ link, threadId, selection, prompt: compose({ seat: 'codex', scope, text, handoffs, context, fresh: !resumed, access: files, mentions, askedBy, roles, memory, review }), signal, plan, before, credits, onText, onStopped, files, stopping, approve, onSteerReady })
+        return runTurn({ link, threadId, selection, prompt: compose({ seat: 'codex', scope, text, handoffs, context, fresh: !resumed, access: files, mentions, askedBy, roles, memory, review, persona, names }), signal, plan, before, credits, onText, onStopped, files, stopping, approve, onSteerReady })
           .then(turn => turn.ok
           ? { ...reply, model: selection.model, effort: selection.effort, text: turn.text, route: turn.route, activity: turn.activity,
             selectionEvidence: { model: 'session', effort: 'session' } }
