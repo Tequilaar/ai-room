@@ -104,9 +104,16 @@ async function withSurface(server, profile, body) {
             undo: ['force','ref','revision','type'], approve: ['allow','id','revision','type'], steer: ['revision','text','type'],
             say: ['revision','text','type'], name: ['name','revision','seat','type'], scene: ['id','revision','type'], scenesave: ['revision','scene','type'],
             scenedelete: ['id','revision','type'], combosave: ['combo','revision','type'], combodelete: ['id','revision','type'], picturereset: ['revision','seat','type'],
-            review: ['revision','text','type'], chair: ['revision','seat','type'], fallback: ['enabled','revision','type']
+            review: ['revision','text','type'], chair: ['revision','seat','type'], fallback: ['enabled','revision','type'],
+            folders: ['list','revision','type'], revert: ['folder','force','path','ref','revision','type'], revise: ['ref','revision','text','type'],
+            stopseat: ['revision','seat','type'], approveplan: ['note','ref','revision','type'], dropplan: ['ref','revision','type'],
+            context: ['chars','effort','lines','model','revision','seat','summary','type'], summarize: ['revision','type'],
+            schedulesave: ['revision','schedule','type'], scheduledelete: ['id','revision','type'], schedulerun: ['id','revision','type'],
+            isolation: ['mode','revision','type'], worktree: ['action','revision','task','type'], preview: ['command','revision','type','url']
           }[command.type]
-          if (!fields || Object.keys(command).sort().join(',') !== fields.join(',') ||
+          // Files attached to what Yan sends and "plan first" ride along on the sending commands.
+          const optional = ['attachments','plan']
+          if (!fields || Object.keys(command).filter(key => !optional.includes(key) || fields.includes(key)).sort().join(',') !== fields.join(',') ||
               !Number.isSafeInteger(command.revision)) violations.push('unexpected command fields')
           calls.push(command.type)
         } else {
@@ -345,6 +352,7 @@ async function checkRooms(directory, profile) {
     await expect(page.locator('#notice')).toContainText('用户目录里')
     await page.locator('#refresh').click()
     await expect(page.locator('#workspace-note')).toHaveText('当前用的是这个房间的默认文件夹')
+    await expect(page.locator('#folder-list')).toContainText('默认文件夹')
     await page.locator('#new-room-name').fill('日常')
     await page.locator('#new-room-save').click()
     await expect(page.locator('#room-title')).toHaveText('日常')
@@ -355,7 +363,7 @@ async function checkRooms(directory, profile) {
     await page.locator('#room-list button', { hasText: '第一个房间' }).click()
     await expect(page.locator('#room-title')).toHaveText('第一个房间')
     await expect(page.locator('#events li[data-kind=access]')).toHaveCount(1)
-    assert.deepEqual(uiPosts(calls),['select','access','mentions','workspace','newroom','openroom'])
+    assert.deepEqual(uiPosts(calls),['select','access','mentions','folders','newroom','openroom'])
   })
 }
 
@@ -491,7 +499,8 @@ async function checkUndo(directory, profile) {
     await page.locator('#recipient').selectOption('claude')
     await page.locator('#task-text').fill('写一个文件')
     await page.locator('#start').click()
-    await expect(page.locator('#events li[data-kind=artifact] .files')).toContainText('新建 note.txt')
+    await expect(page.locator('#events li[data-kind=artifact] .file-row')).toContainText('note.txt')
+    await expect(page.locator('#events li[data-kind=artifact] .file-row .verb')).toHaveText('新建')
     const file = join(directory, 'workspace', 'note.txt')
     writeFileSync(file, 'by hand\n')
     await page.locator('#events li[data-kind=artifact] button.undo').click()
@@ -564,9 +573,109 @@ async function checkReview(directory, profile) {
   })
 }
 
+// The desktop-style parts: attachments and @ files, per-file diffs and undo, plan first, rewriting,
+// stopping one seat, search and the theme.
+async function checkDesk(directory, profile) {
+  const fixture = createRelayFixture()
+  const { writeFileSync, existsSync, mkdirSync } = await import('node:fs')
+  const seen = []
+  let hold = null
+  for (const seat of seats) {
+    const original = fixture.providers[seat].execute
+    fixture.providers[seat].execute = async input => {
+      seen.push({ seat, text: input.text, plan: input.plan, access: input.access?.level, attachments: (input.attachments ?? []).map(item => item.name), revised: input.revised?.text })
+      if (seat === 'claude' && input.access?.level === 'write') writeFileSync(join(input.access.workspace, 'plan.txt'), 'done\n')
+      if (seat === 'codex' && input.text === '大家好') await new Promise(resolve => { hold = resolve; input.signal.addEventListener('abort', resolve) })
+      return original(input)
+    }
+  }
+  mkdirSync(join(directory, 'workspace'), { recursive: true })
+  writeFileSync(join(directory, 'workspace', 'notes.md'), '# 笔记\n')
+  const room = await openRoom({ directory, mode: 'protocol-fixture', providers: fixture.providers })
+  const server = await serveBrowserRoom(room)
+  await withSurface(server,profile,async (page,calls) => {
+    await visit(page,server.entry,'protocol-fixture')
+    await chooseAll(page)
+    // Theme: follow the system, then light, then dark.
+    await page.locator('#theme').click()
+    await expect(page.locator('html')).toHaveAttribute('data-theme','light')
+    await page.locator('#theme').click()
+    await expect(page.locator('html')).toHaveAttribute('data-theme','dark')
+    // An uploaded picture and an @-referenced file go with the message.
+    await page.locator('#attach-file').setInputFiles({ name: 'shot.png', mimeType: 'image/png', buffer: Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex') })
+    await expect(page.locator('#attach-list .attach-chip')).toContainText('shot.png')
+    await page.locator('#task-text').fill('@notes')
+    await expect(page.locator('#mention-pop')).toContainText('notes.md')
+    await page.locator('#task-text').press('Enter')
+    await expect(page.locator('#attach-list')).toContainText('@notes.md')
+    await page.locator('#task-text').fill('看看这两个')
+    await page.locator('#recipient').selectOption('claude')
+    await page.locator('#start').click()
+    await expect(page.locator('#task-status')).toHaveAttribute('data-state','completed')
+    assert.deepEqual(seen.at(-1).attachments, ['shot.png', 'notes.md'])
+    await expect(page.locator('#events li[data-kind=original] .attachments-line img')).toHaveCount(1)
+    await expect(page.locator('#attach-list .attach-chip')).toHaveCount(0)
+    // Plan first: words only; approving sends it back as the task with write access.
+    await page.locator('#access-claude').selectOption('write')
+    await page.locator('#task-text').fill('写个计划文件')
+    await page.locator('#task-text').press('Shift+Tab')
+    await expect(page.locator('#plan-toggle')).toBeChecked()
+    await page.locator('#start').click()
+    await expect(page.locator('#plan-card')).toBeVisible()
+    assert.deepEqual([seen.at(-1).plan, seen.at(-1).access], [true, 'text'])
+    await page.locator('#plan-note').fill('写短一点')
+    await page.locator('#plan-approve').click()
+    await expect(page.locator('#plan-card')).toBeHidden()
+    await expect(page.locator('#events li[data-kind=artifact] .file-row').last()).toContainText('plan.txt')
+    assert.match(seen.at(-1).text, /批准了计划[\s\S]*写短一点/)
+    // One file's diff and undo.
+    const row = page.locator('#events li[data-kind=artifact] .file-row').last()
+    await row.locator('button', { hasText: '对比' }).click()
+    await expect(page.locator('#events .diff').last()).toContainText('+done')
+    await expect(page.locator('#tab-detail')).toHaveAttribute('aria-selected','false')
+    await row.locator('button', { hasText: '撤销' }).click()
+    await expect(page.locator('#events li[data-kind=reverted]')).toContainText('plan.txt')
+    assert.equal(existsSync(join(directory, 'workspace', 'plan.txt')), false)
+    // Rewrite the latest message: the old one is set aside and the new one goes to the same seat.
+    await page.locator('#plan-toggle').uncheck()
+    await page.locator('#task-text').fill('原来的话')
+    await page.locator('#start').click()
+    await expect(page.locator('#events li[data-kind=artifact]').last()).toContainText('原文：原来的话')
+    await expect(page.locator('#task-status')).toHaveAttribute('data-state','completed')
+    await page.locator('#revise-latest').click()
+    await expect(page.locator('#editing-bar')).toBeVisible()
+    await page.locator('#task-text').fill('改过的话')
+    await expect(page.locator('#start')).toHaveText('改写并重发')
+    await page.locator('#task-text').press('Enter')
+    await expect(page.locator('#events li.revised[data-kind=original]')).toHaveCount(1)
+    await expect(page.locator('#events li[data-kind=artifact]').last()).toContainText('原文：改过的话')
+    await expect(page.locator('#task-status')).toHaveAttribute('data-state','completed')
+    assert.deepEqual([seen.at(-1).seat, seen.at(-1).text, seen.at(-1).revised], ['claude', '改过的话', '原来的话'])
+    // ↑ brings back an earlier line.
+    await page.locator('#task-text').fill('')
+    await page.locator('#task-text').press('ArrowUp')
+    await expect(page.locator('#task-text')).toHaveValue('改过的话')
+    await page.locator('#task-text').fill('')
+    // A simultaneous chat where one seat is stopped on its own.
+    await page.locator('#recipient').selectOption('scene')
+    await page.locator('#task-text').fill('大家好')
+    await page.locator('#start').click()
+    await expect(page.locator('#stop-codex')).toBeVisible()
+    await page.locator('#stop-codex').click()
+    await expect(page.locator('#task-status')).toHaveAttribute('data-state','completed')
+    await expect(page.locator('#events li[data-kind=interrupted]')).toContainText('停止 Codex 的这一条回复')
+    // Search filters this room's record.
+    await page.locator('#search').fill('改过的话')
+    await expect(page.locator('#events li:not(.miss)[data-kind=original]')).toHaveCount(1)
+    await page.locator('#search').fill('')
+    assert.deepEqual(uiPosts(calls),['select','select','select','ask','access','ask','approveplan','revert','ask','revise','say','stopseat'])
+  })
+}
+
 const root = await mkdtemp(join(tmpdir(),'airoom-browser-check-'))
 try {
-  for (const [label,check] of [['local',checkLocal],['relay',checkRelay],['reopen',checkReopen],['pause',checkPause],['single-seat',checkSingleSeat],['round',checkRound],['rooms',checkRooms],['queue',checkQueue],['roles',checkRoles],['undo',checkUndo],['approve',checkApprove],['review',checkReview]]) {
+  for (const [label,check] of [['local',checkLocal],['relay',checkRelay],['reopen',checkReopen],['pause',checkPause],['single-seat',checkSingleSeat],['round',checkRound],['rooms',checkRooms],['queue',checkQueue],['roles',checkRoles],['undo',checkUndo],['approve',checkApprove],['review',checkReview],['desk',checkDesk]]) {
+    if (process.env.AIROOM_CHECK && process.env.AIROOM_CHECK !== label) continue
     const directory = join(root,label)
     await mkdir(directory)
     await check(directory,join(root,'profile-' + label))

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
   <title>AI Room</title>
   <link rel="stylesheet" href="./room.css">
   <script type="module" src="./room.js"></script>
@@ -12,6 +12,8 @@
   <header class="topbar">
     <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>AI Room</div>
     <div class="topbar-state"><span class="dot" id="mode-dot" aria-hidden="true"></span><strong id="mode" role="status">读取中</strong><span class="mode-note" id="mode-note"></span></div>
+    <div class="top-search"><input id="search" type="search" placeholder="搜索记录（↩ 搜所有房间）" aria-label="搜索记录" autocomplete="off" spellcheck="false"><div class="search-results" id="search-results" hidden></div></div>
+    <button type="button" class="ghost" id="theme" title="切换浅色、深色或跟随系统">跟随系统</button>
     <button type="button" class="ghost" id="refresh">刷新状态</button>
   </header>
   <main class="room">
@@ -25,7 +27,7 @@
         <h2>席位</h2>
         <ul class="roster" id="roster"></ul>
       </section>
-      <p class="rail-foot">↩ 发送 · ⌥↩ 换行 · ⇧⌘↩ 只记录 · ⌥⌘+序号 切换情景</p>
+      <p class="rail-foot">↩ 发送 · ⌥↩ 换行 · ⇧⌘↩ 只记录 · ↑ 上一句 · @ 席位或文件 · ⌥⌘+序号 切换情景 · ⇧⇥ 先出计划</p>
     </aside>
 
     <section class="conversation" aria-labelledby="room-title">
@@ -48,11 +50,27 @@
         <p class="empty" id="empty-events">正在读取记录…</p>
         <ol id="events" aria-label="按发生顺序排列的房间事件"></ol>
         <div id="live" class="live" role="status" aria-live="polite" hidden></div>
+        <div id="worktrees" aria-label="等你处理的任务 worktree"></div>
+        <section class="plan-card" id="plan-card" aria-label="等你批准的计划" hidden>
+          <b id="plan-title">计划已写好</b>
+          <div class="row"><input id="plan-note" maxlength="2000" placeholder="批准时补充一句（可不填）" autocomplete="off"></div>
+          <div class="card-actions"><button type="button" class="small" id="plan-drop">先不执行</button><button type="button" class="small" id="plan-revise">提修改意见</button><button type="button" class="primary small" id="plan-approve">批准并执行</button></div>
+        </section>
       </section>
       <section class="approvals" id="approvals" aria-label="等你批准的操作" hidden></section>
       <form class="composer" id="start-form">
+        <div class="editing-bar" id="editing-bar" hidden><span id="editing-text">正在改写</span><button type="button" class="small" id="editing-cancel">取消改写</button></div>
+        <div class="attach-list" id="attach-list" aria-label="要附上的文件"></div>
         <label for="task-text" class="sr">群聊输入</label>
-        <textarea id="task-text" rows="3" placeholder="输入发言或任务原文" required></textarea>
+        <textarea id="task-text" rows="3" placeholder="输入发言或任务原文。可以粘贴截图、拖入文件，或打 @ 引用文件夹里的文件" required></textarea>
+        <div class="mention-pop" id="mention-pop" role="listbox" hidden></div>
+        <div class="composer-tools">
+          <button type="button" class="small" id="attach" title="附上文件或图片">附件</button>
+          <input type="file" id="attach-file" multiple hidden>
+          <button type="button" class="small mic" id="mic" title="语音输入（本机识别）· ⌃M" hidden>语音</button>
+          <span class="dictation" id="dictation" hidden></span>
+          <label class="check" title="⇧⇥ 切换"><input type="checkbox" id="plan-toggle"><span>先出计划</span></label>
+        </div>
         <div class="composer-foot">
           <label for="recipient" class="recipient-label"><span>发给</span>
             <select id="recipient" disabled>
@@ -73,6 +91,8 @@
         <button type="button" role="tab" id="tab-seats" aria-controls="panel-seats" aria-selected="true">席位</button>
         <button type="button" role="tab" id="tab-roles" aria-controls="panel-roles" aria-selected="false">情景</button>
         <button type="button" role="tab" id="tab-room" aria-controls="panel-room" aria-selected="false">房间</button>
+        <button type="button" role="tab" id="tab-files" aria-controls="panel-files" aria-selected="false">文件</button>
+        <button type="button" role="tab" id="tab-tools" aria-controls="panel-tools" aria-selected="false">工具</button>
         <button type="button" role="tab" id="tab-detail" aria-controls="panel-detail" aria-selected="false">详情</button>
       </nav>
       <section class="panel" id="panel-seats" role="tabpanel" aria-labelledby="tab-seats">
@@ -124,10 +144,41 @@
         </form>
       </section>
       <section class="panel" id="panel-room" role="tabpanel" aria-labelledby="tab-room" hidden>
-        <form id="workspace-form" class="block"><h3>工作文件夹</h3>
-          <label for="workspace-path">可读写文件的席位只在这里动手</label>
-          <input id="workspace-path" autocomplete="off" spellcheck="false">
-          <div class="row"><small id="workspace-note"></small><span><button type="button" class="small" id="workspace-default">用默认</button> <button type="submit" class="small" id="workspace-save">保存</button></span></div></form>
+        <div class="block"><h3>文件夹</h3>
+          <p class="hint">房间可以附几个本机文件夹，第一个是主文件夹（命令、git、worktree 在这里）。能读写的席位只在这些文件夹里动手。Codex 的对话仍统一归在“AI Room 席位”项目里。</p>
+          <ul class="folder-list" id="folder-list"></ul>
+          <form class="row" id="workspace-form"><input id="workspace-path" autocomplete="off" spellcheck="false" placeholder="文件夹路径，如 ~/Projects/demo" aria-label="要添加的文件夹路径"><button type="submit" class="small" id="workspace-save">添加</button></form>
+          <div class="row"><small id="workspace-note"></small><span><button type="button" class="small" id="folder-pick" hidden>选择文件夹…</button> <button type="button" class="small" id="workspace-default">用默认</button></span></div>
+        </div>
+        <div class="block"><h3>改动隔离</h3>
+          <label>席位改文件的方式<select id="isolation"><option value="none">直接改房间的文件夹</option><option value="worktree">每个任务一个 git worktree（主文件夹需是 git 仓库）</option></select></label>
+          <p class="hint">用 worktree 时，任务在新分支 airoom/… 上的独立副本里做，做完由你选：合并进当前分支、保留分支，或丢弃。</p>
+        </div>
+        <form class="block" id="context-form"><h3>上下文</h3>
+          <p class="hint">每席自己的会话由各家客户端压缩。这里管的是整个房间的记录：新开会话的席位先读房间摘要，再读之后最近的几条。</p>
+          <div class="pair"><label>新会话附最近几条<input id="context-lines" type="number" min="5" max="200"></label><label>最多多少字<input id="context-chars" type="number" min="2000" max="200000" step="1000"></label></div>
+          <label class="check"><input type="checkbox" id="context-auto"><span>记录超出时自动整理房间摘要</span></label>
+          <div class="pair"><label>整理用的席位<select id="summary-seat"><option value="claude">Claude</option><option value="codex">Codex</option><option value="neon">基米氖</option></select></label></div>
+          <div class="pair"><label>型号<input id="summary-model" list="summary-models" autocomplete="off" spellcheck="false"></label><label>档位<input id="summary-effort" list="summary-efforts" autocomplete="off" spellcheck="false"></label></div>
+          <datalist id="summary-models"></datalist><datalist id="summary-efforts"></datalist>
+          <div class="row"><small id="context-note"></small><span><button type="button" class="small" id="summarize">现在整理</button> <button type="submit" class="small" id="context-save">保存</button></span></div>
+          <details id="summary-box" hidden><summary id="summary-head">房间摘要</summary><div class="summary-text" id="summary-text"></div></details>
+        </form>
+        <div class="block"><h3>定时任务</h3>
+          <p class="hint">到点把这段话发进房间（像你自己发的一样）。只在 AI Room 开着、这个房间打开时触发；关着时错过的不补发。</p>
+          <ul class="schedule-list" id="schedule-list"></ul>
+          <form id="schedule-form" class="block inner">
+            <label>名称<input id="schedule-name" maxlength="40" placeholder="比如：早报" autocomplete="off"></label>
+            <label>内容<textarea id="schedule-text" rows="2" maxlength="4000" placeholder="到点发进房间的话"></textarea></label>
+            <div class="pair"><label>发给<select id="schedule-target"><option value="scene">按当前情景</option><option value="chat">大家同时回</option><option value="neon">仅基米氖</option><option value="claude">仅 Claude</option><option value="codex">仅 Codex</option></select></label>
+              <label>什么时候<select id="schedule-kind"><option value="daily">每天</option><option value="interval">每隔</option><option value="once">一次</option></select></label></div>
+            <div class="pair" id="schedule-daily"><label>时间<input id="schedule-time" type="time" value="09:00"></label></div>
+            <div class="days" id="schedule-days"></div>
+            <label id="schedule-interval" hidden>每隔多少分钟（至少 10）<input id="schedule-minutes" type="number" min="10" value="60"></label>
+            <label id="schedule-once" hidden>时刻<input id="schedule-at" type="datetime-local"></label>
+            <div class="row"><small id="schedule-note"></small><span><button type="button" class="small" id="schedule-cancel" hidden>取消编辑</button> <button type="submit" class="small" id="schedule-save">保存定时</button></span></div>
+          </form>
+        </div>
         <div class="block"><h3>房间记忆</h3>
           <p class="hint">长期有效的决定和规则。新会话的席位会看到全部，接续的只看到新加的；席位回复里单独一行写“记住：……”也会记进来。</p>
           <ul class="memory-list" id="memory-list"></ul>
@@ -139,6 +190,38 @@
         <div class="block"><h3>互相点名</h3>
           <label class="check"><input type="checkbox" id="mentions" aria-label="允许席位互相点名"><span>允许席位互相点名（每条链最多 3 跳）</span></label>
           <p class="hint">开：某席回复里单独一行以 @席位 开头时，房间把那一行转交给对方，排在队首。</p></div>
+      </section>
+      <section class="panel" id="panel-files" role="tabpanel" aria-labelledby="tab-files" hidden>
+        <div class="block"><h3>文件</h3>
+          <label>文件夹<select id="files-folder"></select></label>
+          <div class="crumbs" id="files-crumbs"></div>
+          <ul class="tree" id="files-tree"></ul>
+          <small id="files-note"></small>
+        </div>
+        <div class="block" id="file-view" hidden><h3 id="file-title">文件</h3>
+          <div class="row"><small id="file-meta"></small><button type="button" class="small" id="file-mention">@ 引用到输入框</button></div>
+          <div id="file-body"></div>
+        </div>
+      </section>
+      <section class="panel" id="panel-tools" role="tabpanel" aria-labelledby="tab-tools" hidden>
+        <div class="block"><h3>终端</h3>
+          <p class="hint">用你自己的登录 shell 在房间的文件夹里运行命令，和在“终端”里敲一样。输出只在这里显示，不会自动发给席位。</p>
+          <form class="row" id="shell-form"><select id="shell-folder" class="narrow" aria-label="在哪个文件夹运行"></select><input id="shell-command" autocomplete="off" spellcheck="false" placeholder="比如：npm test" aria-label="命令"><button type="submit" class="small" id="shell-run">运行</button></form>
+          <div id="shell-runs"></div>
+        </div>
+        <form class="block" id="preview-form"><h3>预览</h3>
+          <p class="hint">启动项目的开发服务器并在这里预览；“截图给席位”会把当前页面截成图片，附到输入框里。</p>
+          <label>启动命令<input id="preview-command" autocomplete="off" spellcheck="false" placeholder="比如：npm run dev"></label>
+          <label>地址（留空时从输出里找）<input id="preview-url" autocomplete="off" spellcheck="false" placeholder="http://localhost:5173"></label>
+          <div class="row"><small id="preview-note"></small><span><button type="submit" class="small" id="preview-save">保存</button> <button type="button" class="small" id="preview-start">启动</button> <button type="button" class="small" id="preview-stop">停止</button></span></div>
+          <div class="row"><button type="button" class="small" id="preview-reload">刷新预览</button><button type="button" class="small" id="preview-shot">截图给席位</button></div>
+          <iframe class="preview-frame" id="preview-frame" title="开发服务器预览" sandbox="allow-scripts allow-same-origin allow-forms" hidden></iframe>
+          <details><summary>服务器输出</summary><pre class="term-out" id="preview-output"></pre></details>
+        </form>
+        <div class="block"><h3>Git 与拉取请求</h3>
+          <div id="git-body" class="git-line">打开时读取主文件夹的分支和拉取请求。</div>
+          <div class="row"><small id="git-note"></small><span><button type="button" class="small" id="git-refresh">刷新</button> <button type="button" class="small" id="pr-create">推送并创建拉取请求</button></span></div>
+        </div>
       </section>
       <section class="panel" id="panel-detail" role="tabpanel" aria-labelledby="tab-detail" hidden>
         <div id="inspection-body"><p class="hint">选择一条记录查看原文与交接。</p></div>

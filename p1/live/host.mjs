@@ -21,12 +21,13 @@ const assets = new Map([
   ['/room.js', ['room.js', 'text/javascript; charset=utf-8']],
   ['/room.css', ['room.css', 'text/css; charset=utf-8']],
   ['/markdown.js', ['markdown.js', 'text/javascript; charset=utf-8']],
+  ['/desk.js', ['desk.js', 'text/javascript; charset=utf-8']],
 ])
 const headers = {
   'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY',
   // Pictures fetched with the room's token are shown from blob: URLs; the preview panel frames a local development server.
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; frame-src http://localhost:* http://127.0.0.1:* http://[::1]:*; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; frame-src http://localhost:* http://127.0.0.1:*; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
 }
 const limit = 64 * 1024
 export const stateDirectory = fileURLToPath(new URL('./state/',import.meta.url))

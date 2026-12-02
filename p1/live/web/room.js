@@ -1,4 +1,5 @@
 import { renderMarkdown } from './markdown.js'
+import { initDesk } from './desk.js'
 
 const seats = ['neon', 'claude', 'codex']
 const defaultNames = { yan: 'Yan', neon: '基米氖', claude: 'Claude', codex: 'Codex', system: '系统' }
@@ -28,13 +29,17 @@ const kinds = {
   blocked: '已阻断', interrupted: '中断', recovered: '恢复核对', resume: '核对后继续', pause: '暂停派发', abort: '中止',
   complete: '完成', completed: '完成', decision: '决定', task_started: '任务开始',
   roles: '分工设置', router: '分派设置', scene: '切换情景', routed: '自动分派', memory: '房间记忆', exported: '导出纪要', undone: '撤销改动',
-  approval: '请求批准', approval_result: '批准结果', steered: '中途补充', handover: '额度转交', substituted: '换人接替', fallback: '转交设置', chair: '评审主席'
+  approval: '请求批准', approval_result: '批准结果', steered: '中途补充', handover: '额度转交', substituted: '换人接替', fallback: '转交设置', chair: '评审主席',
+  folders: '文件夹', reverted: '撤销单个文件', revised: '改写', context: '上下文设置', summary: '房间摘要', schedules: '定时任务', scheduled: '定时发出',
+  isolation: '改动隔离', worktree: 'worktree', preview: '预览设置', plan_dropped: '计划搁置'
 }
 // Conversation records get a full body; the room's own bookkeeping is one line each.
 const talk = new Set(['original', 'message', 'artifact', 'queued'])
-const alerts = new Set(['blocked', 'interrupted', 'notice', 'routed', 'recovered', 'memory', 'exported', 'undone', 'approval', 'approval_result', 'steered', 'handover', 'substituted'])
+const alerts = new Set(['blocked', 'interrupted', 'notice', 'routed', 'recovered', 'memory', 'exported', 'undone', 'approval', 'approval_result', 'steered', 'handover', 'substituted',
+  'reverted', 'revised', 'summary', 'scheduled', 'worktree', 'plan_dropped'])
 const forcing = new Set()
-const tabs = ['seats', 'roles', 'room', 'detail']
+const tabs = ['seats', 'roles', 'room', 'files', 'tools', 'detail']
+const tabListeners = []
 const reviewStages = { answer: '各自回答', judge: '匿名互评', chair: '主席汇总' }
 const store = {
   get(key) { try { return localStorage.getItem(key) } catch { return null } },
@@ -59,6 +64,7 @@ const askingSeats = ['neon', 'claude', 'codex']
 const seatFields = new Map()
 const rosterLines = new Map()
 let snapshot = null
+let desk = null
 let editing = null
 const sceneModes = { chat: '群聊 · 同时回', round: '群聊 · 依次回', relay: '接力', review: '评审', route: '自动分派' }
 let routerDirty = false
@@ -125,6 +131,18 @@ function showTab(name) {
     byId('tab-' + tab).setAttribute('aria-selected', String(tab === name))
     byId('panel-' + tab).hidden = tab !== name
   }
+  for (const listener of tabListeners) { try { listener(name) } catch { /* A panel that cannot load shows its own note. */ } }
+}
+const activeTab = () => tabs.find(tab => byId('tab-' + tab).getAttribute('aria-selected') === 'true')
+
+// Authorised requests for everything that is not a room command: files, diffs, attachments, tools.
+async function request(path, { method = 'GET', json, raw, type, as = 'json' } = {}) {
+  if (!token) throw new Error(reopen)
+  const response = await fetch(path, { method, credentials: 'omit', cache: 'no-store', redirect: 'error',
+    headers: { Authorization: 'Bearer ' + token, ...(json ? { 'Content-Type': 'application/json' } : type ? { 'Content-Type': type } : {}) },
+    ...(json ? { body: JSON.stringify(json) } : raw ? { body: raw } : {}) })
+  if (as === 'blob' && response.ok) return response.blob()
+  return readResponse(response)
 }
 
 const roleName = seat => {
@@ -210,6 +228,11 @@ function initSeats() {
     catalogLine.append(catalogNote, reload)
     const quota = elt('small', 'quota')
     quota.id = 'quota-' + seat
+    const contextLine = elt('small', 'context-use')
+    contextLine.id = 'context-' + seat
+    const meter = elt('div', 'meter')
+    const meterFill = elt('i')
+    meter.append(meterFill)
     const save = elt('button', '', '保存选择')
     save.type = 'submit'
     save.id = 'save-' + seat
@@ -250,13 +273,13 @@ function initSeats() {
     autoBox.disabled = true
     autoBox.setAttribute('aria-label', nameOf(seat) + ' 群聊发言时主动参与')
     autoLine.append(autoBox, elt('span', '', '群聊发言时主动参与'))
-    form.append(heading, identity, provider, selected, quota, modelLabel, foot, catalogLine, accessLabel, sessionLine, autoLine, elt('small', '', autoNote), creditsLine, creditsNote)
+    form.append(heading, identity, provider, selected, quota, contextLine, meter, modelLabel, foot, catalogLine, accessLabel, sessionLine, autoLine, elt('small', '', autoNote), creditsLine, creditsNote)
     byId('settings').append(form)
     // Who answers is now set by the scene; the old per-seat switch stays for the terminal only.
     autoLine.hidden = true
     autoLine.nextElementSibling && (autoLine.nextElementSibling.hidden = true)
     const fields = { model, effort, modelPick, effortPick, catalogNote, reload, quota, auto: autoBox, access: accessPick, useList: false,
-      headingName, nameInput, nameSave, pick, reset,
+      headingName, nameInput, nameSave, pick, reset, contextLine, meter, meterFill,
       selected, provider, save, credits, session, fresh, dirty: false }
     autoBox.addEventListener('change', () => mutate({ type: 'auto', seat, enabled: autoBox.checked }))
     modelPick.addEventListener('change', () => fillEfforts(seat, modelPick.value, effortPick.value))
@@ -406,7 +429,13 @@ function updateButtons() {
   byId('next').disabled = locked
   byId('new-room-save').disabled = locked || working || !byId('new-room-name').value.trim()
   for (const button of byId('room-list').querySelectorAll('button')) button.disabled = locked || working || button.getAttribute('aria-current') === 'true'
-  byId('workspace-path').disabled = byId('workspace-save').disabled = byId('workspace-default').disabled = byId('mentions').disabled = byId('fallback').disabled = locked
+  byId('mentions').disabled = byId('fallback').disabled = locked
+  desk?.lock(locked)
+  byId('attach').disabled = locked
+  byId('plan-toggle').disabled = locked || Boolean(editingRef)
+  for (const id of ['plan-approve', 'plan-drop', 'plan-revise']) byId(id).disabled = locked
+  for (const stop of document.querySelectorAll('[id^=stop-]')) stop.disabled = locked
+  if (editingRef) byId('start').textContent = '改写并重发'
   const canPause = Boolean(task && active.has(task.state))
   byId('pause').hidden = !canPause
   byId('pause').disabled = locked || !canPause
@@ -487,17 +516,20 @@ function renderInspector(event) {
   target.append(details)
 }
 
-// The files a turn changed in the working folder, with a way to undo that turn.
+// The files a turn changed in the room's folders: each with its own diff and undo, and the whole turn's undo.
+const openDiffs = new Set()
 function filesBlock(event) {
   const changed = event.files?.changed ?? []
   if (!changed.length) return null
   const box = elt('div', 'files')
   const verbs = { A: '新建', M: '修改', D: '删除' }
-  const names = changed.slice(0, 6).map(file => (verbs[file.status] ?? '改动') + ' ' + file.path).join('、') + (changed.length > 6 ? ' 等 ' + changed.length + ' 个' : '')
-  box.append(elt('span', '', '这一轮在工作文件夹里：' + names))
-  if (snapshot?.undone?.includes(event.event_id)) box.append(elt('small', '', '已撤销'))
-  else {
-    const undo = elt('button', 'small undo', forcing.has(event.event_id) ? '仍然撤销' : '撤销这一轮')
+  const undone = snapshot?.undone?.includes(event.event_id)
+  const reverted = file => snapshot?.reverted?.includes(event.event_id + '\n' + (file.folder ?? event.files.workspace) + '\n' + file.path)
+  const several = new Set(changed.map(file => file.folder ?? event.files.workspace)).size > 1
+  const head = elt('div', 'files-head')
+  head.append(elt('span', '', '这一轮改了 ' + changed.length + ' 个文件' + (undone ? '（已撤销）' : '')))
+  if (!undone && changed.some(file => !reverted(file))) {
+    const undo = elt('button', 'small undo', forcing.has(event.event_id) ? '仍然撤销' : '撤销整轮')
     undo.type = 'button'
     undo.dataset.ref = event.event_id
     undo.addEventListener('click', () => {
@@ -507,9 +539,70 @@ function filesBlock(event) {
         return false
       })
     })
-    box.append(undo)
+    head.append(undo)
+  }
+  box.append(head)
+  for (const file of changed) {
+    const folder = file.folder ?? event.files.workspace
+    const key = event.event_id + '|' + folder + '|' + file.path
+    const row = elt('div', 'file-row' + (undone || reverted(file) ? ' reverted' : ''))
+    const verb = elt('span', 'verb', verbs[file.status] ?? '改动')
+    verb.dataset.s = file.status
+    row.append(verb, elt('span', 'path', (several ? folder.split('/').pop() + '/' : '') + file.path))
+    const diffBox = elt('div', 'diff')
+    diffBox.hidden = !openDiffs.has(key)
+    const show = elt('button', 'small', openDiffs.has(key) ? '收起' : '对比')
+    show.type = 'button'
+    const load = async () => {
+      diffBox.replaceChildren(elt('div', 'd-meta', '正在读取改动…'))
+      try {
+        const result = await request('/api/diff?ref=' + encodeURIComponent(event.event_id) + '&folder=' + encodeURIComponent(folder) + '&path=' + encodeURIComponent(file.path))
+        diffBox.replaceChildren(...(result.binary ? [elt('div', 'd-meta', '二进制文件，不显示内容对比。')] : result.diff.split('\n').filter((line, i, all) => line || i < all.length - 1).map(line =>
+          elt('div', line.startsWith('@@') ? 'd-hunk' : /^(diff --git|index |--- |\+\+\+ |new file|deleted file)/.test(line) ? 'd-meta' : line.startsWith('+') ? 'd-add' : line.startsWith('-') ? 'd-del' : '', line || ' '))))
+      } catch (error) { diffBox.replaceChildren(elt('div', 'd-meta', error.message)) }
+    }
+    show.addEventListener('click', () => {
+      if (openDiffs.has(key)) { openDiffs.delete(key); diffBox.hidden = true; show.textContent = '对比'; return }
+      openDiffs.add(key); diffBox.hidden = false; show.textContent = '收起'; load()
+    })
+    if (openDiffs.has(key)) queueMicrotask(load)
+    row.append(show)
+    if (!undone && !reverted(file)) {
+      const forceKey = 'file|' + key
+      const back = elt('button', 'small', forcing.has(forceKey) ? '仍然撤销' : '撤销')
+      back.type = 'button'
+      back.addEventListener('click', () => {
+        const force = forcing.has(forceKey)
+        mutate({ type: 'revert', ref: event.event_id, folder, path: file.path, force }, () => forcing.delete(forceKey), true, message => {
+          if (/仍然撤销/.test(message)) { forcing.add(forceKey); back.textContent = '仍然撤销'; return true }
+          return false
+        })
+      })
+      row.append(back)
+    } else row.append(elt('small', '', '已撤销'))
+    box.append(row, diffBox)
   }
   return box
+}
+
+// Files attached to a message: pictures as thumbnails (fetched with the room's token), others by name.
+const thumbs = new Map()
+function attachmentsLine(event) {
+  if (!event.attachments?.length || !['original', 'message'].includes(event.kind)) return null
+  const line = elt('div', 'attachments-line')
+  for (const item of event.attachments) {
+    if (item.id && /^image\//.test(item.type)) {
+      const img = elt('img')
+      img.alt = item.name
+      img.title = item.name
+      const known = thumbs.get(item.id)
+      if (known) img.src = known
+      else request('/api/attachment?id=' + item.id, { as: 'blob' }).then(blob => { const url = URL.createObjectURL(blob); thumbs.set(item.id, url); img.src = url }).catch(() => { img.replaceWith(elt('span', 'attach-chip', item.name)) })
+      img.addEventListener('click', () => { if (img.src) window.open(img.src, '_blank') })
+      line.append(img)
+    } else line.append(elt('span', 'attach-chip', (item.folder ? '@' + item.path : item.name)))
+  }
+  return line
 }
 
 // Replies and what Yan wrote are shown as Markdown; system notes stay plain text.
@@ -533,6 +626,8 @@ function eventBody(event) {
     }
     const files = filesBlock(event)
     if (files) body.append(files)
+    const attached = attachmentsLine(event)
+    if (attached) body.append(attached)
     return body
   }
   return elt('div', 'event-body plain', event.text ?? '')
@@ -620,7 +715,13 @@ function showLive(data) {
     const item = elt('div', 'live-item')
     item.dataset.actor = live.seat
     const head = elt('span', 'event-head')
-    head.append(avatar(live.seat, 18), elt('span', 'event-role', nameOf(live.seat)), elt('b', '', '正在回复'))
+    const stop = elt('button', 'small', '停止')
+    stop.type = 'button'
+    stop.id = 'stop-' + live.seat
+    stop.title = '只停下 ' + nameOf(live.seat) + ' 的这一条回复'
+    stop.disabled = busy || needRefresh
+    stop.addEventListener('click', () => mutate({ type: 'stopseat', seat: live.seat }))
+    head.append(avatar(live.seat, 18), elt('span', 'event-role', nameOf(live.seat)), elt('b', '', '正在回复'), stop)
     const body = elt('div', 'event-body md')
     if (live.text) body.append(renderMarkdown(document, live.text))
     else body.append(elt('span', 'hint', '等待第一段文字…'))
@@ -629,14 +730,41 @@ function showLive(data) {
   }))
 }
 
+// A plan that is written and waiting for Yan.
+function showPlan(data) {
+  const plan = data.pendingPlan
+  byId('plan-card').hidden = !plan
+  if (plan) byId('plan-title').textContent = '#' + plan.seq + ' 的计划已写好（' + plan.plans.map(item => nameOf(item.seat)).join('、') + '）。批准后按计划动手。'
+  for (const id of ['plan-approve', 'plan-drop', 'plan-revise']) byId(id).disabled = busy || needRefresh
+}
+// Task worktrees waiting for Yan: merge into the current branch, keep the branch, or drop it.
+function showWorktrees(data) {
+  const box = byId('worktrees')
+  box.replaceChildren(...(data.pendingWorktrees ?? []).map(tree => {
+    const card = elt('div', 'tree-card')
+    card.append(elt('span', '', '任务的改动在分支 ' + tree.branch + '（从 ' + (tree.baseBranch ?? tree.base.slice(0, 7)) + ' 开出），位置 ' + tree.path))
+    const actions = elt('div', 'card-actions')
+    actions.append(button('small', '丢弃', () => { if (confirm('丢弃这个任务在 ' + tree.branch + ' 上的全部改动？')) mutate({ type: 'worktree', task: tree.task, action: 'discard' }, null, true) }),
+      button('small', '保留分支', () => mutate({ type: 'worktree', task: tree.task, action: 'keep' }, null, true)),
+      button('small primary', '合并进 ' + (tree.baseBranch ?? '当前分支'), () => mutate({ type: 'worktree', task: tree.task, action: 'merge' }, null, true)))
+    card.append(actions)
+    return card
+  }))
+}
+
+// Yan's own latest message, the one that can be rewritten and sent again.
+const ownMessage = e => e.actor === 'yan' && (e.kind === 'message' || (e.kind === 'original' && !e.fromQueue && !e.fromMessage && !e.mentionedBy && !(e.scope === 'review' && e.stage !== 'answer')))
 function renderEvents(events) {
   const list = byId('events')
   const last = events.at(-1)
+  const latestOwn = events.findLast(ownMessage)
+  const revisedTasks = new Set(events.filter(e => e.kind === 'original' && snapshot?.revised?.includes(e.event_id)).map(e => e.taskId))
   if (!events.some(event => event.seq === inspectedSeq)) inspectedSeq = last?.seq ?? null
   const rows = document.createDocumentFragment()
   for (const event of events) {
     const sys = !talk.has(event.kind)
-    const item = elt('li', 'event-item' + (sys ? ' sys' : '') + (alerts.has(event.kind) ? ' alert' : ''))
+    const gone = snapshot?.revised?.includes(event.event_id) || (event.kind === 'artifact' && revisedTasks.has(event.taskId))
+    const item = elt('li', 'event-item' + (sys ? ' sys' : '') + (alerts.has(event.kind) ? ' alert' : '') + (gone ? ' revised' : ''))
     item.dataset.kind = event.kind
     item.dataset.actor = event.actor ?? event.seat ?? ''
     const action = elt('button', 'event')
@@ -665,6 +793,15 @@ function renderEvents(events) {
     item.append(action)
     if (!sys) item.append(eventBody(event))
     else if (event.files?.changed?.length) item.append(filesBlock(event))
+    if (event === latestOwn && !gone) {
+      const actions = elt('div', 'msg-actions')
+      const edit = elt('button', 'small', '改写重发')
+      edit.type = 'button'
+      edit.id = 'revise-latest'
+      edit.addEventListener('click', () => startEditing(event))
+      actions.append(edit)
+      item.append(actions)
+    }
     rows.append(item)
   }
   list.replaceChildren(rows)
@@ -821,8 +958,9 @@ function apply(data, force = false) {
   if (snapshot && data.roomId !== snapshot.roomId) {
     snapshot = null
     inspectedSeq = null
+    desk?.roomChanged()
+    stopEditing()
     for (const f of seatFields.values()) f.dirty = false
-    byId('workspace-path').dataset.dirty = ''
     routerDirty = false
   }
   const thread = byId('thread')
@@ -850,6 +988,12 @@ function apply(data, force = false) {
     f.auto.checked = data.auto?.[seat] === true
     f.access.value = data.access?.[seat] ?? 'text'
     f.quota.textContent = quotaText(seat, data)
+    const use = data.contextUse?.[seat]
+    const kilo = n => n >= 1000 ? Math.round(n / 1000) + 'k' : String(n)
+    f.contextLine.textContent = !use ? '上下文：下次开新会话' : use.used == null ? '上下文：接续中（这一席没报告用量）'
+      : '上下文：' + kilo(use.used) + (use.window ? ' / ' + kilo(use.window) + '（' + Math.round(use.used / use.window * 100) + '%）' : ' tokens')
+    f.meter.hidden = !use?.window
+    if (use?.window) { f.meterFill.style.width = Math.min(100, use.used / use.window * 100) + '%'; f.meterFill.dataset.warn = String(use.used / use.window > 0.7) }
     f.quota.dataset.warn = String(f.quota.textContent.includes('95%'))
     const catalog = data.catalogs?.[seat]
     f.useList = Boolean(catalog?.items?.length)
@@ -885,6 +1029,9 @@ function apply(data, force = false) {
   showRooms(data)
   showQueue(data)
   showMemory(data)
+  showPlan(data)
+  showWorktrees(data)
+  desk?.render(data)
   renderScenes(data)
   fillRouter(data, routerDirty)
   const order = data.roles?.order ?? seats
@@ -892,11 +1039,8 @@ function apply(data, force = false) {
   byId('mentions').checked = data.mentions === true
   byId('fallback').checked = data.fallback === true
   byId('review-chair').value = data.chair ?? ''
-  const path = byId('workspace-path')
-  if (!path.dataset.dirty) path.value = data.workspaceInUse ?? ''
-  byId('workspace-note').textContent = data.workspaceIsDefault ? '当前用的是这个房间的默认文件夹' : '当前用的是你指定的文件夹'
   clearTimeout(poll)
-  if (((data.task && active.has(data.task.state)) || data.routing) && !document.hidden) {
+  if (((data.task && active.has(data.task.state)) || data.routing || data.summarizing) && !document.hidden) {
     poll = setTimeout(() => refresh(false), data.live ? 600 : 900)
   }
 }
@@ -994,6 +1138,10 @@ async function mutate(command, success, announce = false, refused) {
 }
 
 initSeats()
+// The panels in desk.js share these with the conversation.
+desk = initDesk({ byId, elt, option, button, mutate, request, notify, nameOf, store,
+  get snapshot() { return snapshot }, locked: () => !snapshot || busy || needRefresh,
+  activeTab, onTab: fn => tabListeners.push(fn), addAttachment, addReference, appendDraft, reveal })
 byId('refresh').addEventListener('click', () => refresh(true))
 byId('task-text').addEventListener('input', updateButtons)
 byId('recipient').addEventListener('change', () => {
@@ -1007,8 +1155,47 @@ byId('recipient').addEventListener('change', () => {
 // Enter sends; Option+Enter (or Shift+Enter) starts a new line; Shift+Cmd+Enter only posts to the room.
 // While an input method is composing (Chinese input), Enter belongs to it and sends nothing.
 byId('task-text').addEventListener('keydown', event => {
-  if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return
+  if (event.isComposing || event.keyCode === 229) return
   const draft = event.target
+  // The @ list takes the arrows, Enter and Tab while it is open.
+  if (mention.open && ['ArrowDown', 'ArrowUp', 'Enter', 'Tab', 'Escape'].includes(event.key)) {
+    event.preventDefault()
+    if (event.key === 'Escape') closeMention()
+    else if (event.key === 'ArrowDown') { mention.index = (mention.index + 1) % mention.items.length; renderMention() }
+    else if (event.key === 'ArrowUp') { mention.index = (mention.index - 1 + mention.items.length) % mention.items.length; renderMention() }
+    else chooseMention(mention.index)
+    return
+  }
+  // Shift+Tab: plan first, as in the desktop agents.
+  if (event.key === 'Tab' && event.shiftKey && !event.metaKey && !event.altKey) {
+    event.preventDefault()
+    byId('plan-toggle').checked = !byId('plan-toggle').checked
+    return
+  }
+  if (event.key === 'Escape' && editingRef) { event.preventDefault(); stopEditing(); draft.value = ''; return }
+  // ↑ at the very start brings back what Yan wrote before; ↓ goes forward again.
+  const plain = !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey
+  if (plain && event.key === 'ArrowUp' && draft.selectionStart === 0 && draft.selectionEnd === 0) {
+    const lines = pastLines()
+    if (!lines.length) return
+    event.preventDefault()
+    if (historyAt < 0) { historyDraft = draft.value; historyAt = lines.length }
+    historyAt = Math.max(0, historyAt - 1)
+    draft.value = lines[historyAt]
+    draft.setSelectionRange(0, 0)
+    updateButtons()
+    return
+  }
+  if (plain && event.key === 'ArrowDown' && historyAt >= 0 && draft.selectionStart === draft.value.length) {
+    event.preventDefault()
+    const lines = pastLines()
+    historyAt++
+    if (historyAt >= lines.length) { draft.value = historyDraft; historyAt = -1 }
+    else draft.value = lines[historyAt]
+    updateButtons()
+    return
+  }
+  if (event.key !== 'Enter') return
   if (event.altKey || (event.shiftKey && !(event.metaKey || event.ctrlKey))) {
     event.preventDefault()
     draft.setRangeText('\n', draft.selectionStart, draft.selectionEnd, 'end')
@@ -1019,6 +1206,55 @@ byId('task-text').addEventListener('keydown', event => {
   postText(event.shiftKey ? 'note' : 'start')
 })
 for (const tab of tabs) byId('tab-' + tab).addEventListener('click', () => showTab(tab))
+byId('task-text').addEventListener('input', watchMention)
+byId('task-text').addEventListener('blur', () => setTimeout(closeMention, 150))
+byId('task-text').addEventListener('paste', event => {
+  const files = [...(event.clipboardData?.files ?? [])]
+  if (!files.length) return
+  event.preventDefault()
+  uploadFiles(files)
+})
+byId('attach').addEventListener('click', () => byId('attach-file').click())
+byId('attach-file').addEventListener('change', () => { uploadFiles([...byId('attach-file').files]); byId('attach-file').value = '' })
+{
+  const composer = byId('start-form')
+  composer.addEventListener('dragover', event => { if ([...(event.dataTransfer?.types ?? [])].includes('Files')) { event.preventDefault(); composer.classList.add('dropping') } })
+  composer.addEventListener('dragleave', () => composer.classList.remove('dropping'))
+  composer.addEventListener('drop', event => {
+    composer.classList.remove('dropping')
+    const files = [...(event.dataTransfer?.files ?? [])]
+    if (!files.length) return
+    event.preventDefault()
+    uploadFiles(files)
+  })
+}
+byId('editing-cancel').addEventListener('click', () => { stopEditing(); byId('task-text').value = ''; updateButtons() })
+byId('mic').hidden = !window.webkit?.messageHandlers?.airoom
+byId('mic').addEventListener('click', () => setDictation(!dictation.on))
+// ⌃M: tap to start or stop; hold to talk and let go to stop.
+document.addEventListener('keydown', event => {
+  if (!nativeBridge || !event.ctrlKey || event.metaKey || event.altKey || event.code !== 'KeyM' || event.repeat) return
+  event.preventDefault()
+  dictation.held = Date.now()
+  setDictation(!dictation.on)
+})
+document.addEventListener('keyup', event => {
+  if (!nativeBridge || event.code !== 'KeyM' || !dictation.on || !dictation.held) return
+  if (Date.now() - dictation.held > 400) setDictation(false)
+  dictation.held = 0
+})
+byId('plan-approve').addEventListener('click', () => {
+  const plan = snapshot?.pendingPlan
+  if (plan) mutate({ type: 'approveplan', ref: plan.ref, note: byId('plan-note').value.trim() }, () => { byId('plan-note').value = '' })
+})
+byId('plan-drop').addEventListener('click', () => { const plan = snapshot?.pendingPlan; if (plan) mutate({ type: 'dropplan', ref: plan.ref }) })
+byId('plan-revise').addEventListener('click', () => {
+  byId('plan-toggle').checked = true
+  const draft = byId('task-text')
+  draft.value = draft.value || '计划要改一下：'
+  draft.focus()
+  updateButtons()
+})
 byId('compact').checked = store.get('ai-room:compact') === '1'
 byId('thread').classList.toggle('compact', byId('compact').checked)
 byId('compact').addEventListener('change', () => {
@@ -1092,13 +1328,179 @@ function postText(type) {
   if (byId(type).disabled) return
   const recipient = byId('recipient').value
   if (type === 'start' && !['scene', 'relay', 'route', 'review', ...seats].includes(recipient)) return
-  const command = type === 'start' && recipient === 'scene' ? { type: 'say', text: original }
-    : type === 'start' && seats.includes(recipient) ? { type: 'ask', seat: recipient, text: original }
-    : type === 'start' && recipient === 'review' ? { type: 'review', text: original }
-    : type === 'start' && recipient === 'route' ? { type: 'route', text: original } : { type, text: original }
+  const files = attached.map(item => item.id ? { id: item.id } : { folder: item.folder, path: item.path })
+  const extra = { ...(files.length ? { attachments: files } : {}), ...(type === 'start' && byId('plan-toggle').checked ? { plan: true } : {}) }
+  // Rewriting the latest message goes out the way the original did, whatever the recipient says now.
+  const command = editingRef ? { type: 'revise', ref: editingRef, text: original, ...(files.length ? { attachments: files } : {}) }
+    : type === 'start' && recipient === 'scene' ? { type: 'say', text: original, ...extra }
+    : type === 'start' && seats.includes(recipient) ? { type: 'ask', seat: recipient, text: original, ...extra }
+    : type === 'start' && recipient === 'review' ? { type: 'review', text: original, ...extra }
+    : type === 'start' && recipient === 'route' ? { type: 'route', text: original, ...extra }
+    : type === 'start' ? { type, text: original, ...extra } : { type, text: original, ...(files.length ? { attachments: files } : {}) }
   mutate(command, () => {
     if (draft.value === original) draft.value = ''
+    remembered.push(original)
+    historyAt = -1
+    clearAttachments()
+    stopEditing()
   })
+}
+
+// ---- Composer: attachments, @ references, plan first, rewriting, earlier lines, voice ----
+let attached = []
+let editingRef = null
+const remembered = []
+let historyAt = -1, historyDraft = ''
+function renderAttachments() {
+  const list = byId('attach-list')
+  list.replaceChildren(...attached.map((item, i) => {
+    const chip = elt('span', 'attach-chip')
+    if (item.url) { const img = elt('img'); img.src = item.url; img.alt = ''; chip.append(img) }
+    chip.append(elt('span', '', item.folder ? '@' + item.path : item.name))
+    const drop = elt('button', '', '×')
+    drop.type = 'button'
+    drop.setAttribute('aria-label', '去掉 ' + item.name)
+    drop.addEventListener('click', () => { attached.splice(i, 1); renderAttachments() })
+    chip.append(drop)
+    return chip
+  }))
+  list.hidden = !attached.length
+}
+function addAttachment(meta, url) {
+  if (attached.length >= 10) { notify('一条消息最多附 10 个文件。'); return }
+  if (!attached.some(item => item.id && item.id === meta.id)) attached.push({ ...meta, ...(url ? { url } : {}) })
+  renderAttachments()
+}
+function addReference(folder, path) {
+  if (attached.length >= 10) { notify('一条消息最多附 10 个文件。'); return }
+  if (!attached.some(item => item.folder === folder && item.path === path)) attached.push({ folder, path, name: path.split('/').pop() })
+  renderAttachments()
+  byId('task-text').focus()
+}
+function clearAttachments() { attached = []; renderAttachments() }
+async function uploadFiles(files) {
+  for (const file of files) {
+    if (file.size > 20 * 1024 * 1024) { notify(file.name + ' 超过 20 MB，没有附上。'); continue }
+    try {
+      const meta = await request('/api/attachment?name=' + encodeURIComponent(file.name || 'image.png'), { method: 'POST', raw: file, type: file.type || 'application/octet-stream' })
+      addAttachment(meta, /^image\//.test(file.type) ? URL.createObjectURL(file) : null)
+    } catch (error) { notify('附件没有传上去：' + error.message) }
+  }
+}
+function startEditing(event) {
+  editingRef = event.event_id
+  const draft = byId('task-text')
+  draft.value = event.text
+  byId('editing-bar').hidden = false
+  byId('editing-text').textContent = '正在改写 #' + event.seq + '：发出后旧的作废，它引起的回复如果还在进行会停下，新的照原来的方式发出。'
+  draft.focus()
+  draft.setSelectionRange(draft.value.length, draft.value.length)
+  updateButtons()
+}
+function stopEditing() {
+  editingRef = null
+  byId('editing-bar').hidden = true
+  updateButtons()
+}
+function pastLines() {
+  const own = (snapshot?.events ?? []).filter(ownMessage).map(e => e.text)
+  return [...new Set([...own, ...remembered])]
+}
+function reveal(seq) {
+  const row = byId('events').querySelector('[data-seq="' + seq + '"]')
+  if (row) { row.click(); row.scrollIntoView({ block: 'center' }) }
+}
+function appendDraft(text) {
+  const draft = byId('task-text')
+  draft.value = (draft.value ? draft.value + '\n' : '') + text
+  draft.dispatchEvent(new Event('input', { bubbles: true }))
+  draft.focus()
+}
+
+// @ in the composer: seats first, then files in the room's folders.
+const mention = { open: false, items: [], index: 0, start: 0, timer: null, query: '' }
+function closeMention() { mention.open = false; byId('mention-pop').hidden = true }
+function renderMention() {
+  const pop = byId('mention-pop')
+  pop.replaceChildren(...mention.items.map((item, i) => {
+    const pick = elt('button')
+    pick.type = 'button'
+    pick.setAttribute('role', 'option')
+    pick.setAttribute('aria-selected', String(i === mention.index))
+    if (item.seat) pick.append(avatar(item.seat, 18), elt('span', '', nameOf(item.seat)), elt('small', '', '点名这一席'))
+    else pick.append(elt('span', '', item.path), elt('small', '', item.folder.split('/').pop()))
+    pick.addEventListener('mousedown', event => { event.preventDefault(); chooseMention(i) })
+    return pick
+  }))
+  pop.hidden = !mention.items.length
+  mention.open = mention.items.length > 0
+}
+function chooseMention(i) {
+  const item = mention.items[i]
+  const draft = byId('task-text')
+  const before = draft.value.slice(0, mention.start), after = draft.value.slice(draft.selectionStart)
+  if (item.seat) {
+    draft.value = before + '@' + nameOf(item.seat) + ' ' + after
+    draft.selectionStart = draft.selectionEnd = before.length + nameOf(item.seat).length + 2
+  } else {
+    draft.value = before + after
+    draft.selectionStart = draft.selectionEnd = before.length
+    addReference(item.folder, item.path)
+  }
+  closeMention()
+  draft.dispatchEvent(new Event('input', { bubbles: true }))
+}
+function watchMention() {
+  const draft = byId('task-text')
+  const upto = draft.value.slice(0, draft.selectionStart)
+  const match = /(^|\s)[@＠]([^\s@＠]{0,60})$/.exec(upto)
+  if (!match) { closeMention(); return }
+  mention.start = upto.length - match[2].length - 1
+  mention.query = match[2]
+  const q = match[2].toLowerCase()
+  const seatsFound = seats.filter(seat => nameOf(seat).toLowerCase().startsWith(q) || seat.startsWith(q)).map(seat => ({ seat }))
+  mention.items = seatsFound
+  mention.index = 0
+  renderMention()
+  clearTimeout(mention.timer)
+  mention.timer = setTimeout(async () => {
+    try {
+      const found = (await request('/api/find?q=' + encodeURIComponent(match[2]))).files
+      if (mention.query !== match[2]) return
+      mention.items = [...seatsFound, ...found.slice(0, 12)]
+      renderMention()
+    } catch { /* No folder to search: seats only. */ }
+  }, 160)
+}
+
+// Voice input: the app's on-device recognizer writes into the composer; there is none in a plain browser.
+const dictation = { on: false, base: '', at: 0, held: 0 }
+const nativeBridge = window.webkit?.messageHandlers?.airoom ?? null
+window.airoomNative = window.airoomNative ?? {}
+window.airoomNative.onDictation = update => {
+  const draft = byId('task-text')
+  const note = byId('dictation')
+  if (update?.error) { note.hidden = false; note.textContent = update.error; setDictation(false, true); return }
+  if (update?.state === 'stopped') { setDictation(false, true); return }
+  if (typeof update?.text === 'string') {
+    draft.value = dictation.base.slice(0, dictation.at) + update.text + dictation.base.slice(dictation.at)
+    draft.dispatchEvent(new Event('input', { bubbles: true }))
+    note.hidden = false
+    note.textContent = update.final ? '识别完成' : '正在听…（本机识别）'
+  }
+}
+function setDictation(on, fromNative = false) {
+  if (!nativeBridge) return
+  const draft = byId('task-text')
+  if (on && !dictation.on) {
+    dictation.base = draft.value
+    dictation.at = draft.selectionStart ?? draft.value.length
+    nativeBridge.postMessage({ type: 'dictation', action: 'start', locale: 'zh-CN' })
+  } else if (!on && dictation.on && !fromNative) nativeBridge.postMessage({ type: 'dictation', action: 'stop' })
+  dictation.on = on
+  byId('mic').dataset.on = String(on)
+  byId('mic').textContent = on ? '停止语音' : '语音'
+  if (on) { byId('dictation').hidden = false; byId('dictation').textContent = '正在听…（本机识别）' }
 }
 byId('start-form').addEventListener('submit', event => {
   event.preventDefault()
@@ -1116,16 +1518,14 @@ byId('new-room').addEventListener('submit', event => {
 byId('mentions').addEventListener('change', () => mutate({ type: 'mentions', enabled: byId('mentions').checked }))
 byId('review-chair').addEventListener('change', () => mutate({ type: 'chair', seat: byId('review-chair').value }))
 byId('fallback').addEventListener('change', () => mutate({ type: 'fallback', enabled: byId('fallback').checked }))
-byId('workspace-path').addEventListener('input', () => { byId('workspace-path').dataset.dirty = '1' })
-byId('workspace-form').addEventListener('submit', event => {
-  event.preventDefault()
-  mutate({ type: 'workspace', path: byId('workspace-path').value.trim() }, () => { byId('workspace-path').dataset.dirty = '' })
-})
-byId('workspace-default').addEventListener('click', () => mutate({ type: 'workspace', path: '' }, () => { byId('workspace-path').dataset.dirty = '' }))
 byId('abort').addEventListener('click', () => mutate({ type: 'abort' }))
 byId('continue').addEventListener('click', () => mutate({ type: 'continue' }))
 byId('events').addEventListener('click', action => {
   if (action.target.closest('a')) return
+  // Buttons inside a record (diffs, undo, rewrite) do their own thing without opening the details.
+  const pressed = action.target.closest('button')
+  if (pressed && !pressed.dataset.seq) return
+  if (action.target.closest('.diff, .attachments-line')) return
   const button = action.target.closest('li')?.querySelector('button[data-seq]')
   if (!button || !snapshot) return
   inspectedSeq = Number(button.dataset.seq)
