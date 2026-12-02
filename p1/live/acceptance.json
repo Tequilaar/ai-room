@@ -1,9 +1,9 @@
 {
- "verified": "2026-12-02T06:00:00+01:00",
+ "verified": "2026-12-02T05:45:00+01:00",
  "runtime": "v24.20.0",
  "offline_tests": {
-  "tests": 123,
-  "pass": 123,
+  "tests": 132,
+  "pass": 132,
   "fail": 0,
   "by_suite": [
    {
@@ -53,6 +53,10 @@
    {
     "suite": "p1/live/running.test.mjs",
     "note": "see command"
+   },
+   {
+    "suite": "p1/live/profile.test.mjs",
+    "note": "see command"
    }
   ],
   "command": "node --test p1/live/*.test.mjs p1/live/providers/*.test.mjs p1/live/providers/*/*.test.mjs p1/live/wire-test/*.test.mjs p1/live/web/*.test.mjs",
@@ -78,18 +82,18 @@
  },
  "real_provider_messages": {
   "through_the_room": {
-   "claude": 20,
-   "codex": 17,
-   "neon": 22,
-   "total": 59,
+   "claude": 22,
+   "codex": 20,
+   "neon": 23,
+   "total": 65,
    "ledger": "p1/live/state/room.sqlite, room 测试记录 (not in git)",
    "note": "Claude includes two routing calls on claude-haiku-5-5 (low)."
   },
   "direct_cli_diagnostics": {
-   "claude": 4,
+   "claude": 5,
    "neon": 5,
    "codex": 0,
-   "note": "Format, enforcement and hook-location checks while wiring the seats; not in the room ledger."
+   "note": "Format, enforcement, hook-location and hook-firing checks while wiring the seats; not in the room ledger."
   }
  },
  "real_verifications": [
@@ -267,6 +271,21 @@
    "what": "Second entry opens the running room",
    "ledger": "not recorded (offline)",
    "result": "a second start.mjs printed the running room's address"
+  },
+  {
+   "what": "Codex threads in one project",
+   "ledger": "#376-#390",
+   "result": "a new thread started in the fixed folder outside any repository; an older thread from another folder is no longer continued"
+  },
+  {
+   "what": "Claude seat Pacer ring",
+   "ledger": "#391-#396",
+   "result": "three progress reports, recorded by Pacer's own hook for the seat's session"
+  },
+  {
+   "what": "Simultaneous chat (default scene)",
+   "ledger": "#397-#408",
+   "result": "three seats sent at once and answered naturally in about ten seconds"
   }
  ],
  "evidence": "p1/live/real-evidence.json",
