@@ -42,6 +42,8 @@ export const accessLevels = Object.freeze(['text', 'read', 'ask', 'write'])
 // Seats whose official client can stop and ask the room before a step (Neon's stream mode cannot).
 export const askingSeats = Object.freeze(['claude', 'codex'])
 const approvalTimeoutMs = 10 * 60 * 1000
+// Codes a seat reports when it stopped before sending because its plan quota is used up.
+export const quotaCodes = Object.freeze(['claude_quota_full', 'codex_limit_reached', 'neon_quota_empty'])
 const sameAccess = (a, b) => (a?.level ?? 'text') === (b?.level ?? 'text') && (a?.workspace ?? null) === (b?.workspace ?? null)
 const names = { neon: '基米氖', claude: 'Claude', codex: 'Codex' }
 // Seat-to-seat hand-offs: a reply line that starts with @name (outside code) asks that seat next.
@@ -177,7 +179,10 @@ function apply(view, event, mode) {
       if (index < 0) throw error('删除的房间记忆不存在。', 503)
       view.memory.splice(index, 1)
     } else throw error('房间记忆记录无效。', 503)
-  } else if (['approval', 'approval_result', 'steered'].includes(kind)) {
+  } else if (kind === 'fallback') {
+    if (taskId !== null || typeof event.enabled !== 'boolean') throw error('转交设置记录无效。', 503)
+    view.fallback = event.enabled
+  } else if (['approval', 'approval_result', 'steered', 'handover'].includes(kind)) {
     // Approvals asked and answered while a seat was replying, and words Yan added mid-reply. Room-level records.
     if (taskId !== null || opId !== null) throw error('审批或补充记录无效。', 503)
   } else if (kind === 'undone') {
@@ -229,6 +234,7 @@ function apply(view, event, mode) {
       ...(!single && !round && event.order ? {order:[...event.order]} : {}),
       ...(round ? {scope:'round', members:[...event.members]} : {}), hop: event.hop ?? 0,
       ...(event.mentionedBy ? {mentionedBy:{ seat:event.mentionedBy.seat, eventId:event.mentionedBy.eventId }} : {}),
+      ...(Array.isArray(event.tried) ? {tried:event.tried.filter(name => seats.includes(name))} : {}),
       ...(separateAsk && previous.scope !== 'single' ? {returnTo:previous} : {}) }
   } else {
     if (!active(view.task) || taskId !== view.task.id || seat !== view.task.seat) throw error('账本事件与活跃任务不符。', 503)
@@ -288,6 +294,17 @@ function apply(view, event, mode) {
         else Object.assign(task, { state: 'completed' })
         break
       }
+      case 'substituted': {
+        // A relay seat out of quota is replaced, before anything was sent, by a seat not yet in this relay.
+        const order = task.order ?? seats
+        if (task.scope || task.state !== 'blocked' || task.opId || !seats.includes(event.to) || order.includes(event.to) || !textValue(event.part)) {
+          throw error('接替记录无效。', 503)
+        }
+        task.order = order.map(name => name === seat ? event.to : name)
+        task.parts = { ...(task.parts ?? {}), [event.to]: event.part }
+        Object.assign(task, { seat: event.to, state: 'ready', reason: '' })
+        break
+      }
       case 'abort':
         Object.assign(task, { state: 'aborted', reason: event.text }); break
       default: throw error('账本包含不支持的事件。', 503)
@@ -333,7 +350,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
   if (!['local', 'protocol-fixture'].includes(mode)) throw error('不支持的房间模式。', 400)
   const db = openLedger(directory, mode)
   let view = { selections: bySeat(null), credits: bySeat(false), auto: bySeat(false), access: bySeat('text'),
-    workspace: null, mentions: false, roles: structuredClone(defaultRoles), router: { ...defaultRouter }, memory: [], undone: [], queue: [], events: [], task: null }
+    workspace: null, mentions: false, roles: structuredClone(defaultRoles), router: { ...defaultRouter }, memory: [], undone: [], fallback: false, queue: [], events: [], task: null }
   const defaultWorkspace = join(directory, 'workspace')
   const snapshots = createSnapshots(join(directory, 'snapshots.git'))
   // Requests waiting for Yan's approval while a seat replies. Not in the ledger until asked or answered.
@@ -385,7 +402,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
       event.at ??= new Date().toISOString()
       event.actor = ['memory','approval','approval_result','steered'].includes(event.kind) ? event.by ?? 'yan'
         : ['queued','original'].includes(event.kind) && event.mentionedBy ? event.mentionedBy.seat
-        : ['message','original','selection','credits','auto','access','workspace','mentions','roles','router','resume','abort','queued','exported'].includes(event.kind) ||
+        : ['message','original','selection','credits','auto','access','workspace','mentions','roles','router','resume','abort','queued','exported','fallback'].includes(event.kind) ||
           (event.kind === 'session' && !event.auto) || (event.kind === 'unqueued' && event.byYan) ? 'yan'
         : ['artifact','handoff'].includes(event.kind) ? event.seat : 'system'
       event.task_id = event.taskId
@@ -529,6 +546,32 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
     finally { if (dispose) await dispose() }
   }
 
+  // With hand-over on, a seat that stopped before sending because its quota is used up passes the request on:
+  // a single request goes to the next seat in the hand-off order; a relay step to a seat not yet in the relay,
+  // which takes over that step's part. Seats already tried, without a model choice, or known to be out of
+  // quota are skipped. Nothing had been sent, so nothing is resent.
+  function handOver(seat, code) {
+    const task = view.task
+    if (!view.fallback || !quotaCodes.includes(code) || task?.state !== 'blocked' || task.opId) return
+    const original = view.events.find(e => e.kind === 'original' && e.taskId === task.id)
+    const preference = [...view.roles.order, ...seats.filter(name => !view.roles.order.includes(name))]
+    const outOfQuota = name => { const last = lastChecks.get(name); return Boolean(last && quotaCodes.includes(last.report.code) && equalChoice(last.selection, view.selections[name])) }
+    const usable = name => name !== seat && view.selections[name] && !outOfQuota(name)
+    if (task.scope === 'single') {
+      const tried = [...(original?.tried ?? []), seat]
+      const to = preference.find(name => usable(name) && !tried.includes(name))
+      if (!to) { commit({ kind:'notice', taskId:null, seat:null, opId:null, text:names[seat] + ' 的额度用完了，没有别的席位可以接手。' }); return }
+      commit({ kind:'handover', taskId:null, seat:null, opId:null, from:seat, to, text:names[seat] + ' 的额度用完了，这条转交给 ' + names[to] + '。' })
+      request({ type:'ask', seat:to, text:original.text, tried })
+    } else if (!task.scope) {
+      const order = task.order ?? seats
+      const to = preference.find(name => usable(name) && !order.includes(name))
+      if (!to) { commit({ kind:'notice', taskId:null, seat:null, opId:null, text:names[seat] + ' 的额度用完了，接力里没有空着的席位能接替这一棒。' }); return }
+      const part = { ...view.roles.parts, ...(task.parts ?? {}) }[seat]
+      commit({ kind:'substituted', to, part, text:names[seat] + ' 的额度用完了，这一棒由 ' + names[to] + ' 接替（' + part.split('：')[0] + '）。' })
+    }
+  }
+
   // A seat at the ask level wants to change a file or run a command: the room records the request and waits
   // for Yan. No answer within ten minutes, a stopped turn or a closed room all mean no.
   function askYan(seat, opId, request, signal) {
@@ -581,7 +624,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
       else lastChecks.delete(seat)
       if (typeof facts?.quota === 'string') quotas.set(seat, { quota:facts.quota, at:new Date().toISOString() })
     }
-    if (report.state !== 'ready') { stop(report.reason || '该席位未满足发送条件。', report.code); return }
+    if (report.state !== 'ready') { stop(report.reason || '该席位未满足发送条件。', report.code); handOver(seat, report.code); return }
     if (!selection) { stop('请为本席位手动选择型号和推理档位。','selection_required'); return }
     const events = view.events.filter(event => event.taskId === taskId)
     const original = events.find(event => event.kind === 'original')
@@ -635,7 +678,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
     try {
       result = await cancellable(() => execute({ taskId, opId, text:original.text, handoffs, selection: structuredClone(selection),
         scope:view.task.scope ?? 'relay', ...(context ? {context} : {}), access,
-        roles: view.task.scope ? undefined : { order: view.task.order ?? seats, parts: view.roles.parts },
+        roles: view.task.scope ? undefined : { order: view.task.order ?? seats, parts: { ...view.roles.parts, ...(view.task.parts ?? {}) } },
         mentions: view.mentions && ['single','round'].includes(view.task.scope) && (view.task.hop ?? 0) < mentionLimit,
         ...(view.task.mentionedBy ? {askedBy:view.task.mentionedBy.seat} : {}), onText, signal,
         approve: request => askYan(seat, opId, request, signal),
@@ -811,7 +854,8 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
       seat: req.type === 'ask' ? req.seat : req.type === 'round' ? req.members[0] : order[0],
       ...(order ? {order} : {}), ...(fromMessage ? {fromMessage} : {}),
       ...(req.type === 'ask' ? {scope:'single'} : req.type === 'round' ? {scope:'round', members:req.members} : {}),
-      ...(hop ? {hop} : {}), ...(mentionedBy ? {mentionedBy} : {}), ...(fromQueue ? {fromQueue} : {}) })
+      ...(hop ? {hop} : {}), ...(mentionedBy ? {mentionedBy} : {}), ...(fromQueue ? {fromQueue} : {}),
+      ...(Array.isArray(req.tried) ? {tried:req.tried} : {}) })
     schedule()
   }
   function startNext() {
@@ -1045,6 +1089,13 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
         routeMessage(view.events.at(-1))
         break
       }
+      case 'fallback':
+        if (typeof cmd.enabled !== 'boolean') throw error('请提供转交设置。',400)
+        if (view.fallback !== cmd.enabled) {
+          commit({ kind:'fallback', taskId:null, seat:null, opId:null, enabled:cmd.enabled,
+            text:cmd.enabled ? '某席额度用完时，自动转交给下一席。' : '某席额度用完时停下，不自动转交。' })
+        }
+        break
       case 'approve': {
         const entry = approvals.get(cmd.id)
         if (!entry || typeof cmd.allow !== 'boolean') throw error('这个请求已经处理过或已失效。',404)

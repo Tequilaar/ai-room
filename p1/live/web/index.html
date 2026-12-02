@@ -108,6 +108,9 @@
           <ul class="memory-list" id="memory-list"></ul>
           <form class="row" id="memory-form"><input id="memory-text" maxlength="300" placeholder="加一条，例如：接口统一用 JSON" aria-label="新的房间记忆" autocomplete="off"><button type="submit" class="small" id="memory-save">记住</button></form>
         </div>
+        <div class="block"><h3>额度用完时</h3>
+          <label class="check"><input type="checkbox" id="fallback" aria-label="额度用完时自动转交"><span>自动转交给下一席</span></label>
+          <p class="hint">开：某席因为订阅额度用完而没发出时，单席请求按分工顺序交给下一个还有额度的席位；接力里换一个不在这次接力里的席位接替这一棒，职责不变。没发出过的消息才会转交，不会重发。</p></div>
         <div class="block"><h3>互相点名</h3>
           <label class="check"><input type="checkbox" id="mentions" aria-label="允许席位互相点名"><span>允许席位互相点名（每条链最多 3 跳）</span></label>
           <p class="hint">开：某席回复里单独一行以 @席位 开头时，房间把那一行转交给对方，排在队首。</p></div>

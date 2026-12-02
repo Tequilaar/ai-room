@@ -51,7 +51,7 @@ export function createClaudeSeat({ binary = defaultBinary(), spawnFn, cwd = seat
     if (!opened || opened.check.sessionLost) opened = await start(null)
     const { session, sessionId, check } = opened
     const facts = { loginChecked: true, ...login, ...(check.facts ?? {}), resumed, access: files.level }
-    if (!check.ok) return blocked('claude_preflight', check.reason + '，未发送。', facts)
+    if (!check.ok) return blocked(check.quotaFull ? 'claude_quota_full' : 'claude_preflight', check.reason + '，未发送。', facts)
     let used = false
     return {
       ...ready(facts),

@@ -1181,3 +1181,42 @@ test('steering reaches a seat that can take it mid-reply; for one that cannot, i
   assert.equal(seen.at(-1).seat,'neon')
   assert.match(seen.at(-1).text,/补充上一条/)
 })
+
+test('with hand-over on, a seat out of quota passes a single request to the next seat, and a relay step to a free seat',async t=>{
+  const directory=await temporary(t)
+  const {providers,seen}=liveProviders()
+  const full={claude:'claude_quota_full'}
+  for (const seat of seats) { const probe=providers[seat].probe; providers[seat].probe=async input=>full[seat] ? {state:'blocked',code:full[seat],reason:names[seat]+' 额度窗口已满，未发送。'} : probe(input) }
+  const names={neon:'基米氖',claude:'Claude',codex:'Codex'}
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  await choose(room)
+  await command(room,{type:'ask',seat:'claude',text:'问一下'})
+  await room.whenIdle()
+  let state=await room.snapshot()
+  assert.equal(state.task.state,'blocked')
+  assert.equal(seen.length,0)
+  await command(room,{type:'fallback',enabled:true})
+  await command(room,{type:'ask',seat:'claude',text:'再问一下'})
+  await room.whenIdle()
+  state=await room.snapshot()
+  assert.equal(state.events.find(e=>e.kind==='handover').text,'Claude 的额度用完了，这条转交给 基米氖。')
+  assert.deepEqual([seen.at(-1).seat,seen.at(-1).text],['neon','再问一下'])
+  assert.equal(state.task.state,'completed')
+  assert.deepEqual(state.events.findLast(e=>e.kind==='original').tried,['claude'])
+  // Relay: the two-seat preset leaves Neon free to take Claude's step, with Claude's part.
+  await command(room,{type:'roles',preset:'pair',order:['claude','codex'],parts:{}})
+  await command(room,{type:'start',text:'做个方案'})
+  await room.whenIdle()
+  state=await room.snapshot()
+  assert.match(state.events.find(e=>e.kind==='substituted').text,/这一棒由 基米氖 接替（执行）/)
+  assert.deepEqual(seen.slice(-2).map(s=>s.seat),['neon','codex'])
+  assert.equal(state.task.state,'completed')
+  // Nobody free: the relay stops and says why.
+  full.neon='neon_quota_empty'
+  await command(room,{type:'start',text:'再做一个'})
+  await room.whenIdle()
+  state=await room.snapshot()
+  assert.equal(state.task.state,'blocked')
+  assert.match(state.events.at(-1).text,/没有空着的席位/)
+})

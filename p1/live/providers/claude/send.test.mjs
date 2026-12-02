@@ -160,13 +160,13 @@ test('inspect starts no process; probe checks the login, then reads applied sett
 })
 
 test('a session that applied another model or effort, or a full window with extra usage on, is stopped before sending', async t => {
-  for (const [changes, pattern] of [
-    [{ appliedEffort: 'medium' }, /claude-sonnet-5-5 \/ medium，与手选不符/],
-    [{ appliedModel: 'claude-haiku-5-5' }, /claude-haiku-5-5 \/ high，与手选不符/],
-    [{ used: 100, extraUsage: true }, /账号开着超额用量，继续会扣费/],
+  for (const [changes, pattern, code] of [
+    [{ appliedEffort: 'medium' }, /claude-sonnet-5-5 \/ medium，与手选不符/, 'claude_preflight'],
+    [{ appliedModel: 'claude-haiku-5-5' }, /claude-haiku-5-5 \/ high，与手选不符/, 'claude_preflight'],
+    [{ used: 100, extraUsage: true }, /账号开着超额用量，继续会扣费/, 'claude_quota_full'],
   ]) {
     const { double, report } = await turn(t, changes)
-    assert.equal(report.code, 'claude_preflight')
+    assert.equal(report.code, code)
     assert.match(report.reason, pattern)
     assert.equal(double.log.messages.length, 0)
   }

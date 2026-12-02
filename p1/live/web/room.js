@@ -14,11 +14,11 @@ const kinds = {
   blocked: '已阻断', interrupted: '中断', recovered: '恢复核对', resume: '核对后继续', pause: '暂停派发', abort: '中止',
   complete: '完成', completed: '完成', decision: '决定', task_started: '任务开始',
   roles: '分工设置', router: '分派设置', routed: '自动分派', memory: '房间记忆', exported: '导出纪要', undone: '撤销改动',
-  approval: '请求批准', approval_result: '批准结果', steered: '中途补充'
+  approval: '请求批准', approval_result: '批准结果', steered: '中途补充', handover: '额度转交', substituted: '换人接替', fallback: '转交设置'
 }
 // Conversation records get a full body; the room's own bookkeeping is one line each.
 const talk = new Set(['original', 'message', 'artifact', 'queued'])
-const alerts = new Set(['blocked', 'interrupted', 'notice', 'routed', 'recovered', 'memory', 'exported', 'undone', 'approval', 'approval_result', 'steered'])
+const alerts = new Set(['blocked', 'interrupted', 'notice', 'routed', 'recovered', 'memory', 'exported', 'undone', 'approval', 'approval_result', 'steered', 'handover', 'substituted'])
 const forcing = new Set()
 const tabs = ['seats', 'roles', 'room', 'detail']
 const store = {
@@ -342,7 +342,7 @@ function updateButtons() {
   byId('next').disabled = locked
   byId('new-room-save').disabled = locked || working || !byId('new-room-name').value.trim()
   for (const button of byId('room-list').querySelectorAll('button')) button.disabled = locked || working || button.getAttribute('aria-current') === 'true'
-  byId('workspace-path').disabled = byId('workspace-save').disabled = byId('workspace-default').disabled = byId('mentions').disabled = locked
+  byId('workspace-path').disabled = byId('workspace-save').disabled = byId('workspace-default').disabled = byId('mentions').disabled = byId('fallback').disabled = locked
   const canPause = Boolean(task && active.has(task.state))
   byId('pause').hidden = !canPause
   byId('pause').disabled = locked || !canPause
@@ -722,6 +722,7 @@ function apply(data, force = false) {
   const order = data.roles?.order ?? seats
   byId('recipient').querySelector('option[value=relay]').textContent = '接力 · ' + order.map(seat => names[seat]).join(' → ')
   byId('mentions').checked = data.mentions === true
+  byId('fallback').checked = data.fallback === true
   const path = byId('workspace-path')
   if (!path.dataset.dirty) path.value = data.workspaceInUse ?? ''
   byId('workspace-note').textContent = data.workspaceIsDefault ? '当前用的是这个房间的默认文件夹' : '当前用的是你指定的文件夹'
@@ -901,6 +902,7 @@ byId('new-room').addEventListener('submit', event => {
   if (name) mutate({ type: 'newroom', name }, () => { byId('new-room-name').value = '' })
 })
 byId('mentions').addEventListener('change', () => mutate({ type: 'mentions', enabled: byId('mentions').checked }))
+byId('fallback').addEventListener('change', () => mutate({ type: 'fallback', enabled: byId('fallback').checked }))
 byId('workspace-path').addEventListener('input', () => { byId('workspace-path').dataset.dirty = '1' })
 byId('workspace-form').addEventListener('submit', event => {
   event.preventDefault()

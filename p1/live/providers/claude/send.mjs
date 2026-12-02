@@ -323,7 +323,7 @@ export async function preflight(session, { selection, access = { level: 'text' }
   facts.extraUsage = typeof limits?.extra_usage?.is_enabled === 'boolean' ? limits.extra_usage.is_enabled : null
   const full = [limits?.five_hour?.utilization, limits?.seven_day?.utilization].some(value => Number.isFinite(value) && value >= 100)
   if (full && facts.extraUsage !== false && !allowOverage) {
-    return { ok: false, facts, reason: '订阅额度窗口已满' + (facts.extraUsage ? '，账号开着超额用量，继续会扣费' : '，超额用量状态未知') }
+    return { ok: false, facts, quotaFull: true, reason: '订阅额度窗口已满' + (facts.extraUsage ? '，账号开着超额用量，继续会扣费' : '，超额用量状态未知') }
   }
   return { ok: true, facts }
 }
