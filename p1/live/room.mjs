@@ -967,8 +967,18 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
     const provider = providers[router.seat]
     const options = seats.map(seat => '- ' + seat + '（' + names[seat] + '）：' + view.roles.parts[seat]).join('\n')
     const relay = view.roles.order.map(seat => names[seat]).join(' → ')
+    // The last few things said in the room, shortened, so a follow-up like "继续" can be placed.
+    const recent = []
+    for (const e of view.events) {
+      if (e.seq >= message.seq) break
+      if (e.kind === 'message') recent.push('[Yan]: ' + e.text)
+      else if (e.kind === 'original' && !e.fromMessage && !e.fromQueue) recent.push('[Yan → ' + (e.scope === 'single' ? names[e.seat] : e.scope === 'review' ? '评审' : e.scope === 'round' ? '群聊' : '接力') + ']: ' + e.text)
+      else if (e.kind === 'artifact' && !e.passed) recent.push('[' + names[e.seat] + ']: ' + e.text)
+    }
+    const context = recent.slice(-6).map(line => line.replace(/\s+/g, ' ').slice(0, 300))
     const prompt = ['你是 AI Room 的分派员，只负责判断这条消息该交给谁，不回答消息本身。', '席位和职责：\n' + options,
-      '三席接力的顺序是：' + relay + '。', 'Yan 的消息：\n' + message.text,
+      '三席接力的顺序是：' + relay + '。',
+      ...(context.length ? ['最近的房间记录（只供判断，不需要回应）：\n' + context.join('\n')] : []), 'Yan 的消息：\n' + message.text,
       '只输出一行 JSON，不要任何别的文字。格式之一：{"action":"single","seat":"neon|claude|codex","reason":"一句话"}、{"action":"relay","reason":"一句话"}、{"action":"none","reason":"一句话"}。只是闲聊或告知、不需要任何席位回应时用 none；需要多步、多种能力配合时用 relay；其余选最合适的一席。'].join('\n\n')
     routing = { eventId: message.event_id, seat: router.seat }
     let decision = null, failure = null

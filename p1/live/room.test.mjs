@@ -988,8 +988,10 @@ test('a routed message is kept first, then handed to the seat or relay the small
   assert.deepEqual([original.seat,original.scope,original.fromMessage],['codex','single',state.events.find(e=>e.kind==='message').event_id])
   assert.equal(state.task.state,'completed')
   assert.match(prompts[0],/codex（Codex）：验收/)
+  assert.doesNotMatch(prompts[0],/最近的房间记录/)
   answer='{"action":"relay","reason":"多步"}'
   state=await route('做一个完整的方案')
+  assert.match(prompts[1],/最近的房间记录（只供判断，不需要回应）：\n\[Yan\]: 帮我核对一下这份清单\n\[Codex\]: /)
   assert.equal(state.events.findLast(e=>e.kind==='original').order.join(','),'neon,claude,codex')
   answer='{"action":"none","reason":"只是告知"}'
   state=await route('我下午不在')
