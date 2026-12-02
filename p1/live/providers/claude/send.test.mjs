@@ -293,6 +293,7 @@ test('at the ask level the CLI asks before edits and commands: inside the folder
   { probe: { access: { level: 'ask', workspace: folder } }, execute: { approve } })
   const args = double.log.spawns.at(-1).args
   assert.equal(argOf(args, '--permission-mode'), 'default')
+  assert.equal(argOf(args, '--permission-prompt-tool'), 'stdio')
   assert.deepEqual(JSON.parse(argOf(args, '--settings')).permissions.allow, ['Read(/' + folder + '/**)'])
   assert.equal(JSON.parse(argOf(args, '--settings')).sandbox.autoAllowBashIfSandboxed, false)
   assert.deepEqual(asked.map(item => [item.kind, item.summary]), [['edit', '写入 ' + join(folder, 'a.txt')], ['command', '运行 rm -rf build']])

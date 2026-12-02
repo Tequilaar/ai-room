@@ -52,6 +52,8 @@ export function turnArguments({ selection, sessionId, resume = false, access = {
   return ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', '--include-partial-messages', ...isolation,
     '--tools', files ? toolsFor(access.level).join(',') : '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
     ...(files ? ['--add-dir', access.workspace, '--permission-mode', access.level === 'ask' ? 'default' : 'dontAsk', '--settings', permissionSettings(access)] : []),
+    // The host answers permission prompts over this same stdio channel (as the official SDK does for canUseTool).
+    ...(files && access.level === 'ask' ? ['--permission-prompt-tool', 'stdio'] : []),
     '--append-system-prompt', seatNotes[files ? access.level : 'text'],
     '--model', selection.model, '--effort', selection.effort, resume ? '--resume' : '--session-id', sessionId]
 }
