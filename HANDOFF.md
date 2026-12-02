@@ -41,12 +41,11 @@
 
 每项的现状和可选方案在 [docs/OPEN-ISSUES.md](./docs/OPEN-ISSUES.md)。要点：
 
-- Codex 和基米氖的工具不能事先关掉，只能事后停止并作废回复（有在执行前拒绝的方案，各需 1–2 条真实消息验证）。
-- 基米氖每条回复的计费读不到，只在发送前读额度。
-- 取消后只有 Claude 和 Codex 能确认已停止。
+- Codex 的网页搜索这类不走审批的工具仍然只能看到就作废这条回复。
+- 额度用完自动转交只用替身测过。
 - Pacer Plus 读不到基米氖席的数据（它在席位自己的 HOME 里）、也读不了被独占锁住的账本；AI Room 这边已加活动文件，其余在 [docs/PACER-PLUS-HANDOFF.md](./docs/PACER-PLUS-HANDOFF.md)。
 
-已解决：Claude 的生效档位（发送前读）、agy 插件隔离（私有 HOME）、Claude 席的命令行工具（CLI 沙箱里）。
+已解决：Claude 的生效档位（发送前读）、agy 插件隔离（私有 HOME）、Claude 席的命令行工具（CLI 沙箱里）、Codex 和基米氖的工具在执行前拒绝、基米氖每条的用量和取消后的停止判断、基米氖看图片和 PDF。
 
 ## 其它目录
 
