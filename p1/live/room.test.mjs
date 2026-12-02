@@ -13,7 +13,7 @@ const selection = seat => ({model: 'test-' + seat, effort:'test-high'})
 const inspect = async () => ({state:'ready',code:'fixture',reason:'local test',facts:{}})
 function fake(calls, impl) {
   return Object.fromEntries(seats.map(seat => [seat,{ inspect, async execute(input) {
-    calls.push({seat,...structuredClone({...input,signal:undefined,onText:undefined})})
+    calls.push({seat,...structuredClone({...input,signal:undefined,onText:undefined,onStopped:undefined})})
     const output = {taskId:input.taskId,opId:input.opId,...input.selection,text:'artifact '+seat,nativeSessionId:'test-session-'+seat}
     return impl ? impl(seat,input,output) : output
   } }]))
