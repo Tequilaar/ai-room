@@ -413,3 +413,9 @@ button.card-title:hover { color: var(--text); text-decoration: underline }
 button.suggestion-text { flex: 1; min-width: 0; text-align: left; border: 1px dashed var(--line); background: var(--sunk); color: var(--muted); padding: 3px 8px; border-radius: 4px; font: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer }
 button.suggestion-text:hover { color: var(--text); border-color: var(--blue-line) }
 .suggestion kbd { font: 10.5px var(--mono); border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; color: var(--faint) }
+/* A deliberation waiting for Yan. */
+.consensus-card details { font-size: 12px }
+.consensus-card details > div { max-height: 34vh; overflow: auto; margin-top: 4px; padding: 6px 8px; background: var(--panel); border: 1px solid var(--soft); border-radius: 4px }
+.consensus-card .row { display: flex; gap: 8px; align-items: center }
+.consensus-card .row label { white-space: nowrap; display: flex; gap: 6px; align-items: center }
+.consensus-card .row input { flex: 1; min-width: 0 }

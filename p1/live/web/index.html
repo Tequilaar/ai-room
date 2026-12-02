@@ -57,6 +57,13 @@
           <div class="card-actions"><button type="button" class="small" id="plan-drop">先不执行</button><button type="button" class="small" id="plan-revise">提修改意见</button><button type="button" class="primary small" id="plan-approve">批准并执行</button></div>
         </section>
       </section>
+      <section class="plan-card consensus-card" id="consensus-card" aria-label="商议的结果" hidden>
+        <b id="consensus-title">方案已定稿</b>
+        <details id="consensus-plan-box"><summary id="consensus-plan-head">看方案</summary><div class="event-body md" id="consensus-plan"></div></details>
+        <div class="row"><label id="consensus-seat-label">交给谁执行 <select id="consensus-seat"><option value="">按接力分工</option><option value="neon">基米氖</option><option value="claude">Claude</option><option value="codex">Codex</option></select></label>
+          <input id="consensus-note" maxlength="2000" placeholder="补充一句，或写下你的意见让它们再商议（可不填）" autocomplete="off"></div>
+        <div class="card-actions"><button type="button" class="small" id="consensus-drop">先不执行</button><button type="button" class="small" id="consensus-adopt" hidden>就用当前这一版</button><button type="button" class="small" id="consensus-more">再商议</button><button type="button" class="small primary" id="consensus-go">批准并执行</button></div>
+      </section>
       <section class="board" id="board" aria-label="任务看板" hidden></section>
       <section class="approvals" id="approvals" aria-label="等你批准的操作" hidden></section>
       <form class="composer" id="start-form">
@@ -79,6 +86,7 @@
               <option value="route">自动分派 · 小模型判断交给谁</option>
               <option value="scene" selected>按当前情景</option>
               <option value="review">评审 · 各自回答 → 匿名互评 → 主席汇总</option>
+              <option value="consensus">商议 · 各席讨论到定稿，你批准后执行</option>
               <option value="relay">接力 · 基米氖 → Claude → Codex</option>
               <option value="neon">仅基米氖</option><option value="claude">仅 Claude</option><option value="codex">仅 Codex</option>
             </select>
@@ -111,7 +119,7 @@
         <form id="scene-form" class="block" hidden>
           <h3 id="scene-form-title">编辑情景</h3>
           <div class="pair"><label>名称<input id="scene-name" maxlength="30" autocomplete="off"></label><label class="key">序号<input id="scene-key" maxlength="1" autocomplete="off" aria-label="情景序号（一个数字或字母）"></label></div>
-          <label>怎么回<select id="scene-mode"><option value="chat">群聊 · 同时回</option><option value="round">群聊 · 依次回</option><option value="relay">接力</option><option value="review">评审</option><option value="route">自动分派</option></select></label>
+          <label>怎么回<select id="scene-mode"><option value="chat">群聊 · 同时回</option><option value="round">群聊 · 依次回</option><option value="relay">接力</option><option value="review">评审</option><option value="consensus">商议 · 定稿后执行</option><option value="route">自动分派</option></select></label>
           <div class="checks" id="scene-members-line"><span>参与的席位</span><label class="check"><input type="checkbox" id="scene-member-neon"><span data-name="neon">基米氖</span></label><label class="check"><input type="checkbox" id="scene-member-claude"><span data-name="claude">Claude</span></label><label class="check"><input type="checkbox" id="scene-member-codex"><span data-name="codex">Codex</span></label></div>
           <div class="order-line" id="scene-order-line" role="group" aria-label="接力顺序"><span>接力顺序</span>
             <select id="order-1" aria-label="第一棒"></select><i>→</i><select id="order-2" aria-label="第二棒"></select><i>→</i><select id="order-3" aria-label="第三棒"></select></div>

@@ -2,6 +2,7 @@
 // conversation and hands in what is shared, as it does for desk.js.
 const columns = [['queued', '排队'], ['running', '进行中'], ['waiting', '等你'], ['verify', '待验收'], ['failed', '未通过'], ['done', '完成'], ['stopped', '已中止']]
 const scopes = { single: '点名', relay: '接力', chat: '群聊', round: '群聊', review: '评审' }
+const talks = { talking: '商议中', agreed: '已定稿，等你批准', adopted: '你已采用，等你批准', stalled: '没谈拢，等你决定', dropped: '先不执行', executed: '已交去执行', reopened: '继续商议' }
 const verdictText = { passed: '通过', failed: '不通过', unclear: '没给结论', checking: '验收中' }
 
 export function initBoard(app) {
@@ -26,7 +27,7 @@ export function initBoard(app) {
     const card = elt('div', 'card')
     card.dataset.state = task.state
     const head = elt('div', 'card-head')
-    const title = elt('button', 'card-title', '#' + task.seq + ' ' + (scopes[task.scope] ?? task.scope) + ' · ' + task.seats.map(nameOf).join('、'))
+    const title = elt('button', 'card-title', '#' + task.seq + ' ' + (task.consensus ? '商议' : scopes[task.scope] ?? task.scope) + ' · ' + task.seats.map(nameOf).join('、'))
     title.type = 'button'
     title.title = '回到记录里的这一条'
     title.addEventListener('click', () => jump(task.seq))
@@ -35,6 +36,7 @@ export function initBoard(app) {
     const marks = elt('div', 'card-marks')
     if (task.changed) marks.append(badge('改了 ' + task.changed + ' 个文件'))
     if (task.plan) marks.append(badge('只出计划'))
+    if (task.consensus) marks.append(badge(talks[task.consensus] ?? task.consensus, ['agreed', 'adopted', 'stalled'].includes(task.consensus) ? 'warn' : task.consensus === 'executed' ? 'good' : ''))
     if (task.worktree) marks.append(badge('worktree 等你处理', 'warn'))
     if (task.fixes) marks.append(badge('按验收意见修改'))
     if (task.verdict) marks.append(badge((task.verdict.by ? nameOf(task.verdict.by) + ' ' : '') + '验收：' + verdictText[task.verdict.state],

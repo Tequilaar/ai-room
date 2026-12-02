@@ -62,6 +62,26 @@ export const verifyModes = Object.freeze(['off', 'auto', 'strict'])
 // prediction-mode fork. agy has nothing of the kind.
 export const suggestSeats = Object.freeze(['claude', 'codex'])
 const verdictWords = { passed: '通过', failed: '不通过', unclear: '没有给出明确结论' }
+// Talking a plan through until everyone agrees. A reply that puts forward a plan carries it between a line
+// "【方案】" and a line "【方案结束】"; every reply ends with a line "立场：同意" or "立场：修改". The plan in force
+// is the latest one put forward; it is settled when every other member's latest word on it is 同意.
+export const consensusRounds = 4, consensusLimit = 12
+export function planIn(text) {
+  const lines = String(text ?? '').split('\n')
+  const start = lines.findIndex(line => /^[\s>*#]*【方案】\s*\**\s*$/.test(line))
+  if (start < 0) return null
+  let end = lines.findIndex((line, i) => i > start && /^[\s>*#]*【方案结束】/.test(line))
+  if (end < 0) end = lines.findIndex((line, i) => i > start && /^[\s>*#-]*\**\s*立场\s*[:：]/.test(line))
+  const body = lines.slice(start + 1, end < 0 ? undefined : end).join('\n').trim()
+  return body ? body.slice(0, 20000) : null
+}
+export function stanceIn(text) {
+  const all = [...String(text ?? '').matchAll(/^[\s>*#-]*\**\s*立场\s*[:：]\s*\**\s*(同意|修改)/gm)]
+  return all.length ? (all.at(-1)[1] === '同意' ? 'agree' : 'change') : null
+}
+const validDeliberation = (value, taskId) => value && typeof value === 'object' && textValue(value.root) && Number.isInteger(value.round) && value.round >= 1 &&
+  Number.isInteger(value.max) && value.max >= value.round && value.max <= consensusLimit && (value.round > 1 || value.root === taskId)
+const deliberationStates = ['agreed', 'stalled', 'adopted', 'dropped', 'executed', 'reopened']
 // Running totals of what each seat's adopted replies cost in this room, from the receipts in the ledger.
 const noUsage = () => ({ runs: 0, input: 0, output: 0, thinking: 0, cacheRead: 0, fiveHour: 0, weekly: 0, credits: 0 })
 function addUsage(total, seat, route) {
@@ -340,6 +360,12 @@ function apply(view, event, mode) {
     view.triggers = list
   } else if (kind === 'triggered') {
     if (taskId !== null || typeof event.ref !== 'string') throw error('事件触发的运行记录无效。', 503)
+  } else if (kind === 'consensus') {
+    // Where a deliberation stands: settled, stuck, adopted by Yan, set aside, sent to be done, or taken up again.
+    if (taskId !== null || !textValue(event.ref) || !deliberationStates.includes(event.state) || !view.events.some(e => e.kind === 'original' && e.taskId === event.ref && e.consensus)) {
+      throw error('商议记录无效。', 503)
+    }
+    view.deliberations[event.ref] = { state: event.state, seq: event.seq }
   } else if (kind === 'suggestmode') {
     // Which seat, if any, predicts Yan's next message after it replies.
     if (taskId !== null || !(event.by === null || suggestSeats.includes(event.by))) throw error('预测设置记录无效。', 503)
@@ -387,6 +413,7 @@ function apply(view, event, mode) {
       view.queue.splice(index, 1)
     }
     if (event.hop !== undefined && (!Number.isInteger(event.hop) || event.hop < 0 || event.hop > mentionLimit)) throw error('点名跳数无效。', 503)
+    if (event.consensus !== undefined && (!round || !validDeliberation(event.consensus, taskId))) throw error('商议轮次记录无效。', 503)
     const separateAsk = single && canAskAnotherSeat(previous,seat) && event.afterBlockedTask === previous.id
     if ((active(previous) && !separateAsk) || (event.afterBlockedTask && !separateAsk) ||
         !textValue(taskId) || (single ? !seats.includes(seat) : round ? !validMembers(event.members, seat)
@@ -397,7 +424,7 @@ function apply(view, event, mode) {
     }
     view.task = { id: taskId, state: 'ready', seat, opId: null, reason: '', ...(single ? {scope:'single'} : {}), ...(event.plan === true ? {plan:true} : {}),
       ...(!single && !round && event.order ? {order:[...event.order]} : {}),
-      ...(round ? {scope:'round', members:[...event.members], ...(event.chat ? {chat:true} : {})} : {}), hop: event.hop ?? 0,
+      ...(round ? {scope:'round', members:[...event.members], ...(event.chat ? {chat:true} : {}), ...(event.consensus ? {consensus:{ ...event.consensus }} : {})} : {}), hop: event.hop ?? 0,
       ...(chat ? {scope:'chat', members:[...event.members], ops:{}} : {}),
       ...(review ? {scope:'review', stage:event.stage, members:[...event.members], chair:event.chair,
         ...(event.reviewOf ? {reviewOf:event.reviewOf, labels:{ ...event.labels }} : {}), ...(event.judgedIn ? {judgedIn:event.judgedIn} : {})} : {}),
@@ -573,7 +600,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
   let view = { selections: bySeat(null), credits: bySeat(false), auto: bySeat(false), access: bySeat('text'),
     folders: [], mentions: false, roles: structuredClone(defaultRoles), router: { ...defaultRouter }, memory: [], undone: [], reverted: [], revised: [],
     context: { ...defaultContext }, summarizer: { ...defaultRouter }, summary: null, schedules: [], isolation: 'none', worktrees: {}, preview: { command: '', url: '' },
-    web: bySeat(false), autoResume: false, triggers: [], verify: 'off', verdicts: {}, suggest: null, usage: Object.fromEntries(seats.map(seat => [seat, noUsage()])),
+    web: bySeat(false), autoResume: false, triggers: [], verify: 'off', verdicts: {}, suggest: null, deliberations: {}, usage: Object.fromEntries(seats.map(seat => [seat, noUsage()])),
     fallback: false, chair: null, scene: structuredClone(defaultScene), queue: [], events: [], task: null }
   const defaultWorkspace = join(directory, 'workspace')
   const snapshots = createSnapshots(join(directory, 'snapshots.git'))
@@ -771,7 +798,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       contextUse: Object.fromEntries(seats.map(seat => [seat, contextUseOf(seat)])),
       unsummarized: allLines(view.summary?.upTo ?? 0).length,
       summarizing: summarizing ? { ...summarizing } : null,
-      pendingPlan: pendingPlan(),
+      pendingPlan: pendingPlan(), pendingConsensus: pendingConsensus(),
       scheduleTimes: Object.fromEntries(view.schedules.map(item => [item.id, scheduleTimes(item)])),
       pendingWorktrees: Object.values(view.worktrees).filter(tree => tree.state === 'created' && !(active(view.task) && view.task.id === tree.task)),
       board: board(), triggerKinds,
@@ -793,7 +820,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
   // seat, not passed, done, stopped. The checks themselves are folded into the task they check.
   function board() {
     const tasks = []
-    const shown = view.events.filter(e => e.kind === 'original' && !e.verifies && !(e.scope === 'review' && e.stage !== 'answer')).slice(-40)
+    const shown = view.events.filter(e => e.kind === 'original' && !e.verifies && !(e.scope === 'review' && e.stage !== 'answer') && !(e.consensus && e.consensus.round > 1)).slice(-40)
     const byTask = new Map(shown.map(e => [e.taskId, []]))
     for (const e of view.events) if (e.taskId && byTask.has(e.taskId)) byTask.get(e.taskId).push(e)
     for (const e of shown) {
@@ -806,13 +833,17 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       // Work that did not pass and was sent back: once the redone work passes, the first task is settled too.
       const redo = verdict?.state === 'failed' ? shown.findLast(x => x.fixes === e.taskId) : null
       const redone = redo ? verdictOf(redo.taskId)?.state === 'passed' : false
-      const state = current && ['ready', 'running'].includes(current.state) ? 'running' : current && active(current) ? 'waiting'
+      // A deliberation is one card: talking while any of its rounds runs or waits in line, then waiting for Yan.
+      const talk = e.consensus ? view.deliberations[e.taskId]?.state ?? null : null
+      const talking = Boolean(e.consensus) && ((view.task && active(view.task) && view.task.consensus?.root === e.taskId) || view.queue.some(entry => entry.request.consensus?.root === e.taskId))
+      const state = e.consensus && (talking || talk) ? (talking ? 'running' : ['agreed', 'adopted', 'stalled'].includes(talk) ? 'waiting' : talk === 'dropped' ? 'stopped' : 'done')
+        : current && ['ready', 'running'].includes(current.state) ? 'running' : current && active(current) ? 'waiting'
         : !ended || ended.kind === 'abort' ? 'stopped' : redone ? 'done' : verdict?.state === 'failed' ? 'failed'
         : verdict?.state === 'checking' || verdict?.state === 'unclear' || (changed > 0 && view.verify !== 'off' && verdict?.state !== 'passed') ? 'verify' : 'done'
       const fixed = e.fixes ? view.events.find(x => x.kind === 'original' && x.taskId === e.fixes) : null
       tasks.push({ id: e.taskId, ref: e.event_id, seq: e.seq, at: e.at ?? null, text: fixed ? '按验收意见修改 #' + fixed.seq + '：' + fixed.text.slice(0, 120) : e.text.slice(0, 160), scope: e.scope ?? 'relay',
         seats: e.scope === 'single' ? [e.seat] : e.members ?? e.order ?? seats, authors: [...new Set(replies.map(x => x.seat))], state, changed, replies: replies.length,
-        verdict, ...(e.plan === true ? { plan: true } : {}), ...(e.fixes ? { fixes: e.fixes } : {}), ...(redo ? { redo: { seq: redo.seq, passed: redone } } : {}),
+        verdict, ...(e.plan === true ? { plan: true } : {}), ...(e.fixes ? { fixes: e.fixes } : {}), ...(e.consensus ? { consensus: talking ? 'talking' : talk ?? 'talking' } : {}), ...(redo ? { redo: { seq: redo.seq, passed: redone } } : {}),
         ...(view.worktrees[e.taskId]?.state === 'created' ? { worktree: true } : {}), ...(current && !['ready', 'running'].includes(current.state) ? { reason: current.reason ?? '' } : {}) })
     }
     return { tasks, queue: view.queue.map(entry => ({ id: entry.id, type: entry.request.type, seat: entry.request.seat ?? null,
@@ -823,7 +854,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
     const task = view.task
     return { revision: view.events.length, busy: Boolean(task && ['ready', 'running'].includes(task.state)) || Boolean(routing),
       task: task && active(task) ? { id: task.id, state: task.state, scope: task.scope ?? 'relay', seat: task.seat ?? null } : null,
-      queue: view.queue.length, approvals: approvals.size, plan: Boolean(pendingPlan()),
+      queue: view.queue.length, approvals: approvals.size, plan: Boolean(pendingPlan() || pendingConsensus()),
       worktrees: Object.values(view.worktrees).filter(tree => tree.state === 'created' && !(active(task) && task.id === tree.task)).length,
       schedules: view.schedules.filter(item => item.enabled).length, triggers: view.triggers.filter(item => item.enabled).length,
       // For the activity file: who is replying here right now, the last task that ended, and each seat's totals.
@@ -1036,16 +1067,18 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
     const textOnly = Boolean(member) || (view.task.scope === 'round' && view.task.chat === true) || view.task.plan === true
     // A seat checking another seat's work reads; it does not change what it is checking.
     const verifying = Boolean(view.task.verifies)
+    // So does a seat that is talking a plan through: nothing is done until the plan is settled and Yan approves it.
+    const deliberating = view.task.scope === 'round' && Boolean(view.task.consensus)
     const accessFor = () => {
       if (textOnly) return { level: 'text', ...(view.web[seat] === true ? { web: true } : {}) }
       const own = accessOf(seat)
-      return verifying && ['write', 'ask'].includes(own.level) ? { ...own, level: 'read' } : own
+      return (verifying || deliberating) && ['write', 'ask'].includes(own.level) ? { ...own, level: 'read' } : own
     }
     // With worktree isolation, the first seat that may write in this task gets the task its own worktree.
-    if (!textOnly && !verifying && view.isolation === 'worktree' && ['write', 'ask'].includes(view.access[seat]) && !view.worktrees[taskId]) await isolate(taskId)
+    if (!textOnly && !verifying && !deliberating && view.isolation === 'worktree' && ['write', 'ask'].includes(view.access[seat]) && !view.worktrees[taskId]) await isolate(taskId)
     signal.throwIfAborted()
     // The seat chosen to predict Yan's next message is told so when it is started (its client needs it at start-up).
-    const predicts = view.suggest === seat && !verifying && view.task.plan !== true
+    const predicts = view.suggest === seat && !verifying && !deliberating && view.task.plan !== true
     const access = { ...accessFor(), ...(predicts ? { suggest: true } : {}) }
     if (access.workspace === defaultWorkspace) mkdirSync(defaultWorkspace, { recursive: true, mode: 0o700 })
     const resumeSessionId = memory?.sessionId ?? null
@@ -1057,6 +1090,10 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       ...(member ? { seat, opId: null } : {}) })
     if (!selection && !(mode === 'local' && view.task.scope === 'single' && provider?.probeWithoutSelection)) {
       stop('请为本席位手动选择型号和推理档位。','selection_required'); return
+    }
+    // Everyone else already agrees with the plan in force: its author has nothing left to answer.
+    if (deliberating && deliberation(view.task.consensus.root)?.agreed) {
+      commit({ kind:'skipped', settled:true, text:'不用再发言：其余席位都已同意当前方案。' }); return
     }
     // A user-directed task can open the selected native client. UI polling calls only inspect().
     const report = await cancellable(() => check(provider,seat,selection,resumeSessionId,access),signal)
@@ -1082,7 +1119,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       // It owns its checked native process: inspect() and browser input cannot grant it.
       const authorize = report.authorize ?? provider.authorize.bind(provider)
       const permit = await cancellable(() => authorize({ taskId, opId, selection: structuredClone(selection),
-        text:original.text,scope:view.task.scope ?? 'relay',allowCredits,resumeSessionId,access,signal }),signal)
+        text:original.text,scope:deliberating ? 'consensus' : view.task.scope ?? 'relay',allowCredits,resumeSessionId,access,signal }),signal)
       signal.throwIfAborted()
       if (permit?.state === 'blocked') { stop(permit.reason || '当前原生会话无法派发。',permit.code); return }
       if (permit?.provider === seat && permit.taskId === taskId && permit.opId === opId &&
@@ -1104,7 +1141,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       stop('预检期间选择或额度设置已变更，请核对后继续。'); return
     }
     // In a round, the earlier seats' replies are what this seat should see; seats that passed said nothing.
-    const handoffs = member ? [] : reviewing ? reviewMaterial(view.task) : events.filter(event => event.kind === 'artifact' && !event.passed).map(event => ({
+    const handoffs = member ? [] : reviewing ? reviewMaterial(view.task) : deliberating ? consensusMaterial(view.task) : events.filter(event => event.kind === 'artifact' && !event.passed).map(event => ({
       seat:event.seat, opId:event.opId, nativeSessionId:event.nativeSessionId, text:event.text, eventId:event.event_id,
     }))
     const inputs = [original.event_id, ...handoffs.map(h => h.eventId)]
@@ -1148,10 +1185,11 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       result = await cancellable(() => execute({ taskId, opId, text:original.text, handoffs, selection: structuredClone(selection),
         ...(files_.length ? { attachments: files_ } : {}), ...(view.task.plan ? { plan: true } : {}),
         ...(revisedFrom ? { revised: { text: revisedFrom.text } } : {}),
-        scope:view.task.scope ?? 'relay', ...(context ? {context} : {}), access,
+        scope:deliberating ? 'consensus' : view.task.scope ?? 'relay', ...(context ? {context} : {}), access,
         roles: view.task.scope ? undefined : { order: view.task.order ?? seats, parts: { ...view.roles.parts, ...(view.task.parts ?? {}) } },
-        review: reviewing ? { stage: view.task.stage, chair: view.task.chair, count: view.task.members.length } : undefined,
-        mentions: view.mentions && ['single','round'].includes(view.task.scope) && (view.task.hop ?? 0) < mentionLimit,
+        review: reviewing ? { stage: view.task.stage, chair: view.task.chair, count: view.task.members.length }
+          : deliberating ? { stage: 'consensus', round: view.task.consensus.round, max: view.task.consensus.max, count: view.task.members.length } : undefined,
+        mentions: view.mentions && !deliberating && ['single','round'].includes(view.task.scope) && (view.task.hop ?? 0) < mentionLimit,
         ...(view.task.mentionedBy ? {askedBy:view.task.mentionedBy.seat} : {}), onText, onProgress, signal: own.signal,
         ...(predicts ? { onSuggestion: text => {
           // Kept only while this is still the latest thing in the room.
@@ -1268,6 +1306,70 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
           refs:[receiptId], handoff_refs:[artifactId], ...(notTask ? {early:true} : {}) })
     done()
     if (!passed) remember(notesIn(replyText), seat, artifactId)
+  }
+
+  // Where a deliberation stands, read from its rounds: the plan in force (the latest one put forward), what was
+  // said after it, and who still has to agree. A seat that could never take part is left out.
+  function deliberation(root) {
+    const rounds = view.events.filter(e => e.kind === 'original' && e.consensus?.root === root)
+    if (!rounds.length) return null
+    const ids = new Set(rounds.map(e => e.taskId))
+    const roundOf = new Map(rounds.map(e => [e.taskId, e.consensus.round]))
+    const members = rounds[0].members
+    const said = view.events.filter(e => e.kind === 'artifact' && ids.has(e.taskId) && !e.passed)
+    let plan = null
+    for (const e of said) { const text = planIn(e.text); if (text) plan = { event: e, text, round: roundOf.get(e.taskId) } }
+    const after = plan ? said.filter(e => e.seq > plan.event.seq) : []
+    // After Yan sends the seats back to talk (with or without a remark), what they said before no longer counts as agreement.
+    const reopened = view.events.findLast(e => e.kind === 'consensus' && e.ref === root && e.state === 'reopened')?.seq ?? 0
+    const stance = new Map()
+    for (const e of after) if (e.seq > reopened) stance.set(e.seat, stanceIn(e.text) ?? 'change')
+    const spoke = new Set(said.map(e => e.seat))
+    const leftOut = seat => !spoke.has(seat) && view.events.some(e => e.kind === 'skipped' && ids.has(e.taskId) && e.seat === seat && !e.settled)
+    const needed = members.filter(seat => seat !== plan?.event.seat && !leftOut(seat))
+    const agreeing = needed.filter(seat => stance.get(seat) === 'agree')
+    return { root, first: rounds[0], last: rounds.at(-1), members, said, plan, after, needed, agreeing, objecting: needed.filter(seat => stance.has(seat) && stance.get(seat) !== 'agree'),
+      agreed: Boolean(plan) && needed.length > 0 && agreeing.length === needed.length, round: rounds.at(-1).consensus.round, max: rounds.at(-1).consensus.max }
+  }
+  // What a member is shown: the plan in force, then what was said about it since.
+  function consensusMaterial(task) {
+    const state = deliberation(task.consensus.root)
+    const item = (e, part, text) => ({ seat: e.seat, opId: e.opId, nativeSessionId: e.nativeSessionId, text: text.length > 6000 ? text.slice(0, 6000) + '\n…（已截断）' : text, eventId: e.event_id, part })
+    if (!state) return []
+    if (!state.plan) return state.said.map(e => item(e, 'said', e.text))
+    return [item(state.plan.event, 'plan', state.plan.text), ...state.after.map(e => item(e, 'said', e.text))]
+  }
+  // A finished round: settled, or the next round, or (after the last allowed round) stop and let Yan decide.
+  function followConsensus() {
+    const task = view.task
+    if (!task.consensus || task.consensusFollowed) return
+    task.consensusFollowed = true
+    const root = task.consensus.root
+    const state = deliberation(root)
+    const record = (kind, text) => commit({ kind:'consensus', taskId:null, seat:null, opId:null, ref:root, state:kind, text })
+    if (state.agreed) {
+      record('agreed', '商议 ' + state.round + ' 轮后定稿：' + nameOf(state.plan.event.seat) + ' 执笔，' + state.agreeing.map(nameOf).join('、') + ' 同意。等你批准后执行。')
+      return
+    }
+    if (!state.said.length) { record('stalled', '这次商议没有席位能发言，已停下。'); return }
+    if (state.round >= state.max) {
+      record('stalled', '商议了 ' + state.round + ' 轮还没有一致' + (state.objecting.length ? '（' + state.objecting.map(nameOf).join('、') + ' 还有不同意见）' : '') + '，停下等你决定。')
+      return
+    }
+    commit({ kind:'queued', taskId:null, seat:null, opId:null, front:true, hop:task.hop ?? 0, text:'商议：第 ' + (state.round + 1) + ' 轮',
+      request:{ type:'round', members:task.members, text:state.last.text, consensus:{ root, round:state.round + 1, max:state.max },
+        ...(state.first.attachments?.length ? { attachments:state.first.attachments } : {}) } })
+  }
+  // The latest deliberation that waits for Yan: a settled or adopted plan to approve, or one that is stuck.
+  function pendingConsensus() {
+    const latest = Object.entries(view.deliberations).sort((a, b) => a[1].seq - b[1].seq).at(-1)
+    if (!latest || !['agreed', 'adopted', 'stalled'].includes(latest[1].state)) return null
+    const state = deliberation(latest[0])
+    if (!state) return null
+    const executor = seats.find(seat => ['write', 'ask'].includes(view.access[seat]) && view.selections[seat]) ?? ''
+    return { ref: state.root, state: latest[1].state, seq: state.first.seq, text: state.first.text.slice(0, 400), rounds: state.round, max: state.max, members: state.members,
+      plan: state.plan ? { seat: state.plan.event.seat, seq: state.plan.event.seq, round: state.plan.round, text: state.plan.text } : null,
+      agreeing: state.agreeing, objecting: state.objecting, executor, limit: consensusLimit }
   }
 
   // Checking by another seat. The checker is never a seat that changed files in the task (or, when nothing was
@@ -1533,14 +1635,14 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       if (e.kind === 'message') { head = 'Yan'; body = e.text }
       else if (e.kind === 'original' && !e.fromMessage) {
         const to = e.mentionedBy ? who(e.mentionedBy.seat) + ' → @' + who(e.seat)
-          : 'Yan → ' + (e.scope === 'single' ? '@' + who(e.seat) : e.scope === 'round' ? '群聊' : e.scope === 'review' ? '评审（' + reviewStages[e.stage] + '）'
+          : 'Yan → ' + (e.scope === 'single' ? '@' + who(e.seat) : e.consensus ? '商议（第 ' + e.consensus.round + ' 轮）' : e.scope === 'round' ? '群聊' : e.scope === 'review' ? '评审（' + reviewStages[e.stage] + '）'
             : '接力（' + (e.order ?? seats).map(who).join(' → ') + '）')
         if (e.fromQueue || e.verifies || (e.scope === 'review' && e.stage !== 'answer')) { out.push('*' + to + (e.verifies ? '：验收另一席完成的工作' : '') + '*（' + when(e.at) + '）', ''); count++; continue }
         head = to; body = e.text
       } else if (e.kind === 'artifact' && !e.passed) {
         head = who(e.seat) + '（' + e.selection.model + ' · ' + e.selection.effort + '）'
         body = e.text + (e.activity?.length ? '\n\n动手记录：\n' + e.activity.map(line => '- ' + line).join('\n') : '')
-      } else if (['routed', 'memory', 'blocked', 'interrupted', 'notice', 'undone', 'approval_result', 'steered', 'handover', 'verified', 'triggered', 'scheduled'].includes(e.kind)) {
+      } else if (['routed', 'memory', 'blocked', 'interrupted', 'notice', 'undone', 'approval_result', 'steered', 'handover', 'verified', 'triggered', 'scheduled', 'consensus'].includes(e.kind)) {
         out.push(quote(e.text), ''); count++; continue
       } else continue
       out.push('**' + head + '**（' + when(e.at) + '）', '', body, '')
@@ -1560,7 +1662,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
         while (!closing && !fault && !signal.aborted && view.task?.state === 'ready') await step(signal)
         if (closing || fault || signal.aborted) break
         // A finished task may hand work on: seat-to-seat mentions first, then whatever was queued.
-        if (view.task?.state === 'completed') { followMentions(); followReview(); followVerify(); await autoVerify() }
+        if (view.task?.state === 'completed') { followMentions(); followReview(); followConsensus(); followVerify(); await autoVerify() }
         if (!startNext()) break
       }
     })().catch(() => {
@@ -1598,7 +1700,11 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
   function begin(req, { hop = 0, mentionedBy, fromQueue, fromMessage } = {}) {
     const order = req.type === 'start' ? view.roles.order : null
     const review = req.type === 'review'
-    commit({ kind:'original', opId:null, taskId:randomUUID(), text:req.text,
+    const id = randomUUID()
+    commit({ kind:'original', opId:null, taskId:id, text:req.text,
+      // The first round of a deliberation names the whole deliberation.
+      ...(req.type === 'round' && req.consensus ? { consensus:{ root:req.consensus.root ?? id, round:req.consensus.round, max:req.consensus.max } } : {}),
+      ...(req.fromConsensus ? { fromConsensus:req.fromConsensus } : {}),
       seat: req.type === 'ask' ? req.seat : req.type === 'round' || req.type === 'chat' ? req.members[0] : review ? (req.stage === 'chair' ? req.chair : req.members[0]) : order[0],
       ...(review ? { scope:'review', stage:req.stage, members:req.members, chair:req.chair,
         ...(req.reviewOf ? { reviewOf:req.reviewOf, labels:req.labels } : {}), ...(req.judgedIn ? { judgedIn:req.judgedIn } : {}) } : {}),
@@ -1617,7 +1723,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
     const next = view.queue[0]
     let req = next.request
     // A queued discussion goes to the seats that take part when it starts.
-    if (req.type === 'round' && !req.scene) {
+    if (req.type === 'round' && !req.scene && !req.consensus) {
       const members = seats.filter(seat => view.auto[seat])
       if (!members.length) {
         commit({ kind:'unqueued', taskId:null, seat:null, opId:null, queueRef:next.id, text:'没有主动参与的席位，排队的讨论已取消。' })
@@ -1630,9 +1736,18 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
   }
   function followMentions() {
     const task = view.task
-    if (!view.mentions || task.followed || !['single','round','chat'].includes(task.scope)) return
+    if (!view.mentions || task.followed || task.consensus || !['single','round','chat'].includes(task.scope)) return
     task.followed = true
     const replies = view.events.filter(e => e.taskId === task.id && e.kind === 'artifact' && !e.passed)
+    // A seat that asks everyone ("@大家 …") opens a deliberation on that line.
+    const call = replies.map(reply => ({ reply, line: /^[ \t>*-]*@(?:大家|全体|所有人)[\s:：，,]*(\S.*)$/m.exec(reply.text)?.[1]?.trim() })).find(item => item.line)
+    const everyone = seats.filter(seat => view.selections[seat])
+    if (call && everyone.length >= 2 && (task.hop ?? 0) + 1 <= mentionLimit) {
+      commit({ kind:'queued', taskId:null, seat:null, opId:null, front:true, hop:(task.hop ?? 0) + 1, mentionedBy:{ seat:call.reply.seat, eventId:call.reply.event_id },
+        request:{ type:'round', members:everyone, text:nameOf(call.reply.seat) + ' 提出要大家商议：' + call.line.slice(0, 2000), consensus:{ round:1, max:consensusRounds } },
+        text:nameOf(call.reply.seat) + ' 请大家商议' })
+      return
+    }
     const asks = []
     for (const reply of replies) {
       for (const { seat, line } of mentionsIn(reply.text, reply.seat, aliases())) {
@@ -1892,6 +2007,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
           if (!members.length) throw error('这个情景里还没有选好型号的席位。',400)
           request(scene.mode === 'chat' ? { type:'chat', text:cmd.text, members, ...extra } : { type:'round', text:cmd.text, members, scene:true, ...extra })
         } else if (scene.mode === 'relay') request({ type:'start', text:cmd.text, ...extra })
+        else if (scene.mode === 'consensus') return dispatch({ type:'consensus', text:cmd.text, revision:cmd.revision, attachments:cmd.attachments })
         else if (scene.mode === 'review') return dispatch({ type:'review', text:cmd.text, revision:cmd.revision, attachments:cmd.attachments, plan:cmd.plan })
         else return dispatch({ type:'route', text:cmd.text, revision:cmd.revision, attachments:cmd.attachments, plan:cmd.plan })
         break
@@ -2121,6 +2237,44 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
         const index = view.queue.findIndex(entry => entry.id === cmd.id)
         if (index < 0) throw error('这条请求已不在排队中。')
         if (index > 0) commit({ kind:'requeued', taskId:null, seat:null, opId:null, queueRef:cmd.id, text:'已把这条排队的请求排到最前。' })
+        break
+      }
+      case 'consensus': {
+        // Talk it through until every seat agrees with one plan; nothing is done until Yan approves the settled plan.
+        if (!textValue(cmd.text)) throw error('请输入要商议的事。',400)
+        const scene = view.scene ?? defaultScene
+        const pool = scene.mode === 'consensus' ? scene.members : seats
+        const members = seats.filter(seat => pool.includes(seat) && view.selections[seat])
+        if (members.length < 2) throw error('商议至少要两席选好了型号。',400)
+        request({ type:'round', members, text:cmd.text, consensus:{ round:1, max:consensusRounds }, ...(attached.length ? { attachments:attached } : {}) })
+        break
+      }
+      case 'consensusact': {
+        const pending = pendingConsensus()
+        if (!pending || pending.ref !== cmd.ref) throw error('这次商议已经处理过了。',404)
+        const state = deliberation(cmd.ref)
+        const note = textValue(cmd.note) ? cmd.note.trim().slice(0, 4000) : ''
+        const record = (kind, text, more = {}) => commit({ kind:'consensus', taskId:null, seat:null, opId:null, ref:cmd.ref, state:kind, text, ...more })
+        if (cmd.action === 'drop') record('dropped', '这次商议的方案先放着，不执行。')
+        else if (cmd.action === 'adopt') {
+          if (pending.state !== 'stalled' || !state.plan) throw error('现在没有可以采用的方案。')
+          record('adopted', 'Yan 决定采用 ' + nameOf(state.plan.event.seat) + ' 的最新一版方案' + (state.objecting.length ? '（' + state.objecting.map(nameOf).join('、') + ' 还有不同意见）' : '') + '。')
+        } else if (cmd.action === 'more') {
+          if (state.round >= consensusLimit) throw error('这次商议已经到了 ' + consensusLimit + ' 轮的上限。')
+          const members = state.members.filter(seat => view.selections[seat])
+          if (members.length < 2) throw error('商议至少要两席选好了型号。',400)
+          const max = Math.min(consensusLimit, state.round + 2)
+          record('reopened', note ? 'Yan 看过方案后提了意见，继续商议：' + note.slice(0, 300) : '继续商议，最多到第 ' + max + ' 轮。')
+          request({ type:'round', members, text:state.first.text.split('\n\n（Yan 看过方案之后的意见')[0] + (note ? '\n\n（Yan 看过方案之后的意见，请一并考虑：' + note + '）' : ''),
+            consensus:{ root:cmd.ref, round:state.round + 1, max } })
+        } else if (cmd.action === 'execute') {
+          if (!['agreed', 'adopted'].includes(pending.state) || !state.plan) throw error('方案还没有定稿。')
+          if (cmd.seat !== '' && !view.selections[cmd.seat]) throw error(nameOf(cmd.seat) + ' 还没有选型号。',400)
+          record('executed', 'Yan 批准了定稿的方案，交给' + (cmd.seat ? ' ' + nameOf(cmd.seat) + ' ' : '接力') + '执行。', { to:cmd.seat || 'relay' })
+          const text = 'Yan 批准了' + (pending.state === 'agreed' ? '各席商议定稿' : '商议后由 Yan 采用') + '的方案，现在按方案动手。' + (note ? '\nYan 补充：' + note : '') +
+            '\n\n【原来的请求】\n' + state.first.text + '\n\n【定稿的方案（' + nameOf(state.plan.event.seat) + ' 执笔）】\n' + state.plan.text
+          request(cmd.seat ? { type:'ask', seat:cmd.seat, text, fromConsensus:cmd.ref } : { type:'start', text, fromConsensus:cmd.ref })
+        } else throw error('不支持的操作。',400)
         break
       }
       case 'suggest': {

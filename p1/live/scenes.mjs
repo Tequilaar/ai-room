@@ -7,6 +7,7 @@ export const sceneModes = Object.freeze({
   round: '群聊 · 依次回',
   relay: '接力',
   review: '评审',
+  consensus: '商议 · 定稿后执行',
   route: '自动分派',
 })
 const plain = (value, max) => typeof value === 'string' && value.trim().length > 0 && value.length <= max && !/[\x00-\x08\x0b-\x1f\x7f]/.test(value)
@@ -19,7 +20,7 @@ export function normalizeScene(scene) {
   if (!scene || typeof scene !== 'object' || Array.isArray(scene)) return null
   const { id, key = '', name, mode, members, order, parts, personas = {}, models = null } = scene
   if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,40}$/.test(id) || !validKey(key) || !plain(name, 30) || !Object.hasOwn(sceneModes, mode)) return null
-  if (!distinctSeats(members) || members.length < (mode === 'review' ? 2 : 1)) return null
+  if (!distinctSeats(members) || members.length < (mode === 'review' || mode === 'consensus' ? 2 : 1)) return null
   if (!distinctSeats(order) || order.length < 2) return null
   if (!parts || typeof parts !== 'object' || !seats.every(seat => plain(parts[seat], 200))) return null
   if (!personas || typeof personas !== 'object' || Object.entries(personas).some(([seat, text]) => !seats.includes(seat) || typeof text !== 'string' || text.length > 1000)) return null
@@ -33,6 +34,10 @@ export function normalizeScene(scene) {
   }
 }
 
+// Talking a plan through until every seat agrees with it; Yan approves the settled plan before anything is done.
+export const consensusScene = { id: 'consensus', key: 's', name: '商议 · 定稿后执行', mode: 'consensus', members: seats, order: ['neon', 'claude', 'codex'],
+  parts: { neon: '一起商议', claude: '一起商议', codex: '一起商议' }, personas: {}, models: null }
+
 // The scenes a new state folder starts with: two ways of chatting, the six hand-off presets, a review and the router.
 export function builtinScenes(rolePresets) {
   const relays = Object.entries(rolePresets).map(([id, preset], i) => ({
@@ -43,6 +48,7 @@ export function builtinScenes(rolePresets) {
     { id: 'chat-turns', key: '2', name: '群聊 · 依次回', mode: 'round', members: seats, order: seats, parts: chatParts, personas: {}, models: null },
     ...relays,
     { id: 'review', key: '9', name: '评审', mode: 'review', members: seats, order: ['neon', 'claude', 'codex'], parts: chatParts, personas: {}, models: null },
+    consensusScene,
     { id: 'route', key: '0', name: '自动分派', mode: 'route', members: seats, order: ['neon', 'claude', 'codex'], parts: rolePresets['plan-build-review'].parts, personas: {}, models: null },
   ].map(normalizeScene)
 }

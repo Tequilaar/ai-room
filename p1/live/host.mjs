@@ -98,10 +98,10 @@ const commands = {
   web: ['type','revision','seat','enabled'], autoresume: ['type','revision','enabled'], queuefront: ['type','revision','id'],
   verifymode: ['type','revision','mode'], verify: ['type','revision','task','seat'], fixfrom: ['type','revision','task'],
   triggersave: ['type','revision','trigger'], triggerdelete: ['type','revision','id'], triggerrun: ['type','revision','id'],
-  suggest: ['type','revision','seat'],
+  suggest: ['type','revision','seat'], consensus: ['type','revision','text'], consensusact: ['type','revision','ref','action','seat','note'],
 }
 // Fields a command may carry or leave out: files attached to what Yan sends, and asking for a plan first.
-const optional = { say: ['attachments','plan'], ask: ['attachments','plan'], start: ['attachments','plan'], note: ['attachments'], review: ['attachments','plan'], route: ['attachments','plan'], revise: ['attachments'] }
+const optional = { consensus: ['attachments'], say: ['attachments','plan'], ask: ['attachments','plan'], start: ['attachments','plan'], note: ['attachments'], review: ['attachments','plan'], route: ['attachments','plan'], revise: ['attachments'] }
 const shortText = (value, max) => typeof value === 'string' && value.length <= max && !/[\x00-\x1f\x7f]/.test(value)
 export function checkCommand(cmd) {
   if (!cmd || Array.isArray(cmd) || !Object.hasOwn(commands, cmd.type) || !Number.isSafeInteger(cmd.revision) || cmd.revision < 0) return false
@@ -111,10 +111,11 @@ export function checkCommand(cmd) {
   if (keys.length !== allowed.length || !allowed.every(k=>Object.hasOwn(cmd,k))) return false
   if (Object.hasOwn(cmd,'attachments') && (!Array.isArray(cmd.attachments) || cmd.attachments.length > 10 || !cmd.attachments.every(validAttachment))) return false
   if (Object.hasOwn(cmd,'plan') && typeof cmd.plan !== 'boolean') return false
-  if (allowed.includes('seat') && !['neon','claude','codex'].includes(cmd.seat) && !(['chair', 'verify', 'suggest'].includes(cmd.type) && cmd.seat === '')) return false
+  if (allowed.includes('seat') && !['neon','claude','codex'].includes(cmd.seat) && !(['chair', 'verify', 'suggest', 'consensusact'].includes(cmd.type) && cmd.seat === '')) return false
   if (cmd.type === 'credits') return typeof cmd.allow === 'boolean'
   if (cmd.type === 'auto' || cmd.type === 'web' || cmd.type === 'autoresume') return typeof cmd.enabled === 'boolean'
   if (cmd.type === 'verifymode') return ['off','auto','strict'].includes(cmd.mode)
+  if (cmd.type === 'consensusact') return shortText(cmd.ref, 64) && cmd.ref.length > 0 && ['execute','more','adopt','drop'].includes(cmd.action) && typeof cmd.note === 'string' && cmd.note.length <= 4000
   if (cmd.type === 'verify' || cmd.type === 'fixfrom') return shortText(cmd.task, 64) && cmd.task.length > 0
   if (cmd.type === 'triggersave') return Boolean(cmd.trigger) && typeof cmd.trigger === 'object' && !Array.isArray(cmd.trigger)
   if (['triggerdelete', 'triggerrun'].includes(cmd.type)) return typeof cmd.id === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(cmd.id)

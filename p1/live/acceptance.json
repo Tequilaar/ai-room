@@ -1,9 +1,9 @@
 {
- "verified": "2026-12-02T15:50:00+01:00",
+ "verified": "2026-12-02T16:55:00+01:00",
  "runtime": "v24.20.0",
  "offline_tests": {
-  "tests": 167,
-  "pass": 167,
+  "tests": 174,
+  "pass": 174,
   "fail": 0,
   "by_suite": [
    {
@@ -65,6 +65,10 @@
    {
     "suite": "p1/live/polish.test.mjs",
     "note": "see command"
+   },
+   {
+    "suite": "p1/live/consensus.test.mjs",
+    "note": "see command"
    }
   ],
   "command": "node --test p1/live/*.test.mjs p1/live/providers/*.test.mjs p1/live/providers/*/*.test.mjs p1/live/wire-test/*.test.mjs p1/live/web/*.test.mjs",
@@ -86,16 +90,17 @@
    "approve",
    "review",
    "desk",
-   "board"
+   "board",
+   "consensus"
   ],
   "scope": "Real Chrome with a temporary profile; production room with sending switched off, plus the in-memory seat stand-ins."
  },
  "real_provider_messages": {
   "through_the_room": {
-   "claude": 28,
-   "codex": 24,
-   "neon": 29,
-   "total": 81,
+   "claude": 30,
+   "codex": 25,
+   "neon": 30,
+   "total": 85,
    "ledger": "p1/live/state/room.sqlite, room 测试记录 (not in git)",
    "note": "Claude includes two routing calls and one room-summary call on claude-haiku-5-5 (low). Two prediction calls (one Codex prediction-mode fork turn, one Claude prompt suggestion) are not counted as messages."
   },
@@ -351,6 +356,11 @@
    "what": "airoom:// link",
    "ledger": "-",
    "result": "with the built app open (sending off), airoom://room/first?show=board switched the window to the test room and a second link switched back; after quitting, the activity file showed process null and closedAt"
+  },
+  {
+   "what": "Talking a plan through until every seat agrees, then doing it after approval",
+   "ledger": "#509-#530",
+   "result": "Neon proposed, Claude and Codex agreed with reasons, settled in one round and the room waited; after approval Claude carried the plan out and the file held the agreed third line"
   }
  ],
  "evidence": "p1/live/real-evidence.json",
@@ -362,6 +372,8 @@
   "Neon cannot be interrupted while it writes: added words arrive before its next model call or when the reply is about to end.",
   "Pull-request triggers were tested with a stand-in for gh only; the webhook trigger was called over real local HTTP in the browser check.",
   "Neon's per-reply share of the plan windows is the difference of two readings; use of the same Google account elsewhere in between is counted in.",
+  "A deliberation that takes several rounds, stalls, or is sent back with a remark was tested with stand-ins only; the one real run settled in a single round.",
+  "Mobile remote access is a written plan only (docs/MOBILE-REMOTE-PLAN.md).",
   "Options for each item are in docs/OPEN-ISSUES.md."
  ]
 }

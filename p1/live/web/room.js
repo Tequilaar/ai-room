@@ -33,12 +33,12 @@ const kinds = {
   approval: '请求批准', approval_result: '批准结果', steered: '中途补充', handover: '额度转交', substituted: '换人接替', fallback: '转交设置', chair: '评审主席',
   folders: '文件夹', reverted: '撤销单个文件', revised: '改写', context: '上下文设置', summary: '房间摘要', schedules: '定时任务', scheduled: '定时发出',
   isolation: '改动隔离', worktree: 'worktree', preview: '预览设置', plan_dropped: '计划搁置',
-  suggestmode: '预测设置', web: '联网设置', autoresume: '排队设置', triggers: '事件触发', triggered: '事件触发', verifymode: '验收设置', verified: '验收', requeued: '排队'
+  consensus: '商议', suggestmode: '预测设置', web: '联网设置', autoresume: '排队设置', triggers: '事件触发', triggered: '事件触发', verifymode: '验收设置', verified: '验收', requeued: '排队'
 }
 // Conversation records get a full body; the room's own bookkeeping is one line each.
 const talk = new Set(['original', 'message', 'artifact', 'queued'])
 const alerts = new Set(['blocked', 'interrupted', 'notice', 'routed', 'recovered', 'memory', 'exported', 'undone', 'approval', 'approval_result', 'steered', 'handover', 'substituted',
-  'reverted', 'revised', 'summary', 'scheduled', 'worktree', 'plan_dropped', 'verified', 'triggered'])
+  'reverted', 'revised', 'summary', 'scheduled', 'worktree', 'plan_dropped', 'verified', 'triggered', 'consensus'])
 const forcing = new Set()
 const tabs = ['seats', 'roles', 'room', 'files', 'tools', 'detail']
 const tabListeners = []
@@ -79,7 +79,7 @@ let lastBusyAt = 0
 // The prediction Yan set aside (by its time), so it does not come back on the next refresh.
 let droppedSuggestion = null
 let editing = null
-const sceneModes = { chat: '群聊 · 同时回', round: '群聊 · 依次回', relay: '接力', review: '评审', route: '自动分派' }
+const sceneModes = { chat: '群聊 · 同时回', round: '群聊 · 依次回', relay: '接力', review: '评审', consensus: '商议 · 定稿后执行', route: '自动分派' }
 let routerDirty = false
 let inspectedSeq = null
 let busy = false
@@ -415,6 +415,8 @@ function updateButtons() {
     const scene = snapshot?.scene
     const what = scene ? scene.name : '群聊'
     byId('start').textContent = working ? '排队：' + what : halted ? '发送 · ' + what + '（取代当前任务）' : '发送 · ' + what
+  } else if (recipient === 'consensus') {
+    byId('start').textContent = working ? '排队：开始商议' : halted ? '开始商议（取代当前任务）' : '开始商议'
   } else if (recipient === 'review') {
     byId('start').textContent = working ? '排队：开始评审' : halted ? '开始评审（取代当前任务）' : '开始评审'
   } else if (recipient === 'route') {
@@ -425,7 +427,7 @@ function updateButtons() {
     byId('start').textContent = working ? '排队：' + target : halted && !(task.state === 'blocked' && !task.opId && single && recipient !== task.seat)
       ? target + '（取代当前任务）' : target
   }
-  byId('start').disabled = locked || blank || (!single && !['scene', 'relay', 'route', 'review'].includes(recipient)) ||
+  byId('start').disabled = locked || blank || (!single && !['scene', 'relay', 'route', 'review', 'consensus'].includes(recipient)) ||
     ((recipient === 'route' || (recipient === 'scene' && snapshot?.scene?.mode === 'route')) && routing)
   byId('review-chair').disabled = locked
   for (const field of byId('scene-form').elements) field.disabled = locked
@@ -805,6 +807,40 @@ function showPlan(data) {
   if (plan) byId('plan-title').textContent = '#' + plan.seq + ' 的计划已写好（' + plan.plans.map(item => nameOf(item.seat)).join('、') + '）。批准后按计划动手。'
   for (const id of ['plan-approve', 'plan-drop', 'plan-revise']) byId(id).disabled = busy || needRefresh
 }
+// A deliberation that waits for Yan: a settled (or adopted) plan to approve, or one the seats could not agree on.
+function showConsensus(data) {
+  const item = data.pendingConsensus
+  byId('consensus-card').hidden = !item
+  if (!item) return
+  const settled = item.state !== 'stalled'
+  const author = item.plan ? nameOf(item.plan.seat) : ''
+  byId('consensus-title').textContent = item.state === 'agreed'
+    ? '#' + item.seq + ' 商议 ' + item.rounds + ' 轮后定稿：' + author + ' 执笔，' + item.agreeing.map(nameOf).join('、') + ' 同意。批准后才会动手。'
+    : item.state === 'adopted' ? '#' + item.seq + ' 的方案由你采用（' + author + ' 的最新一版）。批准后才会动手。'
+    : '#' + item.seq + ' 商议了 ' + item.rounds + ' 轮还没有一致' + (item.objecting.length ? '：' + item.objecting.map(nameOf).join('、') + ' 还有不同意见' : '') + '。'
+  byId('consensus-plan-box').hidden = !item.plan
+  if (item.plan && byId('consensus-plan').dataset.seq !== String(item.plan.seq)) {
+    byId('consensus-plan').dataset.seq = String(item.plan.seq)
+    byId('consensus-plan').replaceChildren(renderMarkdown(document, item.plan.text))
+    byId('consensus-plan-head').textContent = '看方案（' + author + '，#' + item.plan.seq + '）'
+    byId('consensus-seat').value = item.executor ?? ''
+  }
+  for (const option of byId('consensus-seat').options) if (option.value) option.textContent = nameOf(option.value)
+  byId('consensus-seat-label').hidden = byId('consensus-go').hidden = !settled
+  byId('consensus-adopt').hidden = settled || !item.plan
+  byId('consensus-more').textContent = settled ? '提意见再商议' : '再商议 2 轮'
+  byId('consensus-more').hidden = item.rounds >= item.limit
+  byId('consensus-drop').textContent = settled ? '先不执行' : '放弃'
+  for (const id of ['consensus-go', 'consensus-more', 'consensus-adopt', 'consensus-drop', 'consensus-seat']) byId(id).disabled = busy || needRefresh
+}
+function consensusAct(action) {
+  const item = snapshot?.pendingConsensus
+  if (!item) return
+  const note = byId('consensus-note').value.trim()
+  if (action === 'more' && item.state !== 'stalled' && !note) { notify('写一句你的意见，它们会带着这条意见再商议。'); byId('consensus-note').focus(); return }
+  mutate({ type: 'consensusact', ref: item.ref, action, seat: action === 'execute' ? byId('consensus-seat').value : '', note: ['execute', 'more'].includes(action) ? note : '' },
+    () => { byId('consensus-note').value = '' }, false, message => { notify(message); return true })
+}
 // Task worktrees waiting for Yan: merge into the current branch, keep the branch, or drop it.
 function showWorktrees(data) {
   const box = byId('worktrees')
@@ -827,6 +863,9 @@ function renderEvents(events) {
   const last = events.at(-1)
   const latestOwn = events.findLast(ownMessage)
   const revisedTasks = new Set(events.filter(e => e.kind === 'original' && snapshot?.revised?.includes(e.event_id)).map(e => e.taskId))
+  // Rounds of a deliberation: their replies are labelled by what they do (put a plan forward, agree, object).
+  const consensusTasks = new Set(events.filter(e => e.kind === 'original' && e.consensus).map(e => e.taskId))
+  const hasPlan = text => /^[\s>*#]*【方案】\s*\**\s*$/m.test(text ?? '')
   if (!events.some(event => event.seq === inspectedSeq)) inspectedSeq = last?.seq ?? null
   const rows = document.createDocumentFragment()
   for (const event of events) {
@@ -842,6 +881,10 @@ function renderEvents(events) {
     action.setAttribute('aria-pressed', String(inspectedSeq === event.seq))
     const head = elt('span', 'event-head')
     const label = event.kind === 'original' && event.scope === 'review' ? '评审 · ' + reviewStages[event.stage]
+      : event.kind === 'original' && event.consensus ? '商议 · 第 ' + event.consensus.round + ' 轮（最多 ' + event.consensus.max + ' 轮）'
+      : event.kind === 'queued' && event.request?.consensus ? '排队 · 商议第 ' + event.request.consensus.round + ' 轮'
+      : event.kind === 'artifact' && consensusTasks.has(event.taskId) ? (hasPlan(event.text) ? '提出方案' : /^[\s>*#-]*\**\s*立场\s*[:：]\s*\**\s*同意/m.test(event.text) ? '同意' : '有修改意见')
+      : event.kind === 'original' && event.fromConsensus ? '按定稿的方案执行 · ' + (event.scope === 'single' ? nameOf(event.seat) : '接力')
       : event.kind === 'original' && event.verifies ? '请 ' + nameOf(event.seat) + ' 验收'
       : event.kind === 'original' && event.fixes ? '交回 ' + nameOf(event.seat) + ' 修改'
       : event.kind === 'original' && event.fromQueue ? '开始排队的请求'
@@ -981,6 +1024,7 @@ function readEditor() {
   if (mode === 'relay' && (new Set(order).size !== order.length || order.length < 2)) return '接力顺序需要 2 到 3 个不同的席位。'
   if ((mode === 'chat' || mode === 'round') && !members.length) return '至少选一个参与的席位。'
   if (mode === 'review' && members.length < 2) return '评审至少要两个席位。'
+  if (mode === 'consensus' && members.length < 2) return '商议至少要两个席位。'
   return { id: editing ?? '', key, name: byId('scene-name').value.trim(), mode,
     members: mode === 'relay' ? order : mode === 'route' ? seats : members, order: order.length >= 2 ? order : seats, parts, personas,
     models: Object.keys(models).length ? models : null }
@@ -1102,6 +1146,7 @@ function apply(data, force = false) {
   showQueue(data)
   showMemory(data)
   showPlan(data)
+  showConsensus(data)
   showWorktrees(data)
   desk?.render(data)
   board?.render(data)
@@ -1235,6 +1280,10 @@ desk = initDesk({ byId, elt, option, button, mutate, request, notify, nameOf, st
 board = initBoard({ byId, elt, option, button, mutate, notify, nameOf, store, get snapshot() { return snapshot }, locked: () => !snapshot || busy || needRefresh, reveal })
 byId('refresh').addEventListener('click', () => refresh(true))
 byId('task-text').addEventListener('input', () => { updateButtons(); showSuggestion() })
+byId('consensus-go').addEventListener('click', () => consensusAct('execute'))
+byId('consensus-more').addEventListener('click', () => consensusAct('more'))
+byId('consensus-adopt').addEventListener('click', () => consensusAct('adopt'))
+byId('consensus-drop').addEventListener('click', () => consensusAct('drop'))
 byId('suggestion-text').addEventListener('click', takeSuggestion)
 byId('suggestion-drop').addEventListener('click', () => { droppedSuggestion = snapshot?.suggestion?.at ?? null; showSuggestion() })
 byId('recipient').addEventListener('change', () => {
@@ -1422,7 +1471,7 @@ function postText(type) {
   const original = draft.value
   if (byId(type).disabled) return
   const recipient = byId('recipient').value
-  if (type === 'start' && !['scene', 'relay', 'route', 'review', ...seats].includes(recipient)) return
+  if (type === 'start' && !['scene', 'relay', 'route', 'review', 'consensus', ...seats].includes(recipient)) return
   const files = attached.map(item => item.id ? { id: item.id } : { folder: item.folder, path: item.path })
   const extra = { ...(files.length ? { attachments: files } : {}), ...(type === 'start' && byId('plan-toggle').checked ? { plan: true } : {}) }
   // Rewriting the latest message goes out the way the original did, whatever the recipient says now.
@@ -1430,6 +1479,7 @@ function postText(type) {
     : type === 'start' && recipient === 'scene' ? { type: 'say', text: original, ...extra }
     : type === 'start' && seats.includes(recipient) ? { type: 'ask', seat: recipient, text: original, ...extra }
     : type === 'start' && recipient === 'review' ? { type: 'review', text: original, ...extra }
+    : type === 'start' && recipient === 'consensus' ? { type: 'consensus', text: original, ...(files.length ? { attachments: files } : {}) }
     : type === 'start' && recipient === 'route' ? { type: 'route', text: original, ...extra }
     : type === 'start' ? { type, text: original, ...extra } : { type, text: original, ...(files.length ? { attachments: files } : {}) }
   mutate(command, () => {

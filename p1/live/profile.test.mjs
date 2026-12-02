@@ -16,7 +16,7 @@ test('shared settings: names, scenes with one-character keys, model sets and pic
   t.after(() => rm(directory, { recursive: true, force: true }))
   let profile = openProfile(directory, rolePresets)
   const view = profile.view()
-  assert.deepEqual(view.scenes.map(scene => scene.key), ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'])
+  assert.deepEqual(view.scenes.map(scene => scene.key), ['1', '2', '3', '4', '5', '6', '7', '8', '9', 's', '0'])
   assert.deepEqual(view.scenes.slice(0, 2).map(scene => scene.mode), ['chat', 'round'])
   profile.rename('codex', '白龙')
   assert.throws(() => profile.rename('claude', '白龙'), /已经被别的席位用了/)
@@ -72,4 +72,24 @@ test('the page can apply a stored scene by id, rename a seat and upload a pictur
   state = JSON.parse((await handle({ method: 'GET', path: '/api/room', host: '127.0.0.1:9', authorization: 'Bearer token' })).body)
   assert.equal(state.events.findLast(e => e.kind === 'original').seat, 'codex')
   assert.equal(fixture.trace.at(-1).seat, 'codex')
+})
+
+test('a built-in scene added later is offered once to a folder set up before it, and stays deleted if Yan deletes it', async t => {
+  const { mkdtemp, rm, readFile, writeFile } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const directory = await mkdtemp(join(tmpdir(), 'airoom-profile-seed-'))
+  t.after(() => rm(directory, { force: true, recursive: true }))
+  let profile = openProfile(directory, rolePresets)
+  profile.rename('codex', '白龙')
+  // As a folder from before the consensus scene existed: saved without it, and without the record of what was offered.
+  const saved = JSON.parse(await readFile(join(directory, 'profile.json'), 'utf8'))
+  delete saved.seeded
+  saved.scenes = saved.scenes.filter(scene => scene.id !== 'consensus')
+  await writeFile(join(directory, 'profile.json'), JSON.stringify(saved))
+  profile = openProfile(directory, rolePresets)
+  assert.deepEqual(profile.view().scenes.filter(scene => scene.mode === 'consensus').map(scene => [scene.id, scene.key]), [['consensus', 's']])
+  profile.deleteScene('consensus')
+  profile = openProfile(directory, rolePresets)
+  assert.equal(profile.view().scenes.some(scene => scene.id === 'consensus'), false)
 })

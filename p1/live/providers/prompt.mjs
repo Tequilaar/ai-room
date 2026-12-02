@@ -37,7 +37,8 @@ export function accessNote(access) {
     ? '你可以读取' + where + ' 里的文件（只读），不要读取这些文件夹以外的文件，也不要修改任何文件。' + (access.web === true ? webOnly : '')
     : '你可以读取和修改' + where + ' 里的文件。不要读取或改动这些文件夹以外的任何文件，' + net + '完成后简要说明你改了哪些文件。'
 }
-export const mentionNote = '如果需要别的席位接手，可以在单独一行的开头写 @基米氖、@Claude 或 @Codex，后面写清楚请对方做什么，房间会把这一行转给对方。不需要时不要点名，也不要点名自己。'
+export const mentionNote = '如果需要别的席位接手，可以在单独一行的开头写 @基米氖、@Claude 或 @Codex，后面写清楚请对方做什么，房间会把这一行转给对方。不需要时不要点名，也不要点名自己。' +
+  '遇到需要大家一起商定方案的事，可以在单独一行的开头写 @大家，后面写清楚要商议什么，房间会让各席商议到定稿，再交给 Yan 批准。'
 
 export const memoryNote = '有值得整个房间长期记住的决定、约定或规则时，可以在单独一行写“记住：”加一句话，房间会记下来。'
 // The room's long-lived notes. A new session gets all of them; a continued one only those added since its last turn.
@@ -103,6 +104,22 @@ function composeBody({ seat, scope, text, handoffs = [], context, fresh = true, 
     return [...(fresh ? [who] : []), lead, ...notes, ...(room ? [room] : []), '【问题】\n' + text,
       ...(answers.length ? ['以下是各方案：\n\n' + material(answers)] : []),
       ...(reviews.length ? ['以下是各份评审：\n\n' + material(reviews)] : [])].join('\n\n')
+  }
+  if (scope === 'consensus' && seats[seat]) {
+    // Talking a plan through: the seats speak in turn until everyone agrees with the same plan. Nothing is done yet.
+    const plan = handoffs.find(item => item.part === 'plan')
+    const said = handoffs.filter(item => item.part === 'said')
+    const lead = '这是 AI Room 里的一次“商议”（第 ' + (review?.round ?? 1) + ' 轮，最多 ' + (review?.max ?? 4) + ' 轮）：成员轮流发言，直到每个人都对同一份方案表示同意，方案才算定稿；定稿后由 Yan 批准再执行。' +
+      '现在只商议：可以读文件核对事实，不要修改文件，也不要运行会改动东西的命令。'
+    const rules = ['发言规则：',
+      '1. 还没有方案，或者你认为当前方案有必须改的地方：给出一份完整的新方案，写在单独一行的“【方案】”和单独一行的“【方案结束】”之间（要完整，大家以最新这一份为准），再用几句话说明改了什么、为什么；最后单独一行写“立场：修改”。',
+      '2. 你同意当前最新的方案、没有必须改的地方：不要重复方案，用一两句话说明理由，最后单独一行写“立场：同意”。措辞上的偏好不算必须改。',
+      '3. 就事论事，给出具体的问题和依据；不要为了附和而同意，也不要为了显得有用而反对。别人指出的问题有道理就采纳。'].join('\n')
+    return [...(fresh ? [who] : []), lead, rules, ...notes, ...(room ? [room] : []), '【要商议的事】\n' + text,
+      plan ? '【当前方案（' + nameOf(plan.seat) + ' 提出' + (plan.seat === seat ? '，也就是你' : '') + '）】\n' + plan.text +
+        (plan.seat === seat ? '\n\n（这份方案是你提出的：别人提了修改意见时，要么采纳并给出新的完整方案，要么说明为什么不改。）' : '')
+        : '现在还没有方案：请你先提出第一版完整方案。',
+      ...(said.length ? ['【这份方案提出之后的发言】\n' + said.map(item => '[' + nameOf(item.seat) + ']: ' + item.text).join('\n\n')] : [])].join('\n\n')
   }
   if (scope === 'chat' && seats[seat]) {
     // A simultaneous chat: everyone answers at once, nobody sees the others' answers.

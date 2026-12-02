@@ -113,7 +113,7 @@ async function withSurface(server, profile, body) {
             web: ['enabled','revision','seat','type'], autoresume: ['enabled','revision','type'], queuefront: ['id','revision','type'],
             verifymode: ['mode','revision','type'], verify: ['revision','seat','task','type'], fixfrom: ['revision','task','type'],
             triggersave: ['revision','trigger','type'], triggerdelete: ['id','revision','type'], triggerrun: ['id','revision','type'],
-            suggest: ['revision','seat','type']
+            suggest: ['revision','seat','type'], consensus: ['revision','text','type'], consensusact: ['action','note','ref','revision','seat','type']
           }[command.type]
           // Files attached to what Yan sends and "plan first" ride along on the sending commands.
           const optional = ['attachments','plan']
@@ -447,7 +447,7 @@ async function checkRoles(directory, profile) {
     await expect(page.locator('#recipient option[value=relay]')).toHaveText('接力 · Claude → 白龙')
     // A scene of one's own with a letter key and a persona.
     await tab(page,'roles')
-    await expect(page.locator('#scene-list li')).toHaveCount(10)
+    await expect(page.locator('#scene-list li')).toHaveCount(11)
     await page.locator('#scene-new').click()
     await page.locator('#scene-name').fill('我的群聊')
     await page.locator('#scene-key').fill('a')
@@ -455,7 +455,7 @@ async function checkRoles(directory, profile) {
     await page.locator('#scene-member-neon').uncheck()
     await page.locator('#persona-codex').fill('说话简洁。')
     await page.locator('#scene-save').click()
-    await expect(page.locator('#scene-list li')).toHaveCount(11)
+    await expect(page.locator('#scene-list li')).toHaveCount(12)
     await expect(page.locator('#scene-list li').last().locator('kbd')).toHaveText('A')
     await page.keyboard.press('Alt+Meta+KeyA')
     await expect(page.locator('#scene-current')).toHaveText('当前：A · 我的群聊（群聊 · 同时回）')
@@ -793,9 +793,64 @@ async function checkBoard(directory, profile) {
   })
 }
 
+// Talking a plan through: started from the composer, settled, shown on a card, approved and handed to one seat.
+async function checkConsensus(directory, profile) {
+  const fixture = createRelayFixture()
+  const seen = []
+  for (const seat of seats) {
+    const original = fixture.providers[seat].execute
+    fixture.providers[seat].execute = async input => {
+      seen.push({ seat, scope: input.scope, text: input.text })
+      const result = await original(input)
+      if (input.scope !== 'consensus') return result
+      return { ...result, text: input.handoffs.length ? '没有要改的。\n立场：同意' : '【方案】\n1. 先写接口\n2. 再补测试\n【方案结束】\n立场：修改' }
+    }
+  }
+  const room = await openRoom({ directory, mode: 'protocol-fixture', providers: fixture.providers })
+  const server = await serveBrowserRoom(room)
+  await withSurface(server,profile,async (page,calls) => {
+    await visit(page,server.entry,'protocol-fixture')
+    await chooseAll(page)
+    await expect(page.locator('#consensus-card')).toBeHidden()
+    await page.locator('#recipient').selectOption('consensus')
+    await page.locator('#task-text').fill('登录功能怎么做')
+    await expect(page.locator('#start')).toHaveText('开始商议')
+    await page.locator('#start').click()
+    // One round: Neon proposes, the other two agree. The card says who wrote it and who agreed.
+    await expect(page.locator('#consensus-card')).toBeVisible()
+    await expect(page.locator('#consensus-title')).toContainText('商议 1 轮后定稿：基米氖 执笔，Claude、Codex 同意')
+    await expect(page.locator('#events li[data-kind=original]').first()).toContainText('商议 · 第 1 轮')
+    await expect(page.locator('#events li[data-kind=artifact]').first()).toContainText('提出方案')
+    await expect(page.locator('#events li[data-kind=artifact]').nth(1)).toContainText('同意')
+    await page.locator('#consensus-plan-head').click()
+    await expect(page.locator('#consensus-plan')).toContainText('先写接口')
+    assert.deepEqual(seen.map(item => [item.seat, item.scope]), [['neon', 'consensus'], ['claude', 'consensus'], ['codex', 'consensus']])
+    // Asking for another look needs Yan's remark; with one, the seats talk again and settle again.
+    await page.locator('#consensus-more').click()
+    await expect(page.locator('#notice')).toContainText('写一句你的意见')
+    await page.locator('#consensus-note').fill('测试要先写')
+    await page.locator('#consensus-more').click()
+    await expect(page.locator('#consensus-title')).toContainText('商议 2 轮后定稿')
+    assert.match(seen.at(-1).text, /Yan 看过方案之后的意见，请一并考虑：测试要先写/)
+    // Approved: the settled plan goes to the chosen seat as a task of its own.
+    await page.locator('#consensus-seat').selectOption('codex')
+    await page.locator('#consensus-go').click()
+    await expect(page.locator('#consensus-card')).toBeHidden()
+    await expect(page.locator('#events li[data-kind=original]').last()).toContainText('按定稿的方案执行 · Codex')
+    await expect(page.locator('#task-status')).toHaveAttribute('data-state','completed')
+    assert.deepEqual([seen.at(-1).seat, seen.at(-1).scope], ['codex', 'single'])
+    assert.match(seen.at(-1).text, /【定稿的方案（基米氖 执笔）】\n1\. 先写接口\n2\. 再补测试/)
+    // The board shows the deliberation as one card.
+    await page.locator('#board-toggle').click()
+    await expect(page.locator('.board-column[data-state=done] .card')).toHaveCount(2)
+    await expect(page.locator('.board-column[data-state=done] .card').last()).toContainText('已交去执行')
+    assert.deepEqual(uiPosts(calls),['select','select','select','consensus','consensusact','consensusact'])
+  })
+}
+
 const root = await mkdtemp(join(tmpdir(),'airoom-browser-check-'))
 try {
-  for (const [label,check] of [['local',checkLocal],['relay',checkRelay],['reopen',checkReopen],['pause',checkPause],['single-seat',checkSingleSeat],['round',checkRound],['rooms',checkRooms],['queue',checkQueue],['roles',checkRoles],['undo',checkUndo],['approve',checkApprove],['review',checkReview],['desk',checkDesk],['board',checkBoard]]) {
+  for (const [label,check] of [['local',checkLocal],['relay',checkRelay],['reopen',checkReopen],['pause',checkPause],['single-seat',checkSingleSeat],['round',checkRound],['rooms',checkRooms],['queue',checkQueue],['roles',checkRoles],['undo',checkUndo],['approve',checkApprove],['review',checkReview],['desk',checkDesk],['board',checkBoard],['consensus',checkConsensus]]) {
     if (process.env.AIROOM_CHECK && process.env.AIROOM_CHECK !== label) continue
     const directory = join(root,label)
     await mkdir(directory)

@@ -4,7 +4,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { builtinScenes, normalizeCombo, normalizeScene } from './scenes.mjs'
+import { builtinScenes, consensusScene, normalizeCombo, normalizeScene } from './scenes.mjs'
 
 const seats = ['neon', 'claude', 'codex']
 export const defaultNames = Object.freeze({ neon: '基米氖', claude: 'Claude', codex: 'Codex' })
@@ -16,13 +16,21 @@ const validName = name => typeof name === 'string' && name.trim().length > 0 && 
 export function openProfile(directory, rolePresets) {
   const file = join(directory, 'profile.json')
   const pictures = join(directory, 'avatars')
-  let data = { names: {}, scenes: builtinScenes(rolePresets), combos: [] }
+  let data = { names: {}, scenes: builtinScenes(rolePresets), combos: [], seeded: [consensusScene.id] }
   if (existsSync(file)) {
     const saved = JSON.parse(readFileSync(file, 'utf8'))
     data = {
       names: Object.fromEntries(Object.entries(saved.names ?? {}).filter(([seat, name]) => seats.includes(seat) && validName(name))),
       scenes: Array.isArray(saved.scenes) ? saved.scenes.map(normalizeScene).filter(Boolean) : data.scenes,
       combos: Array.isArray(saved.combos) ? saved.combos.map(normalizeCombo).filter(Boolean) : [],
+      seeded: Array.isArray(saved.seeded) ? saved.seeded.filter(id => typeof id === 'string') : [],
+    }
+    // A built-in scene added after this folder was first set up is offered once (and stays deleted if Yan deletes it).
+    if (!data.seeded.includes(consensusScene.id)) {
+      data.seeded.push(consensusScene.id)
+      if (!data.scenes.some(scene => scene.id === consensusScene.id) && data.scenes.length < 40) {
+        data.scenes.push(normalizeScene({ ...consensusScene, key: data.scenes.some(scene => scene.key === consensusScene.key) ? '' : consensusScene.key }))
+      }
     }
   }
   const save = () => {
