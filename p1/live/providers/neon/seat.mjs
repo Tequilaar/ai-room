@@ -4,7 +4,7 @@
 // here and not by whatever the interactive CLI was last set to. agy reports the conversation and the
 // model before it has read any message; nothing is sent unless that model equals the manual choice.
 import { execFile, spawn } from 'node:child_process'
-import { constants } from 'node:fs'
+import { appendFileSync, constants } from 'node:fs'
 import { access, lstat, mkdir, mkdtemp, readdir, readlink, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir, userInfo } from 'node:os'
@@ -87,7 +87,9 @@ export const launchArguments = ({ selection, useCredits = false, conversationId,
   '--model', selection.model, '--effort', selection.effort, '--sandbox', '--disable-slash-commands',
   ...(conversationId ? ['--conversation', conversationId] : []),
   ...(access.level !== 'text' && access.workspace ? ['--add-dir', access.workspace, ...(['write', 'ask'].includes(access.level) ? ['--mode', 'accept-edits'] : [])] : []),
-  '--settings', JSON.stringify({ useG1Credits: useCredits === true, permissions: { allow: pacerAllow } })]
+  '--settings', JSON.stringify({ useG1Credits: useCredits === true,
+    // At the ask level agy's own check would refuse every command; the PreToolUse hook (Yan's approval) is the gate.
+    permissions: { allow: access.level === 'ask' && access.workspace ? [...pacerAllow, 'command(*)'] : pacerAllow } })]
 // Headless agy denies, before running it, any tool that needs a permission not allowed here; the private
 // home has no allow-rules of its own. Only Pacer's progress report is allowed.
 const pacerAllow = Object.freeze(['mcp(codex-pacer_pacer_progress/report_progress)'])
@@ -302,6 +304,7 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
       const activity = []
       const tools = toolsFor(files.level)
       const refused = new Map()
+      const approved = new Map()
       const steers = []
       const route = { login: 'google', useCredits: facts.useCredits, permissionMode: facts.permissionMode, quota: facts.quota }
       const arm = () => { clearTimeout(timer); timer = setTimeout(() => finish('等待回复超时，远端结果未知'), turnTimeoutMs) }
@@ -335,6 +338,7 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
           if (!settled) arm()
           if (!ok) return deny(name, 'Yan 拒绝了这一步')
           activity.push(('已允许：' + summary).slice(0, 300))
+          approved.set(name, (approved.get(name) ?? 0) + 1)
           return { decision: 'allow' }
         }
         return deny(name, '这一席不能用这个工具')
@@ -393,7 +397,10 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
         })
       }
       arm()
+      // AIROOM_NEON_TRACE=<file> records every frame of a turn for debugging.
+      const trace = process.env.AIROOM_NEON_TRACE
       const unlisten = link.listen(frame => {
+        if (trace) { try { appendFileSync(trace, JSON.stringify(frame) + '\n') } catch {} }
         if (frame.event === 'transport/closed') return finish('官方 agy 进程中断，远端结果未知')
         if (frame.event === 'unreadable') return finish('官方 agy 输出了无法识别的内容')
         const body = frame.event === 'step_update' ? frame.step_update : frame.event === 'result' ? frame.result : null
@@ -410,6 +417,11 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
             const paths = toolPaths(body.tool_info)
             if (!paths || paths.some(path => !within(path, files.workspace))) return finish('基米氖试图访问工作文件夹以外的位置（' + body.tool_name + '）')
             const what = body.tool_name === 'run_command' ? '运行 ' + String(toolInfo(body.tool_info)?.parameters?.CommandLine ?? '') : verbFor(body.tool_name) + ' ' + paths.join('、')
+            // At the ask level an edit or command that ran must have been approved in this turn.
+            if (files.level === 'ask' && body.state === 'DONE' && (writeTools.includes(body.tool_name) || body.tool_name === 'run_command')) {
+              if (!approved.get(body.tool_name)) return finish('基米氖未经批准执行了 ' + body.tool_name)
+              approved.set(body.tool_name, approved.get(body.tool_name) - 1)
+            }
             if (body.state === 'DONE') activity.push(what.slice(0, 300))
             // A file tool that failed (missing file, refused write) is part of the record; the agent may recover.
             if (body.state === 'ERROR') activity.push(('失败：' + what).slice(0, 300))

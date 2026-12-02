@@ -1,9 +1,9 @@
 {
- "verified": "2026-12-02T04:45:00+01:00",
+ "verified": "2026-12-02T06:00:00+01:00",
  "runtime": "v24.20.0",
  "offline_tests": {
-  "tests": 117,
-  "pass": 117,
+  "tests": 123,
+  "pass": 123,
   "fail": 0,
   "by_suite": [
    {
@@ -49,6 +49,10 @@
    {
     "suite": "p1/live/snapshots.test.mjs",
     "note": "see command"
+   },
+   {
+    "suite": "p1/live/running.test.mjs",
+    "note": "see command"
    }
   ],
   "command": "node --test p1/live/*.test.mjs p1/live/providers/*.test.mjs p1/live/providers/*/*.test.mjs p1/live/wire-test/*.test.mjs p1/live/web/*.test.mjs",
@@ -75,17 +79,17 @@
  "real_provider_messages": {
   "through_the_room": {
    "claude": 20,
-   "codex": 16,
-   "neon": 17,
-   "total": 53,
+   "codex": 17,
+   "neon": 22,
+   "total": 59,
    "ledger": "p1/live/state/room.sqlite, room 测试记录 (not in git)",
    "note": "Claude includes two routing calls on claude-haiku-5-5 (low)."
   },
   "direct_cli_diagnostics": {
    "claude": 4,
-   "neon": 4,
+   "neon": 5,
    "codex": 0,
-   "note": "Format and enforcement checks while wiring the seats (including the Claude permission and sandbox checks); not in the room ledger."
+   "note": "Format, enforcement and hook-location checks while wiring the seats; not in the room ledger."
   }
  },
  "real_verifications": [
@@ -238,17 +242,38 @@
    "what": "Review round",
    "ledger": "#277-#309",
    "result": "three blind answers, three anonymous reviews, the chair's summary"
+  },
+  {
+   "what": "Text-only tools stopped before they run",
+   "ledger": "#311-#320",
+   "result": "Codex did not try a tool; Neon's read and write were refused by its hook before running; replies kept"
+  },
+  {
+   "what": "Neon per-reply usage",
+   "ledger": "#319, #367",
+   "result": "token counts and the plan windows used are on the receipt"
+  },
+  {
+   "what": "Neon approvals and mid-reply words",
+   "ledger": "#321-#368",
+   "result": "after two runs refused by agy's own command check, the write and ls were approved in the room before running; the added words arrived mid-reply"
+  },
+  {
+   "what": "Neon stop check after a cancel",
+   "ledger": "#371-#374",
+   "result": "plan windows unchanged a minute later; recorded as stopped"
+  },
+  {
+   "what": "Second entry opens the running room",
+   "ledger": "not recorded (offline)",
+   "result": "a second start.mjs printed the running room's address"
   }
  ],
  "evidence": "p1/live/real-evidence.json",
  "not_verified": [
-  "Neon still reports no per-reply billing; a quota reading is taken before sending.",
-  "Codex and Neon tools cannot be switched off beforehand; a reply that uses a disallowed tool is refused afterwards.",
-  "Whether a cancelled turn stopped on the provider side is confirmed by the official client for Claude and Codex only; for Neon the process is ended.",
-  "Claude was never seen attempting a read outside the folder through the room; the deny rule was checked with the CLI directly.",
-  "Routing has no room context beyond the message itself.",
   "Quota hand-over was only tested with test doubles; no seat ran out of quota during real runs.",
-  "Neon has no approval cards (its stream mode has no approval channel) and receives mid-reply words only as its next message.",
+  "Claude was never seen attempting a read outside the folder through the room; the deny rule was checked with the CLI directly.",
+  "Neon's mid-reply words arrive only before its next model call; a single-call reply gets them as the next message.",
   "Options for each item are in docs/OPEN-ISSUES.md."
  ]
 }

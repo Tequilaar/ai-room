@@ -15,6 +15,8 @@
 
 **先问我的一档**（`ask`）：`workspace-write` 沙箱加审批策略 `untrusted`。`item/commandExecution/requestApproval` 和 `item/fileChange/requestApproval` 由房间转成批准卡片；工作目录或改动路径在文件夹以外、要联网的请求直接回 `decline`。其他档位收到任何审批请求都照旧停下这一轮。真实验证 #235–#246。
 
+**只回文字**也用审批策略 `untrusted`：命令或改文件都要先请求，这一席自己回 `decline`，什么都不执行，回复照常采用；真执行了的话这一条作废（#311–315）。
+
 **中途补充**用 `turn/steer`（带 `expectedTurnId`），补充的话加进正在进行的这一轮（#248–#253）。
 
 **取消**发 `turn/interrupt`，等 `turn/completed` 回报 `interrupted` 后记一条“已停止”提示。

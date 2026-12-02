@@ -286,14 +286,15 @@ test('every tool step is decided before it runs through the seat\'s hook; at the
     const running = permit.execute({ text: '测试', handoffs: [], signal: controller.signal, onSteerReady: fn => { steer = fn },
       approve: async request => { asked.push(request); return approveAnswer } })
     const out = []
-    for (const call of calls) out.push((await hook(env, 'tool', { toolCall: call })).decision)
+    const answers = []
+    for (const call of calls) { const answer = await hook(env, 'tool', { toolCall: call }); answers.push(answer); out.push(answer.decision) }
     assert.equal(await steer('改短一点'), true)
     const injected = await hook(env, 'invocation', {})
     controller.abort()
     const result = await running
     await report.dispose()
     assert.deepEqual(await hook(env, 'tool', { toolCall: { name: 'read_file', args: {} } }), { decision: 'deny', reason: 'AI Room 没有在等这一步，已拒绝。' })
-    return { out, injected, result }
+    return { out, answers, injected, result }
   }
   const pacer = { name: 'call_mcp_tool', args: { ServerName: 'codex-pacer_pacer_progress', ToolName: 'report_progress' } }
   const text = await decisions('text', [{ name: 'read_file', args: { AbsolutePath: ws + '/a.txt' } }, pacer, { name: 'finish', args: {} }])
@@ -307,6 +308,10 @@ test('every tool step is decided before it runs through the seat\'s hook; at the
   const ask = await decisions('ask', [{ name: 'write_to_file', args: { TargetFile: ws + '/b.txt' } }, { name: 'run_command', args: { CommandLine: 'ls', Cwd: ws } },
     { name: 'write_to_file', args: { TargetFile: '/tmp/x' } }, { name: 'search_web', args: { query: 'x' } }])
   assert.deepEqual(ask.out, ['allow', 'allow', 'deny', 'deny'])
+  assert.deepEqual(JSON.parse(launchArguments({ selection, access: { level: 'ask', workspace: ws } }).at(-1)).permissions.allow,
+    ['mcp(codex-pacer_pacer_progress/report_progress)', 'command(*)'])
+  assert.deepEqual(JSON.parse(launchArguments({ selection, access: { level: 'write', workspace: ws } }).at(-1)).permissions.allow,
+    ['mcp(codex-pacer_pacer_progress/report_progress)'])
   assert.deepEqual(asked.map(item => [item.kind, item.summary]), [['edit', '写入 ' + ws + '/b.txt'], ['command', '运行 ls']])
   assert.ok(launchArguments({ selection, access: { level: 'ask', workspace: ws } }).includes('accept-edits'))
 })
@@ -316,4 +321,16 @@ test('a step the hook refused does not void the reply; one that ran anyway does;
     result: { denied_actions: ['read_file /x'] } })
   assert.equal(refusedThenError.result.text, '收到')
   assert.ok(refusedThenError.result.activity.includes('被拒绝：read_file /x'))
+})
+
+test('at the ask level an edit or command that ran without an approval in this turn voids the reply', async t => {
+  const ws = '/Users/someone/room folder'
+  const double = fakeAgy({ steps: [{ step_index: 2, state: 'DONE', step_type: 'tool', tool_name: 'run_command',
+    tool_info: { name: 'run_command', parameters: { CommandLine: 'ls' } } }] })
+  const { seat } = await seatWith(t, double)
+  const report = await seat.probe({ selection, access: { level: 'ask', workspace: ws } })
+  const permit = await report.authorize({ taskId: 'T', opId: 'T/neon', selection })
+  const result = await permit.execute({ text: '测试', handoffs: [], approve: async () => true })
+  await report.dispose()
+  assert.match(result.stopped, /未经批准执行了 run_command/)
 })

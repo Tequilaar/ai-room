@@ -10,7 +10,7 @@ AI Room 是本机应用（`p1/live/`，Node 24），每席直接调用官方客�
 |---|---|---|---|
 | Claude | `~/.local/bin/claude`，`-p` + stream-json 输入输出，`--safe-mode --setting-sources '' --strict-mcp-config` | `p1/live/state/seats/claude` | `~/.claude/projects/-Users-<…>-AI-Room-p1-live-state-seats-claude/<会话 id>.jsonl` |
 | Codex | ChatGPT.app 内置的 `codex app-server`（JSON-RPC），HOME 是用户自己的 | `p1/live/state/seats/codex` | `~/.codex/sessions/<年>/<月>/<日>/rollout-…-<thread id>.jsonl` |
-| 基米氖（反重力 Neon） | `agy` 的 stream-json 模式，**HOME 指向席位自己的私有目录**（只把 `~/Library` 链过去以沿用登录，只链接 `codex-pacer` 一个插件） | `p1/live/state/seats/neon` | `p1/live/state/seats/neon/home/.gemini/antigravity-cli/conversations/<对话 id>.db` |
+| 基米氖（反重力 Neon） | `agy` 的 stream-json 模式，**HOME 指向席位自己的私有目录**（只把 `~/Library` 链过去，只链接 `codex-pacer` 一个插件，另有 AI Room 自己的 `hooks.json`） | `p1/live/state/seats/neon` | `p1/live/state/seats/neon/home/.gemini/antigravity-cli/conversations/<对话 id>.db` |
 
 基米氖用私有 HOME，是因为 agy 1.5.21 不认工作区的插件排除清单，又不能改全局插件设置；这样其他全局插件和 MCP 进不来。
 
@@ -80,17 +80,29 @@ AI Room 是本机应用（`p1/live/`，Node 24），每席直接调用官方客�
 - `routing`：自动分派进行中时，判断用的席位、型号、档位（默认 Claude Haiku 5.5，low）。分派这一步不单独记派发，所以不会出现在 `lastRun`。
 - `runFile`：官方客户端自己写的这次会话记录的绝对路径。Claude 和 Codex 的已用真实记录核对过存在；Codex 按日期目录查找，找不到时为 `null`。
 
+## 4.1 Pacer Plus 回复后的更正（2026-12-02）
+
+Pacer Plus 那边核对后指出：
+
+- **B 比原来写的大**：Pacer Plus 只经由自己的本机服务读桌面版的 `~/.gemini/antigravity`，完全没有读 `antigravity-cli` 的代码（全局的那份也不读）。所以 B 是新写一个读取器，不是加一个目录；`conversations/<id>.db` 的格式还没看。
+- **私有目录里有一个登录令牌文件**（agy 自己写的）。任何读取器都不能碰它；AI Room 也从不读它。
+- **D 目前不支持**：Pacer 的进度服务只认 `PACER_CODEX_PROGRESS_OWNER` 一个环境变量。
+- **E 缺启动参数**：现在查到了，Claude Code 里的 Pacer 进度服务是 `python -S ~/.claude/pacer/plugin/pacer/progress_mcp.py --home ~/.claude`（插件登记的安装目录在磁盘上不存在，实际脚本在 `~/.claude/pacer/plugin/pacer/`）。
+- Pacer Plus 建议先做 A 和 C，不动 AI Room，也不碰私有目录。
+
+AI Room 这边因此做了一件事：**活动文件里每席的 `lastRun` 多了 `tokens` 和 `quotaUsed`**。基米氖的回执现在带上 agy 报告的本条 token 数（输入、输出、思考、缓存）和发送前后两次读额度算出的“这一条用了 5 小时窗口 x%、每周 y%”。这样 Pacer Plus 做 A 时就能拿到基米氖每条回复的用量，B 可以缓一缓甚至不做。
+
 ## 5. 建议 Pacer Plus 这边做的（按推荐顺序）
 
 A. **读活动文件**：按 `seats` 显示三席各自的型号、档位、状态和额度；需要 token、耗时等细节时打开 `lastRun.runFile`。这是最省事、也不受独占锁影响的办法。文件不存在就说明 AI Room 没开过新版本。
 
-B. **把基米氖席的私有 HOME 当成额外的 agy 数据根**：`<stateDirectory>/seats/neon/home/.gemini/antigravity-cli/`。可以从活动文件的 `stateDirectory` 推出，或直接用 `seats.neon.lastRun.runFile` 所在目录。只读，不要往里写。
+B. **（可缓）给 agy CLI 写读取器，读基米氖席的私有 HOME**：`<stateDirectory>/seats/neon/home/.gemini/antigravity-cli/`。这是新写一个读取器（见 4.1）。只读 `conversations/`，不要碰目录里的登录令牌文件，也不要往里写。活动文件里已经有基米氖每条的用量，先看够不够。
 
 C. **识别 Codex 和 Claude 的 AI Room 会话**：Codex rollout 里的工作目录是 `…/p1/live/state/seats/codex`；Claude 的项目文件夹名以 `-p1-live-state-seats-claude` 结尾。也可以用活动文件里的 `sessionId` 精确对上。
 
 D. **给进度上报带上来源**（需要两边都改）：Pacer 的 MCP 进程读取环境变量 `AIROOM_SEAT`、`AIROOM_ROOM`、`AIROOM_OP`。AI Room 这边 Codex 席可以用 `-c mcp_servers.pacer_progress.env.AIROOM_SEAT="codex"` 传入；基米氖席可以把私有 HOME 里的插件从链接改成带环境变量的副本。Pacer 这边先支持，AI Room 再接。
 
-E. **Claude 席的进度环**（可选）：AI Room 可以给 Claude 席单独放行 Pacer 的 MCP（`--mcp-config` 只写这一个服务器，`--allowedTools` 只放行 `report_progress`）。代价是只回文字的席位也要多一次工具调用。需要 Pacer 告诉 AI Room 用哪个启动参数（Codex 用 `--codex-progress-mcp`，agy 插件用 `--task-progress-mcp`，Claude 应该用哪个）。
+E. **Claude 席的进度环**（可选）：AI Room 可以给 Claude 席单独放行 Pacer 的 MCP（`--mcp-config` 只写这一个服务器，`--allowedTools` 只放行 `report_progress`）。启动参数照 Claude Code 现在用的：`python -S ~/.claude/pacer/plugin/pacer/progress_mcp.py --home ~/.claude`（见 4.1）。代价是只回文字的席位也要多一次工具调用；需要 Pacer Plus 确认这个脚本能被 Claude 席单独启动。
 
 不建议：直接读 `room.sqlite`（被独占锁住，而且是 AI Room 的内部格式）；让 AI Room 放弃私有 HOME（会把全局插件和其他 MCP 一起放进来）。
 

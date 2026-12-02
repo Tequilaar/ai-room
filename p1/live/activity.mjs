@@ -59,6 +59,8 @@ export function activityFrom(state, { now = new Date(), stateDirectory = null, h
         model: receipt?.selection?.model ?? dispatch.selection?.model ?? null,
         effort: receipt?.selection?.effort ?? dispatch.selection?.effort ?? null,
         sessionId, runFile: runFileFor(seat, sessionId, { home, folders, startedAt: dispatch.at }),
+        // What the reply cost, as the seat reported it (Neon: agy's token counts and the plan windows used).
+        tokens: receipt?.route?.tokens ?? null, quotaUsed: receipt?.route?.quotaUsed ?? null,
       } : null,
       quota: state.quotas?.[seat]?.quota ?? null,
       quotaAt: state.quotas?.[seat]?.at ?? null,

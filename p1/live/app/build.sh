@@ -39,7 +39,22 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 plutil -replace AIRoomLiveFolder -string "$live" "$app/Contents/Info.plist"
-codesign --force --sign - "$app"
+# Signing: ad hoc by default (runs on this Mac). For other Macs, set AIROOM_SIGN_IDENTITY to a
+# "Developer ID Application: …" identity from your keychain, and AIROOM_NOTARY_PROFILE to a profile saved
+# with `xcrun notarytool store-credentials`; the app is then signed with the hardened runtime, sent to
+# Apple for notarization and stapled. Both need your own Apple developer account.
+identity=${AIROOM_SIGN_IDENTITY:--}
+if [[ "$identity" == "-" ]]; then
+  codesign --force --sign - "$app"
+else
+  codesign --force --options runtime --timestamp --sign "$identity" "$app"
+  if [[ -n "${AIROOM_NOTARY_PROFILE:-}" ]]; then
+    ditto -c -k --keepParent "$app" "$work/AIRoom.zip"
+    xcrun notarytool submit "$work/AIRoom.zip" --keychain-profile "$AIROOM_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$app"
+  fi
+fi
+codesign --verify --strict "$app"
 echo "$app"
 # ./build.sh --install also puts a copy in ~/Applications, where Launchpad and Spotlight find it.
 if [[ "${1:-}" == "--install" ]]; then
