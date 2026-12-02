@@ -66,7 +66,7 @@ const commands = {
   access: ['type','revision','seat','level'], workspace: ['type','revision','path'], mentions: ['type','revision','enabled'],
   next: ['type','revision'], unqueue: ['type','revision','id'], newroom: ['type','revision','name'], openroom: ['type','revision','id'],
   roles: ['type','revision','preset','order','parts'], router: ['type','revision','seat','model','effort'], route: ['type','revision','text'],
-  undo: ['type','revision','ref','force'], remember: ['type','revision','text'], forget: ['type','revision','id'], export: ['type','revision','since'],
+  undo: ['type','revision','ref','force'], approve: ['type','revision','id','allow'], steer: ['type','revision','text'], remember: ['type','revision','text'], forget: ['type','revision','id'], export: ['type','revision','since'],
 }
 const shortText = (value, max) => typeof value === 'string' && value.length <= max && !/[\x00-\x1f\x7f]/.test(value)
 export function checkCommand(cmd) {
@@ -78,7 +78,8 @@ export function checkCommand(cmd) {
   if (cmd.type === 'auto') return typeof cmd.enabled === 'boolean'
   if (cmd.type === 'catalog') return typeof cmd.refresh === 'boolean'
   if (cmd.type === 'mentions') return typeof cmd.enabled === 'boolean'
-  if (cmd.type === 'access') return ['text','read','write'].includes(cmd.level)
+  if (cmd.type === 'access') return ['text','read','ask','write'].includes(cmd.level)
+  if (cmd.type === 'approve') return shortText(cmd.id, 64) && cmd.id.length > 0 && typeof cmd.allow === 'boolean'
   if (cmd.type === 'workspace') return shortText(cmd.path, 1024)
   if (cmd.type === 'undo') return shortText(cmd.ref, 64) && cmd.ref.length > 0 && typeof cmd.force === 'boolean'
   if (cmd.type === 'remember') return shortText(cmd.text, 300) && cmd.text.trim().length > 0

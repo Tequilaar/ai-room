@@ -49,6 +49,7 @@
         <ol id="events" aria-label="按发生顺序排列的房间事件"></ol>
         <div id="live" class="live" role="status" aria-live="polite" hidden></div>
       </section>
+      <section class="approvals" id="approvals" aria-label="等你批准的操作" hidden></section>
       <form class="composer" id="start-form">
         <label for="task-text" class="sr">群聊输入</label>
         <textarea id="task-text" rows="3" placeholder="输入发言或任务原文" required></textarea>
@@ -60,7 +61,7 @@
               <option value="neon">仅基米氖</option><option value="claude">仅 Claude</option><option value="codex">仅 Codex</option>
             </select>
           </label>
-          <div class="composer-actions"><button id="note" type="submit" disabled>发言</button><button id="start" type="button" class="primary" disabled>@基米氖 开始接力</button></div>
+          <div class="composer-actions"><button id="steer" type="button" hidden>中途补充</button><button id="note" type="submit" disabled>发言</button><button id="start" type="button" class="primary" disabled>@基米氖 开始接力</button></div>
         </div>
       </form>
     </section>

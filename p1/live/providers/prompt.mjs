@@ -22,6 +22,7 @@ function unread(context, fresh) {
 // What a seat is told about its file access and about handing work to another seat.
 export function accessNote(access) {
   if (!access || access.level === 'text' || !access.workspace) return null
+  if (access.level === 'ask') return '你可以读取工作文件夹 ' + access.workspace + ' 里的文件，也可以修改文件和运行命令，但每次改文件或运行命令前，房间会先请 Yan 批准；被拒绝时换个做法或说明原因。不要读取或改动这个文件夹以外的任何文件，不要访问网络。'
   return access.level === 'read'
     ? '你可以读取工作文件夹 ' + access.workspace + ' 里的文件（只读），不要读取这个文件夹以外的文件，也不要修改任何文件。'
     : '你可以读取和修改工作文件夹 ' + access.workspace + ' 里的文件。不要读取或改动这个文件夹以外的任何文件，不要访问网络。完成后简要说明你改了哪些文件。'

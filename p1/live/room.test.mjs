@@ -15,7 +15,7 @@ const selection = seat => ({model: 'test-' + seat, effort:'test-high'})
 const inspect = async () => ({state:'ready',code:'fixture',reason:'local test',facts:{}})
 function fake(calls, impl) {
   return Object.fromEntries(seats.map(seat => [seat,{ inspect, async execute(input) {
-    calls.push({seat,...structuredClone({...input,signal:undefined,onText:undefined,onStopped:undefined})})
+    calls.push({seat,...structuredClone({...input,signal:undefined,onText:undefined,onStopped:undefined,approve:undefined,onSteerReady:undefined})})
     const output = {taskId:input.taskId,opId:input.opId,...input.selection,text:'artifact '+seat,nativeSessionId:'test-session-'+seat}
     return impl ? impl(seat,input,output) : output
   } }]))
@@ -1110,4 +1110,74 @@ test('a turn with write access is snapshotted; its changes can be undone, and la
   assert.deepEqual(state.undone,[second.event_id,first.event_id])
   assert.match(state.events.at(-1).text,/已撤销 #\d+ 的改动（1 个文件）/)
   await assert.rejects(command(room,{type:'undo',ref:'evt-1',force:false}),/没有可撤销的改动/)
+})
+
+test('at the ask level a seat waits for Yan: the request and the answer are recorded; Neon cannot be set to ask',async t=>{
+  const directory=await temporary(t)
+  const {providers}=liveProviders()
+  const answers=[]
+  const authorize=providers.claude.authorize
+  providers.claude.authorize=async input=>{const permit=await authorize(input); return {...permit,execute:async args=>{
+    answers.push(await args.approve({kind:'command',summary:'运行 ls'}))
+    answers.push(await args.approve({kind:'edit',summary:'写入 a.txt'}))
+    return permit.execute(args)}}}
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  await choose(room)
+  await assert.rejects(command(room,{type:'access',seat:'neon',level:'ask'}),/不能选“改动前问我”/)
+  await command(room,{type:'access',seat:'claude',level:'ask'})
+  await command(room,{type:'ask',seat:'claude',text:'整理一下'})
+  const waitFor=async count=>{for(let i=0;i<200;i++){const s=await room.snapshot(); if(s.approvals.length===count) return s; await new Promise(r=>setTimeout(r,5))} throw new Error('no approval')}
+  let state=await waitFor(1)
+  assert.deepEqual(state.approvals.map(a=>[a.seat,a.kind,a.summary]),[['claude','command','运行 ls']])
+  assert.equal(state.events.at(-1).kind,'approval')
+  assert.equal(state.events.at(-1).actor,'claude')
+  await command(room,{type:'approve',id:state.approvals[0].id,allow:true})
+  await assert.rejects(command(room,{type:'approve',id:state.approvals[0].id,allow:true}),/已经处理过/)
+  state=await waitFor(1)
+  await command(room,{type:'approve',id:state.approvals[0].id,allow:false})
+  await room.whenIdle()
+  state=await room.snapshot()
+  assert.deepEqual(answers,[true,false])
+  assert.deepEqual(state.events.filter(e=>e.kind==='approval_result').map(e=>[e.text,e.actor]),[['已允许 Claude：运行 ls','yan'],['已拒绝 Claude：写入 a.txt','yan']])
+  assert.equal(state.task.state,'completed')
+  assert.deepEqual(state.approvals,[])
+})
+
+test('steering reaches a seat that can take it mid-reply; for one that cannot, it is queued right after the turn',async t=>{
+  const directory=await temporary(t)
+  const {providers,seen}=liveProviders()
+  let release, steered=null
+  const authorize=providers.claude.authorize
+  providers.claude.authorize=async input=>{const permit=await authorize(input); return {...permit,execute:async args=>{
+    args.onSteerReady(async text=>{steered=text; release(); return true})
+    await new Promise(r=>{release=r})
+    return permit.execute(args)}}}
+  const neonAuthorize=providers.neon.authorize
+  let neonRelease
+  providers.neon.authorize=async input=>{const permit=await neonAuthorize(input); return {...permit,execute:async args=>{
+    if(!neonRelease) await new Promise(r=>{neonRelease=r})
+    return permit.execute(args)}}}
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  await choose(room)
+  await assert.rejects(command(room,{type:'steer',text:'改短'}),/没有正在回复/)
+  await command(room,{type:'ask',seat:'claude',text:'写一段'})
+  let state
+  for(let i=0;i<200;i++){state=await room.snapshot(); if(state.live?.canSteer) break; await new Promise(r=>setTimeout(r,5))}
+  assert.equal(state.live.canSteer,true)
+  await command(room,{type:'steer',text:'改短一点'})
+  await room.whenIdle()
+  state=await room.snapshot()
+  assert.equal(steered,'改短一点')
+  assert.equal(state.events.find(e=>e.kind==='steered').text,'在 Claude 回复途中补充：改短一点')
+  await command(room,{type:'ask',seat:'neon',text:'说说'})
+  for(let i=0;i<200;i++){state=await room.snapshot(); if(state.live?.seat==='neon') break; await new Promise(r=>setTimeout(r,5))}
+  assert.equal(state.live.canSteer,false)
+  await command(room,{type:'steer',text:'再补一句'})
+  assert.equal((await room.snapshot()).queue[0].request.text,'（补充上一条）再补一句')
+  neonRelease()
+  await room.whenIdle()
+  assert.equal(seen.at(-1).seat,'neon')
+  assert.match(seen.at(-1).text,/补充上一条/)
 })

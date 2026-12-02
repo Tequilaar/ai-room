@@ -95,9 +95,10 @@ function connect(child, timeoutMs) {
             write({ id: message.id, error: { code: -32601, message: 'Client action is disabled' } })
             for (const listener of listeners) listener('server/request', { method: message.method, ...(message.params ?? {}) })
           }
-          if (!link.onRequest) refuse()
-          else Promise.resolve(link.onRequest(message.method, message.params ?? {})).catch(() => null)
-            .then(result => result ? write({ id: message.id, result }) : refuse())
+          // A handler that declines at once (returns null) is refused in order, before any later message is read.
+          const answer = link.onRequest?.(message.method, message.params ?? {}) ?? null
+          if (!answer) refuse()
+          else Promise.resolve(answer).catch(() => null).then(result => result ? write({ id: message.id, result }) : refuse())
         } else for (const listener of listeners) listener(message.method, message.params ?? {})
         continue
       }
@@ -235,8 +236,8 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
   async function authorize(link, plan, before, credits, files, { taskId, opId, selection, scope, resumeSessionId } = {}, stopping = {}) {
     if (offline() || !validSelection(selection) || link.closed) return null
     // The sandbox is Codex's own: read-only, or writable only inside the room's working folder.
-    const session = { model: selection.model, cwd: files.workspace ?? cwd, approvalPolicy: 'never',
-      sandbox: files.level === 'write' ? 'workspace-write' : 'read-only',
+    const session = { model: selection.model, cwd: files.workspace ?? cwd, approvalPolicy: policyFor(files.level),
+      sandbox: writable(files.level) ? 'workspace-write' : 'read-only',
       developerInstructions: seatNotes[files.level], config: { model_reasoning_effort: selection.effort } }
     let start = null, resumed = false
     if (typeof resumeSessionId === 'string' && resumeSessionId) {
@@ -261,11 +262,11 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
     return {
       provider: 'codex', taskId, opId, model: selection.model, effort: selection.effort, nativeSessionId: threadId,
       selectionEvidence: { model: 'session', effort: 'session' }, resumed,
-      execute: ({ text, handoffs, context, onText, onStopped, mentions, askedBy, roles, memory, review, signal }) => {
+      execute: ({ text, handoffs, context, onText, onStopped, mentions, askedBy, roles, memory, review, approve, onSteerReady, signal }) => {
         const reply = { taskId, opId, nativeSessionId: threadId }
         if (used) return { ...reply, stopped: '同一许可不能发送两次' }
         used = true
-        return runTurn({ link, threadId, selection, prompt: compose({ seat: 'codex', scope, text, handoffs, context, fresh: !resumed, access: files, mentions, askedBy, roles, memory, review }), signal, plan, before, credits, onText, onStopped, files, stopping })
+        return runTurn({ link, threadId, selection, prompt: compose({ seat: 'codex', scope, text, handoffs, context, fresh: !resumed, access: files, mentions, askedBy, roles, memory, review }), signal, plan, before, credits, onText, onStopped, files, stopping, approve, onSteerReady })
           .then(turn => turn.ok
           ? { ...reply, model: selection.model, effort: selection.effort, text: turn.text, route: turn.route, activity: turn.activity,
             selectionEvidence: { model: 'session', effort: 'session' } }
@@ -274,10 +275,47 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
     }
   }
 
-  function runTurn({ link, threadId, selection, prompt, signal, plan, before, credits, onText, onStopped, files = { level: 'text' }, stopping = {} }) {
+  function runTurn({ link, threadId, selection, prompt, signal, plan, before, credits, onText, onStopped, files = { level: 'text' }, stopping = {},
+    approve, onSteerReady }) {
     return new Promise(resolve => {
-      let turnId = null, answer = null, settled = false, liveItem = null, liveText = ''
+      let turnId = null, answer = null, settled = false, liveItem = null, liveText = '', timer
       const activity = []
+      const pending = new Map()
+      const arm = () => { clearTimeout(timer); timer = setTimeout(() => finish('等待回复超时，远端结果未知'), turnTimeoutMs) }
+      // Approval requests: Yan decides at the ask level; anything outside the folder, any network request,
+      // and every request at the other levels is declined here. Waiting on Yan does not count against the timeout.
+      const decide = async (summary, kind) => {
+        if (typeof approve !== 'function') { activity.push('自动拒绝：' + summary); return 'decline' }
+        clearTimeout(timer)
+        let ok = false
+        try { ok = await approve({ kind, summary }) === true } catch { ok = false }
+        if (!settled) arm()
+        activity.push((ok ? '已允许：' : '已拒绝：') + summary)
+        return ok ? 'accept' : 'decline'
+      }
+      link.onRequest = (method, params) => {
+        // Below the ask level no approval should ever be asked for: the request is refused and the turn stops.
+        if (settled || params.threadId !== threadId || files.level !== 'ask') return null
+        if (!['item/commandExecution/requestApproval', 'item/fileChange/requestApproval'].includes(method)) return null
+        return answerRequest(method, params)
+      }
+      const answerRequest = async (method, params) => {
+        if (method === 'item/commandExecution/requestApproval') {
+          const summary = ('运行 ' + String(params.command ?? '')).slice(0, 300)
+          if (params.networkApprovalContext || (params.cwd && !inside(params.cwd, files.workspace))) { activity.push('自动拒绝：' + summary); return { decision: 'decline' } }
+          return { decision: await decide(summary, 'command') }
+        }
+        if (method === 'item/fileChange/requestApproval') {
+          const paths = pending.get(params.itemId) ?? []
+          const summary = ('修改 ' + (paths.join('、') || '文件')).slice(0, 300)
+          if ((params.grantRoot && !inside(params.grantRoot, files.workspace)) || paths.some(path => !inside(path, files.workspace))) {
+            activity.push('自动拒绝：' + summary)
+            return { decision: 'decline' }
+          }
+          return { decision: await decide(summary, 'edit') }
+        }
+        return null
+      }
       const allowed = allowedItems(files.level)
       const early = []
       const finish = async reason => {
@@ -285,6 +323,7 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
         settled = true
         clearTimeout(timer)
         unlisten()
+        link.onRequest = null
         signal?.removeEventListener('abort', cancel)
         let after = null
         if (!reason) { try { after = limitsOf(await link.call('account/rateLimits/read', {})) } catch {} }
@@ -305,11 +344,15 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
           .then(() => new Promise(resolve => setTimeout(resolve, 1500)))
           .then(() => { watch(); onStopped?.(confirmed) })
       }
-      const timer = setTimeout(() => finish('等待回复超时，远端结果未知'), turnTimeoutMs)
+      arm()
       const handle = (method, params) => {
         if (method === 'transport/closed') return finish('与官方 Codex CLI 的连接中断，远端结果未知')
         if (method === 'server/request') return finish('官方 CLI 请求审批或工具调用（' + params.method + '），已拒绝')
         if (params.threadId !== threadId) return
+        // Remember which files each change touches, so an approval request for it can name them.
+        if (params.item?.type === 'fileChange' && typeof params.item.id === 'string' && Array.isArray(params.item.changes)) {
+          pending.set(params.item.id, params.item.changes.map(change => String(change?.path ?? '')))
+        }
         if (!turnId) { if (early.length < 500) early.push([method, params]); return }
         if ((method === 'turn/completed' ? params.turn?.id : params.turnId) !== turnId) return
         if (method === 'model/rerouted') return finish('本轮被改派到其它型号（' + String(params.toModel) + '）')
@@ -350,8 +393,8 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
       const unlisten = link.listen(handle)
       if (signal?.aborted) return cancel()
       signal?.addEventListener('abort', cancel, { once: true })
-      link.call('turn/start', { threadId, model: selection.model, effort: selection.effort, approvalPolicy: 'never',
-        sandboxPolicy: files.level === 'write'
+      link.call('turn/start', { threadId, model: selection.model, effort: selection.effort, approvalPolicy: policyFor(files.level),
+        sandboxPolicy: writable(files.level)
           ? { type: 'workspaceWrite', writableRoots: [files.workspace], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
           : { type: 'readOnly', networkAccess: false },
         input: [{ type: 'text', text: prompt, text_elements: [] }] })
@@ -359,6 +402,16 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
           if (typeof reply?.turn?.id !== 'string') return finish('官方 CLI 没有返回轮次编号，远端结果未知')
           turnId = reply.turn.id
           for (const [method, params] of early.splice(0)) handle(method, params)
+          // Steering adds Yan's words to the running turn (the official turn/steer); the turn goes on.
+          onSteerReady?.(async text => {
+            if (settled || typeof text !== 'string' || !text.trim()) return false
+            try {
+              await link.call('turn/steer', { threadId, expectedTurnId: turnId,
+                input: [{ type: 'text', text: '（Yan 在你回复途中补充，请据此继续或调整）\n' + text, text_elements: [] }] })
+              activity.push(('Yan 中途补充：' + text).slice(0, 300))
+              return true
+            } catch { return false }
+          })
         }, () => finish('官方 CLI 没有确认收到本轮消息，远端结果未知'))
     })
   }

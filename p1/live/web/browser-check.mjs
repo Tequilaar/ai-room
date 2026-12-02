@@ -99,7 +99,7 @@ async function withSurface(server, profile, body) {
             next: ['revision','type'], unqueue: ['id','revision','type'], newroom: ['name','revision','type'], openroom: ['id','revision','type'],
             roles: ['order','parts','preset','revision','type'], router: ['effort','model','revision','seat','type'], route: ['revision','text','type'],
             remember: ['revision','text','type'], forget: ['id','revision','type'], export: ['revision','since','type'],
-            undo: ['force','ref','revision','type']
+            undo: ['force','ref','revision','type'], approve: ['allow','id','revision','type'], steer: ['revision','text','type']
           }[command.type]
           if (!fields || Object.keys(command).sort().join(',') !== fields.join(',') ||
               !Number.isSafeInteger(command.revision)) violations.push('unexpected command fields')
@@ -472,9 +472,46 @@ async function checkUndo(directory, profile) {
   })
 }
 
+// At the ask level a step waits for an approval card; while the seat replies, Yan can add words to it.
+async function checkApprove(directory, profile) {
+  const fixture = createRelayFixture()
+  const original = fixture.providers.claude.execute
+  const answers = []
+  let steered = null, wake
+  fixture.providers.claude.execute = async input => {
+    input.onSteerReady(async text => { steered = text; wake?.(); return true })
+    answers.push(await input.approve({ kind: 'command', summary: '运行 ls' }))
+    if (!steered) await new Promise(resolve => { wake = resolve })
+    return original(input)
+  }
+  const room = await openRoom({ directory, mode: 'protocol-fixture', providers: fixture.providers })
+  const server = await serveBrowserRoom(room)
+  await withSurface(server,profile,async (page,calls) => {
+    await visit(page,server.entry,'protocol-fixture')
+    await choose(page,'claude')
+    await expect(page.locator('#access-neon option[value=ask]')).toHaveCount(0)
+    await page.locator('#access-claude').selectOption('ask')
+    await page.locator('#recipient').selectOption('claude')
+    await page.locator('#task-text').fill('看看文件夹')
+    await page.locator('#start').click()
+    await expect(page.locator('#approvals')).toContainText('Claude 想运行命令：运行 ls')
+    await page.locator('#approvals button.allow').click()
+    await expect(page.locator('#approvals')).toBeHidden()
+    await page.locator('#task-text').fill('顺便列出大小')
+    await expect(page.locator('#steer')).toHaveText('中途补充给 Claude')
+    await page.locator('#steer').click()
+    await expect(page.locator('#task-status')).toHaveAttribute('data-state','completed')
+    await expect(page.locator('#events li[data-kind=approval_result]')).toContainText('已允许 Claude：运行 ls')
+    await expect(page.locator('#events li[data-kind=steered]')).toContainText('顺便列出大小')
+    assert.deepEqual(answers,[true])
+    assert.equal(steered,'顺便列出大小')
+    assert.deepEqual(uiPosts(calls),['select','access','ask','approve','steer'])
+  })
+}
+
 const root = await mkdtemp(join(tmpdir(),'airoom-browser-check-'))
 try {
-  for (const [label,check] of [['local',checkLocal],['relay',checkRelay],['reopen',checkReopen],['pause',checkPause],['single-seat',checkSingleSeat],['round',checkRound],['rooms',checkRooms],['queue',checkQueue],['roles',checkRoles],['undo',checkUndo]]) {
+  for (const [label,check] of [['local',checkLocal],['relay',checkRelay],['reopen',checkReopen],['pause',checkPause],['single-seat',checkSingleSeat],['round',checkRound],['rooms',checkRooms],['queue',checkQueue],['roles',checkRoles],['undo',checkUndo],['approve',checkApprove]]) {
     const directory = join(root,label)
     await mkdir(directory)
     await check(directory,join(root,'profile-' + label))

@@ -30,7 +30,7 @@ function fakeServer(changes = {}) {
       while ((end = buffer.indexOf('\n')) >= 0) {
         const message = JSON.parse(buffer.slice(0, end))
         buffer = buffer.slice(end + 1)
-        if (!message.method) continue
+        if (!message.method) { if (message.id === 'srv-1') log.answers = [...(log.answers ?? []), message.result ?? message.error]; continue }
         log.methods.push(message.method)
         const reply = result => send({ id: message.id, result })
         switch (message.method) {
@@ -38,6 +38,9 @@ function fakeServer(changes = {}) {
           case 'account/read': reply({ requiresOpenaiAuth: true, account: changes.account ?? { type: 'chatgpt', planType: 'plus', email: 'not-kept@example.invalid' } }); break
           case 'mcpServerStatus/list':
             reply({ data: (changes.mcp ?? [{ name: 'pacer_progress', tools: { report_progress: {} } }, { name: 'wallet', tools: {} }]), nextCursor: null }); break
+          case 'turn/steer':
+            log.steer = message.params
+            reply({ turnId: 'turn-1' }); break
           case 'turn/interrupt':
             reply({})
             note('turn/completed', { threadId: 'thread-1', turn: { id: 'turn-1', status: 'interrupted', error: null } })
@@ -62,7 +65,7 @@ function fakeServer(changes = {}) {
             note('item/started', { ...base, item: { type: 'agentMessage', id: 'm0', text: '' } })
             reply({ turn: { id: 'turn-1' } })
             for (const [method, params] of changes.during ?? []) {
-              if (method === 'server/request') send({ id: 'srv-1', method: params.method, params: base })
+              if (method === 'server/request') send({ id: 'srv-1', method: params.method, params: { ...base, ...(params.params ?? {}) } })
               else note(method, { ...base, ...params })
             }
             for (const item of changes.items ?? []) note('item/completed', { ...base, item })
@@ -296,4 +299,53 @@ test('the offline switch keeps the seat closed', async t => {
   const seat = await seatWith(t, server, { offline: () => true })
   assert.equal((await seat.probe({ selection })).code, 'offline')
   assert.equal(server.log.spawns.length, 0)
+})
+
+test('at the ask level Codex asks before commands and file changes; Yan decides inside the folder, the rest is declined', async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'airoom-codex-ask-'))
+  t.after(() => rm(folder, { recursive: true, force: true }))
+  const server = fakeServer({ during: [
+    ['item/started', { item: { type: 'fileChange', id: 'fc-1', changes: [{ path: join(folder, 'a.txt'), kind: { type: 'add' } }] } }],
+    ['server/request', { method: 'item/fileChange/requestApproval', params: { itemId: 'fc-1' } }]] })
+  const seat = await seatWith(t, server)
+  const report = await seat.probe({ selection, access: { level: 'ask', workspace: folder } })
+  const permit = await report.authorize({ taskId: 'T', opId: 'T/codex', selection })
+  assert.deepEqual([server.log.threadStart.approvalPolicy, server.log.threadStart.sandbox], ['untrusted', 'workspace-write'])
+  const asked = []
+  const result = await permit.execute({ text: '写文件', handoffs: [], approve: async request => { asked.push(request); return true } })
+  await report.dispose()
+  assert.equal(server.log.turnInput.approvalPolicy, 'untrusted')
+  assert.deepEqual(asked, [{ kind: 'edit', summary: '修改 ' + join(folder, 'a.txt') }])
+  assert.deepEqual(server.log.answers, [{ decision: 'accept' }])
+  assert.equal(result.text, '收到')
+  assert.ok(result.activity.includes('已允许：修改 ' + join(folder, 'a.txt')))
+
+  const outside = fakeServer({ during: [['server/request', { method: 'item/commandExecution/requestApproval', params: { command: 'ls', cwd: '/etc' } }]] })
+  const other = await seatWith(t, outside)
+  const second = await other.probe({ selection, access: { level: 'ask', workspace: folder } })
+  const permit2 = await second.authorize({ taskId: 'T', opId: 'T/codex', selection })
+  let calls = 0
+  const declined = await permit2.execute({ text: '看看', handoffs: [], approve: async () => { calls++; return true } })
+  await second.dispose()
+  assert.equal(calls, 0)
+  assert.deepEqual(outside.log.answers, [{ decision: 'decline' }])
+  assert.ok(declined.activity.includes('自动拒绝：运行 ls'))
+})
+
+test('steering adds Yan\'s words to the running turn with turn/steer', async t => {
+  const server = fakeServer({ hang: true })
+  const seat = await seatWith(t, server)
+  const report = await seat.probe({ selection })
+  const permit = await report.authorize({ taskId: 'T', opId: 'T/codex', selection })
+  let steer
+  const controller = new AbortController()
+  const running = permit.execute({ text: '写', handoffs: [], onSteerReady: fn => { steer = fn }, signal: controller.signal })
+  while (!steer) await new Promise(resolve => setTimeout(resolve, 5))
+  assert.equal(await steer('改短一点'), true)
+  assert.equal(server.log.steer.expectedTurnId, 'turn-1')
+  assert.match(server.log.steer.input[0].text, /途中补充[\s\S]*改短一点/)
+  controller.abort()
+  const result = await running
+  await report.dispose()
+  assert.ok(result.activity.includes('Yan 中途补充：改短一点'))
 })

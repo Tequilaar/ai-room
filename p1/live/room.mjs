@@ -37,7 +37,11 @@ export const defaultRouter = Object.freeze({ seat: 'claude', model: 'claude-haik
 // In a discussion round a seat may answer only PASS: it has nothing to add.
 export const isPass = text => typeof text === 'string' && /^[\s`*"'“”「」【】（）()]*pass[\s`*"'“”「」【】（）().。!！]*$/i.test(text)
 // What a seat may do besides answering in text, inside the room's working folder.
-export const accessLevels = Object.freeze(['text', 'read', 'write'])
+// 'ask': may read, write and run commands in the folder, but edits and commands wait for Yan's approval.
+export const accessLevels = Object.freeze(['text', 'read', 'ask', 'write'])
+// Seats whose official client can stop and ask the room before a step (Neon's stream mode cannot).
+export const askingSeats = Object.freeze(['claude', 'codex'])
+const approvalTimeoutMs = 10 * 60 * 1000
 const sameAccess = (a, b) => (a?.level ?? 'text') === (b?.level ?? 'text') && (a?.workspace ?? null) === (b?.workspace ?? null)
 const names = { neon: '基米氖', claude: 'Claude', codex: 'Codex' }
 // Seat-to-seat hand-offs: a reply line that starts with @name (outside code) asks that seat next.
@@ -173,6 +177,9 @@ function apply(view, event, mode) {
       if (index < 0) throw error('删除的房间记忆不存在。', 503)
       view.memory.splice(index, 1)
     } else throw error('房间记忆记录无效。', 503)
+  } else if (['approval', 'approval_result', 'steered'].includes(kind)) {
+    // Approvals asked and answered while a seat was replying, and words Yan added mid-reply. Room-level records.
+    if (taskId !== null || opId !== null) throw error('审批或补充记录无效。', 503)
   } else if (kind === 'undone') {
     const source = view.events.find(e => e.event_id === event.ref)
     if (taskId !== null || !source?.files?.changed?.length || view.undone.includes(event.ref)) throw error('撤销记录无效。', 503)
@@ -329,6 +336,9 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
     workspace: null, mentions: false, roles: structuredClone(defaultRoles), router: { ...defaultRouter }, memory: [], undone: [], queue: [], events: [], task: null }
   const defaultWorkspace = join(directory, 'workspace')
   const snapshots = createSnapshots(join(directory, 'snapshots.git'))
+  // Requests waiting for Yan's approval while a seat replies. Not in the ledger until asked or answered.
+  const approvals = new Map()
+  let approvalSerial = 0
   let title = null
   let closing = false
   let fault = false
@@ -373,7 +383,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
       const event = { seq, event_id: 'evt-' + seq, taskId: next.task?.id ?? null,
         seat: next.task?.seat ?? null, opId: next.task?.opId ?? null, ...change }
       event.at ??= new Date().toISOString()
-      event.actor = event.kind === 'memory' ? event.by ?? 'yan'
+      event.actor = ['memory','approval','approval_result','steered'].includes(event.kind) ? event.by ?? 'yan'
         : ['queued','original'].includes(event.kind) && event.mentionedBy ? event.mentionedBy.seat
         : ['message','original','selection','credits','auto','access','workspace','mentions','roles','router','resume','abort','queued','exported'].includes(event.kind) ||
           (event.kind === 'session' && !event.auto) || (event.kind === 'unqueued' && event.byYan) ? 'yan'
@@ -473,7 +483,8 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
       sessions: Object.fromEntries(seats.map(seat => [seat,{ continues: mode === 'local' && Boolean(seatMemory(seat)) }])),
       catalogs: Object.fromEntries(seats.map(seat => [seat, structuredClone(catalogs.get(seat) ?? null)])),
       quotas: Object.fromEntries(seats.map(seat => [seat, structuredClone(quotas.get(seat) ?? null)])),
-      live: live && view.task?.opId === live.opId ? { ...live } : null,
+      live: live && view.task?.opId === live.opId ? { opId: live.opId, seat: live.seat, text: live.text, canSteer: typeof live.steer === 'function' } : null,
+      approvals: [...approvals.values()].map(({ id, seat, kind, summary, at }) => ({ id, seat, kind, summary, at })),
       workspaceInUse: view.workspace ?? defaultWorkspace, workspaceIsDefault: !view.workspace,
       routing: routing ? { ...routing } : null, presets: rolePresets }
   }
@@ -516,6 +527,34 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
     }
     try { await runSeat(signal,check) }
     finally { if (dispose) await dispose() }
+  }
+
+  // A seat at the ask level wants to change a file or run a command: the room records the request and waits
+  // for Yan. No answer within ten minutes, a stopped turn or a closed room all mean no.
+  function askYan(seat, opId, request, signal) {
+    return new Promise(resolve => {
+      if (closing || fault || signal?.aborted) return resolve(false)
+      const id = 'apr-' + (++approvalSerial) + '-' + randomUUID().slice(0, 8)
+      const summary = String(request?.summary ?? '').slice(0, 300) || '一项操作'
+      const kind = request?.kind === 'command' ? 'command' : 'edit'
+      const settle = (allow, note, by) => {
+        const entry = approvals.get(id)
+        if (!entry) return
+        approvals.delete(id)
+        clearTimeout(entry.timer)
+        signal?.removeEventListener('abort', onAbort)
+        if (note && !closing && !fault) { try { commit({ kind:'approval_result', taskId:null, seat:null, opId:null, ref:id, allow, by, text:note }) } catch {} }
+        resolve(allow)
+      }
+      const onAbort = () => settle(false, null)
+      const timer = setTimeout(() => settle(false, names[seat] + ' 的请求十分钟没有答复，已拒绝：' + summary, 'system'), approvalTimeoutMs)
+      approvals.set(id, { id, seat, opId, kind, summary, at: new Date().toISOString(), timer, settle })
+      signal?.addEventListener('abort', onAbort, { once: true })
+      try {
+        commit({ kind:'approval', taskId:null, seat:null, opId:null, ref:id, by:seat, aboutOp:opId, request:{ kind, summary },
+          text:names[seat] + ' 请求' + (kind === 'command' ? '运行命令' : '改动文件') + '：' + summary })
+      } catch { settle(false, null) }
+    })
   }
 
   async function runSeat(signal,check) {
@@ -599,6 +638,8 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
         roles: view.task.scope ? undefined : { order: view.task.order ?? seats, parts: view.roles.parts },
         mentions: view.mentions && ['single','round'].includes(view.task.scope) && (view.task.hop ?? 0) < mentionLimit,
         ...(view.task.mentionedBy ? {askedBy:view.task.mentionedBy.seat} : {}), onText, signal,
+        approve: request => askYan(seat, opId, request, signal),
+        onSteerReady: fn => { if (live?.opId === opId && typeof fn === 'function') live.steer = fn },
         memory: { notes: view.memory.filter(item => !resumed || item.seq > memory.seenThrough).map(({ note, by }) => ({ note, by })), fresh: !resumed },
         // After a pause or abort, the seat reports whether its CLI confirmed that the turn stopped.
         onStopped: confirmed => {
@@ -966,9 +1007,11 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
       }
       case 'access':
         if (!seats.includes(cmd.seat) || !accessLevels.includes(cmd.level)) throw error('请提供有效席位和权限。',400)
+        if (cmd.level === 'ask' && !askingSeats.includes(cmd.seat)) throw error(names[cmd.seat] + ' 的官方客户端在房间用的模式下不能先停下来问你，不能选“改动前问我”。',400)
         if (view.access[cmd.seat] !== cmd.level) {
           commit({ kind:'access', seat:cmd.seat, taskId:null, opId:null, level:cmd.level,
-            text:{ text:'这一席只回文字。', read:'这一席可以读取工作文件夹里的文件。', write:'这一席可以读取和修改工作文件夹里的文件。' }[cmd.level] })
+            text:{ text:'这一席只回文字。', read:'这一席可以读取工作文件夹里的文件。', write:'这一席可以读取和修改工作文件夹里的文件。',
+              ask:'这一席可以读取工作文件夹里的文件；改文件和运行命令前先问 Yan。' }[cmd.level] })
           lastChecks.delete(cmd.seat)
         }
         break
@@ -1000,6 +1043,26 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
         if (routing) throw error('上一条消息还在自动分派，请稍候。')
         commit({ kind:'message', taskId:null, seat:null, opId:null, text:cmd.text })
         routeMessage(view.events.at(-1))
+        break
+      }
+      case 'approve': {
+        const entry = approvals.get(cmd.id)
+        if (!entry || typeof cmd.allow !== 'boolean') throw error('这个请求已经处理过或已失效。',404)
+        entry.settle(cmd.allow, (cmd.allow ? '已允许 ' : '已拒绝 ') + names[entry.seat] + '：' + entry.summary, 'yan')
+        break
+      }
+      case 'steer': {
+        if (!textValue(cmd.text)) throw error('请输入要补充的内容。',400)
+        const current = live && view.task?.opId === live.opId ? live : null
+        if (!current) throw error('现在没有正在回复的席位。')
+        if (typeof current.steer === 'function' && await current.steer(cmd.text)) {
+          commit({ kind:'steered', taskId:null, seat:null, opId:null, aboutOp:current.opId, toSeat:current.seat, by:'yan', note:cmd.text,
+            text:'在 ' + names[current.seat] + ' 回复途中补充：' + cmd.text })
+        } else {
+          // A seat that cannot take words mid-reply gets them as its next message, right after this turn.
+          commit({ kind:'queued', taskId:null, seat:null, opId:null, front:true, hop:0, request:{ type:'ask', seat:current.seat, text:'（补充上一条）' + cmd.text },
+            text:'补充给 ' + names[current.seat] + '：这一席不能中途接收，会在这一轮结束后发出' })
+        }
         break
       }
       case 'undo': {

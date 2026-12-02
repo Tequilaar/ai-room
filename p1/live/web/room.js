@@ -13,11 +13,12 @@ const kinds = {
   queued: '排队', unqueued: '取消排队', notice: '房间提示', access: '权限设置', workspace: '工作文件夹', mentions: '互相点名设置', intent: '派发意图', receipt: '回执', artifact: '产物', handoff: '交接',
   blocked: '已阻断', interrupted: '中断', recovered: '恢复核对', resume: '核对后继续', pause: '暂停派发', abort: '中止',
   complete: '完成', completed: '完成', decision: '决定', task_started: '任务开始',
-  roles: '分工设置', router: '分派设置', routed: '自动分派', memory: '房间记忆', exported: '导出纪要', undone: '撤销改动'
+  roles: '分工设置', router: '分派设置', routed: '自动分派', memory: '房间记忆', exported: '导出纪要', undone: '撤销改动',
+  approval: '请求批准', approval_result: '批准结果', steered: '中途补充'
 }
 // Conversation records get a full body; the room's own bookkeeping is one line each.
 const talk = new Set(['original', 'message', 'artifact', 'queued'])
-const alerts = new Set(['blocked', 'interrupted', 'notice', 'routed', 'recovered', 'memory', 'exported', 'undone'])
+const alerts = new Set(['blocked', 'interrupted', 'notice', 'routed', 'recovered', 'memory', 'exported', 'undone', 'approval', 'approval_result', 'steered'])
 const forcing = new Set()
 const tabs = ['seats', 'roles', 'room', 'detail']
 const store = {
@@ -38,7 +39,8 @@ const creditNotes = {
 }
 const autoNote = '开：你在房间里发言时，这一席会看到并决定回应或略过。每次发言最多多用这一席一次额度。'
 const catalogRequested = new Set()
-const accessLabels = { text: '只回文字', read: '可读工作文件夹', write: '可读写工作文件夹' }
+const accessLabels = { text: '只回文字', read: '可读工作文件夹', ask: '可读写，改动和命令先问我', write: '可读写工作文件夹' }
+const askingSeats = ['claude', 'codex']
 const seatFields = new Map()
 const rosterLines = new Map()
 let snapshot = null
@@ -192,7 +194,7 @@ function initSeats() {
     accessPick.id = 'access-' + seat
     accessPick.disabled = true
     accessPick.setAttribute('aria-label', names[seat] + ' 能做什么')
-    accessPick.append(...Object.entries(accessLabels).map(([value, text]) => option(value, text)))
+    accessPick.append(...Object.entries(accessLabels).filter(([value]) => value !== 'ask' || askingSeats.includes(seat)).map(([value, text]) => option(value, text)))
     accessPick.addEventListener('change', () => mutate({ type: 'access', seat, level: accessPick.value }))
     accessLabel.append(accessPick)
     const autoLine = elt('label', 'check')
@@ -330,6 +332,10 @@ function updateButtons() {
   for (const button of byId('memory-list').querySelectorAll('button')) button.disabled = locked
   byId('router-save').disabled = locked || !routerDirty
   byId('note').disabled = locked || blank
+  const live = snapshot?.live
+  byId('steer').hidden = !live
+  byId('steer').disabled = locked || blank || !live
+  if (live) byId('steer').textContent = live.canSteer ? '中途补充给 ' + names[live.seat] : '补充给 ' + names[live.seat] + '（这一轮后发出）'
   const autoSeats = seats.filter(seat => snapshot?.auto?.[seat])
   byId('note').textContent = !autoSeats.length || halted ? '发言' : (working ? '发言（讨论排队）· ' : '发言 · ') + autoSeats.map(seat => names[seat]).join('、') + ' 可回应'
   byId('next').hidden = hasOpenTask || !snapshot?.queue?.length
@@ -518,6 +524,29 @@ function showQueue(data) {
   }))
 }
 
+// Steps a seat wants to take at the ask level, waiting for Yan.
+function showApprovals(data) {
+  const box = byId('approvals')
+  const items = data.approvals ?? []
+  box.hidden = !items.length
+  box.replaceChildren(...items.map(item => {
+    const row = elt('div', 'approval')
+    row.dataset.seat = item.seat
+    const what = elt('span', 'what')
+    what.append(elt('b', '', names[item.seat] + (item.kind === 'command' ? ' 想运行命令：' : ' 想改动文件：')), elt('code', '', item.summary))
+    const allow = elt('button', 'small allow', '允许')
+    const deny = elt('button', 'small', '拒绝')
+    for (const [button, value] of [[allow, true], [deny, false]]) {
+      button.type = 'button'
+      button.dataset.id = item.id
+      button.disabled = busy || needRefresh
+      button.addEventListener('click', () => mutate({ type: 'approve', id: item.id, allow: value }))
+    }
+    row.append(elt('span', 'seat-dot'), what, deny, allow)
+    return row
+  }))
+}
+
 function showLive(data) {
   const box = byId('live')
   const live = data.live
@@ -683,6 +712,7 @@ function apply(data, force = false) {
   showRouting(data)
   if (changed) renderEvents(data.events)
   showLive(data)
+  showApprovals(data)
   if (stick) thread.scrollTop = thread.scrollHeight
   showRooms(data)
   showQueue(data)
@@ -796,6 +826,12 @@ byId('thread').classList.toggle('compact', byId('compact').checked)
 byId('compact').addEventListener('change', () => {
   byId('thread').classList.toggle('compact', byId('compact').checked)
   store.set('ai-room:compact', byId('compact').checked ? '1' : '0')
+})
+byId('steer').addEventListener('click', () => {
+  const draft = byId('task-text')
+  const original = draft.value
+  if (!original.trim() || !snapshot?.live) return
+  mutate({ type: 'steer', text: original }, () => { if (draft.value === original) draft.value = '' })
 })
 byId('export').addEventListener('click', () => mutate({ type: 'export', since: 'all' }, () => {}, true))
 byId('export-new').addEventListener('click', () => mutate({ type: 'export', since: 'new' }, () => {}, true))
