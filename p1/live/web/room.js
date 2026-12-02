@@ -293,7 +293,6 @@ function clock(at) {
 
 function quotaText(seat, data) {
   const reading = data.quotas?.[seat]
-  if (seat === 'neon' && !reading) return '额度：官方 CLI 不提供读数'
   if (!reading) return '额度：尚无读数，点名一次后显示'
   const used = Number(/(\d+)%/.exec(reading.quota)?.[1])
   const warn = seat === 'codex' && !data.credits?.codex && used >= 85 ? '。到 95% 会在发送前停下，除非开启下方 credits' : ''

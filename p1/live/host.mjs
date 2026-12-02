@@ -7,6 +7,8 @@ import { openRoomSet } from './rooms.mjs'
 import { createNeonSeat } from './providers/neon/seat.mjs'
 import * as claude from './providers/claude/index.mjs'
 import { createCodexSeat } from './providers/codex/seat.mjs'
+import { join } from 'node:path'
+import { createActivityWriter, defaultActivityFile } from './activity.mjs'
 
 const assets = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
@@ -23,12 +25,25 @@ const limit = 64 * 1024
 export const stateDirectory = fileURLToPath(new URL('./state/',import.meta.url))
 const codex = createCodexSeat()
 const neon = createNeonSeat()
-export function openLocalRoom(directory = stateDirectory) {
-  return openRoom({ directory, mode: 'local', providers: {neon, claude, codex} })
+export function openLocalRoom(directory = stateDirectory, onChange) {
+  return openRoom({ directory, mode: 'local', providers: {neon, claude, codex}, onChange })
 }
 // All rooms kept in a state directory; the window and the terminal open the current one.
-export function openLocalRooms(directory = stateDirectory) {
-  return openRoomSet({ directory, open: openLocalRoom })
+// What each seat is doing is mirrored to an activity file other local apps can read (see activity.mjs):
+// for the real state folder in ~/Library/Application Support/AI Room/, otherwise beside the rooms.
+export async function openLocalRooms(directory = stateDirectory) {
+  const file = process.env.AIROOM_ACTIVITY_FILE || (directory === stateDirectory ? defaultActivityFile : join(directory, 'activity.json'))
+  const writer = file === 'off' ? null : createActivityWriter(file, { stateDirectory: directory })
+  let set = null
+  const changed = () => { if (set) writer?.write(() => set.snapshot()) }
+  set = await openRoomSet({ directory, open: dir => openLocalRoom(dir, changed) })
+  changed()
+  // Opening or creating a room changes what the file should show even before anything is recorded there.
+  const { create, switchTo } = set
+  return Object.assign(set, {
+    create: async name => { const result = await create(name); changed(); return result },
+    switchTo: async id => { const result = await switchTo(id); changed(); return result },
+  })
 }
 // A single already-open room behaves as a set of one (tests and the protocol-fixture mode).
 function asSet(target) {

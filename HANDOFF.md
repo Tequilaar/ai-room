@@ -4,7 +4,7 @@
 
 ## 目标
 
-在现有的 Mac 用户下打开一个应用，Yan 和三席（基米氖 Gemini Neon、Claude、Codex）在同一个群聊房间里：单独点名、三席接力、主动讨论、席位互相点名，必要时让席位读写一个指定的工作文件夹。三席用各自的官方 CLI 和这台 Mac 上已登录的订阅发送。
+在现有的 Mac 用户下打开一个应用，Yan 和三席（基米氖 Gemini Neon、Claude、Codex）在同一个群聊房间里：单独点名、按分工接力、自动分派、主动讨论、席位互相点名，必要时让席位读写一个指定的工作文件夹。三席用各自的官方 CLI 和这台 Mac 上已登录的订阅发送。
 
 ## 用户定下的约束
 
@@ -19,7 +19,11 @@
 
 功能、各席的发送方式、验证情况和已知限制都写在 [p1/live/README.md](./p1/live/README.md)；三席的细节在 `p1/live/providers/*/README.md`。逐项验证记录在 `p1/live/acceptance.json`，账本片段在 `p1/live/real-evidence.json`。
 
-应用在 `p1/live/app/build/AI Room.app`，由 `p1/live/app/build.sh` 构建（不进 git）。房间有两个：“测试记录”（到 2026-12-02 的全部测试历史）和当前的“日常”。
+应用在 `p1/live/app/build/AI Room.app`，由 `p1/live/app/build.sh` 构建（不进 git）。房间有两个：“测试记录”（全部测试历史，真实测试也放这里）和当前的“日常”。
+
+2026-12-02 这一批加了：分工预设（六组 + 自定义）、小模型自动分派（默认 Claude Haiku 5.5，low）、重做的界面（三栏各自滚动、右栏分页、输入框固定在底部）和新图标、给 Pacer Plus 读的活动文件（`~/Library/Application Support/AI Room/activity.json`）。同类项目对比在 [docs/COMPARISON.md](./docs/COMPARISON.md)。
+
+Claude 的 5 小时窗口在最后一次测试后读数是已用 94%。
 
 ## 接手时先做的事
 
@@ -29,10 +33,14 @@
 
 ## 做不到或没有做的
 
-- Claude 不回报实际档位；基米氖没有计费读数；取消后供应商那边是否停止无法确认。
-- Codex 和基米氖的工具不能事先关掉，只能事后停止并作废回复。
-- agy 1.5.21 无法按会话排除全局插件。
-- Claude 席没有命令行工具；要让它跑命令，需要先确认 Claude CLI 的命令沙箱。
+每项的现状和可选方案在 [docs/OPEN-ISSUES.md](./docs/OPEN-ISSUES.md)。要点：
+
+- Codex 和基米氖的工具不能事先关掉，只能事后停止并作废回复（有在执行前拒绝的方案，各需 1–2 条真实消息验证）。
+- 基米氖每条回复的计费读不到，只在发送前读额度。
+- 取消后只有 Claude 和 Codex 能确认已停止。
+- Pacer Plus 读不到基米氖席的数据（它在席位自己的 HOME 里）、也读不了被独占锁住的账本；AI Room 这边已加活动文件，其余在 [docs/PACER-PLUS-HANDOFF.md](./docs/PACER-PLUS-HANDOFF.md)。
+
+已解决：Claude 的生效档位（发送前读）、agy 插件隔离（私有 HOME）、Claude 席的命令行工具（CLI 沙箱里）。
 
 ## 其它目录
 

@@ -1,0 +1,93 @@
+// A small, readable mirror of what each seat is doing, for other local apps such as Pacer Plus.
+// The ledger (room.sqlite) is held with an exclusive lock while the room is open, so readers use this
+// file instead. It holds no message text: seat, model and effort, state, session ids, where each
+// official client keeps that session's own record, and the latest quota reading.
+import { existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+export const schema = 'airoom-activity/1'
+const seats = ['neon', 'claude', 'codex']
+const clients = { neon: 'antigravity-agy', claude: 'claude-code-cli', codex: 'codex-app-server' }
+export const seatFolders = Object.fromEntries(seats.map(seat => [seat, fileURLToPath(new URL('./state/seats/' + seat, import.meta.url))]))
+export const defaultActivityFile = join(homedir(), 'Library', 'Application Support', 'AI Room', 'activity.json')
+
+// Where the official client wrote this session. Claude names its project folder after the working
+// directory; Codex files rollouts by date; the Neon seat runs agy with its own HOME inside the seat folder.
+export function runFileFor(seat, sessionId, { home = homedir(), folders = seatFolders, startedAt } = {}) {
+  if (typeof sessionId !== 'string' || !/^[A-Za-z0-9_-]{6,128}$/.test(sessionId)) return null
+  if (seat === 'claude') return join(home, '.claude', 'projects', folders.claude.replace(/\/+$/, '').replace(/[^A-Za-z0-9]/g, '-'), sessionId + '.jsonl')
+  if (seat === 'neon') return join(folders.neon, 'home', '.gemini', 'antigravity-cli', 'conversations', sessionId + '.db')
+  if (seat === 'codex') {
+    const day = startedAt ? new Date(startedAt) : new Date()
+    for (const delta of [0, -1, 1]) {
+      const date = new Date(day.getTime() + delta * 86400000)
+      const folder = join(home, '.codex', 'sessions', String(date.getFullYear()), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0'))
+      try {
+        const found = readdirSync(folder).find(name => name.endsWith('-' + sessionId + '.jsonl'))
+        if (found) return join(folder, found)
+      } catch { /* No sessions that day. */ }
+    }
+    return null
+  }
+  return null
+}
+
+const ended = { receipt: 'done', blocked: 'blocked', interrupted: 'interrupted', skipped: 'skipped' }
+
+export function activityFrom(state, { now = new Date(), stateDirectory = null, home, folders } = {}) {
+  const here = state.rooms?.list?.find(room => room.id === state.rooms.current)
+  const running = state.task && ['ready', 'running'].includes(state.task.state)
+  const report = {}
+  for (const seat of seats) {
+    const mine = state.events.filter(event => event.seat === seat && (event.kind === 'dispatch' || ended[event.kind]))
+    const dispatch = mine.findLast(event => event.kind === 'dispatch')
+    const last = mine.at(-1)
+    const receipt = dispatch && state.events.findLast(event => event.kind === 'receipt' && event.opId === dispatch.opId)
+    const sessionId = receipt?.nativeSessionId ?? dispatch?.nativeSessionId ?? null
+    const replying = state.live?.seat === seat || (running && state.task.seat === seat && last?.kind === 'dispatch')
+    report[seat] = {
+      client: clients[seat],
+      model: state.selections?.[seat]?.model ?? null,
+      effort: state.selections?.[seat]?.effort ?? null,
+      state: replying ? 'replying' : last ? (ended[last.kind] ?? 'unknown') : 'idle',
+      access: state.access?.[seat] ?? 'text',
+      lastRun: dispatch ? {
+        opId: dispatch.opId, taskId: dispatch.taskId, startedAt: dispatch.at ?? null,
+        finishedAt: receipt?.at ?? null,
+        model: receipt?.selection?.model ?? dispatch.selection?.model ?? null,
+        effort: receipt?.selection?.effort ?? dispatch.selection?.effort ?? null,
+        sessionId, runFile: runFileFor(seat, sessionId, { home, folders, startedAt: dispatch.at }),
+      } : null,
+      quota: state.quotas?.[seat]?.quota ?? null,
+      quotaAt: state.quotas?.[seat]?.at ?? null,
+    }
+  }
+  return {
+    schema, app: 'AI Room', updatedAt: now.toISOString(), stateDirectory,
+    room: { id: state.roomId ?? null, name: here?.name ?? null },
+    task: state.task ? { id: state.task.id, state: state.task.state, scope: state.task.scope ?? 'relay', seat: state.task.seat ?? null } : null,
+    routing: state.routing ? { seat: state.routing.seat, model: state.router?.model ?? null, effort: state.router?.effort ?? null } : null,
+    seats: report,
+  }
+}
+
+// Writes are atomic (temporary file, then rename) and one at a time; the newest state wins.
+export function createActivityWriter(file, options = {}) {
+  let running = false, again = null
+  async function write(read) {
+    if (running) { again = read; return }
+    running = true
+    try {
+      for (let next = read; next; next = again, again = null) {
+        const state = await next()
+        const text = JSON.stringify(activityFrom(state, options), null, 1) + '\n'
+        if (!existsSync(dirname(file))) mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+        writeFileSync(file + '.tmp', text, { mode: 0o600 })
+        renameSync(file + '.tmp', file)
+      }
+    } catch { /* The mirror is best effort; the ledger stays the record. */ } finally { running = false }
+  }
+  return { write }
+}

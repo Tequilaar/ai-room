@@ -1,9 +1,9 @@
 {
- "verified": "2026-12-02T01:05:00+01:00",
+ "verified": "2026-12-02T03:30:00+01:00",
  "runtime": "v24.20.0",
  "offline_tests": {
-  "tests": 95,
-  "pass": 95,
+  "tests": 102,
+  "pass": 102,
   "fail": 0,
   "by_suite": [
    {
@@ -41,6 +41,10 @@
    {
     "suite": "p1/live/web/markdown.test.mjs",
     "note": "see command"
+   },
+   {
+    "suite": "p1/live/activity.test.mjs",
+    "note": "see command"
    }
   ],
   "command": "node --test p1/live/*.test.mjs p1/live/providers/*.test.mjs p1/live/providers/*/*.test.mjs p1/live/wire-test/*.test.mjs p1/live/web/*.test.mjs",
@@ -56,23 +60,25 @@
    "single-seat",
    "round",
    "rooms",
-   "queue"
+   "queue",
+   "roles"
   ],
   "scope": "Real Chrome with a temporary profile; production room with sending switched off, plus the in-memory seat stand-ins."
  },
  "real_provider_messages": {
   "through_the_room": {
-   "claude": 10,
-   "codex": 10,
-   "neon": 13,
-   "total": 33,
-   "ledger": "p1/live/state/room.sqlite, room 测试记录 (not in git)"
+   "claude": 15,
+   "codex": 11,
+   "neon": 15,
+   "total": 41,
+   "ledger": "p1/live/state/room.sqlite, room 测试记录 (not in git)",
+   "note": "Claude includes two routing calls on claude-haiku-5-5 (low)."
   },
   "direct_cli_diagnostics": {
-   "claude": 2,
+   "claude": 4,
    "neon": 4,
    "codex": 0,
-   "note": "Format checks while wiring the seats; not in the room ledger."
+   "note": "Format and enforcement checks while wiring the seats (including the Claude permission and sandbox checks); not in the room ledger."
   }
  },
  "real_verifications": [
@@ -159,15 +165,51 @@
   {
    "what": "Neon plugin exclusion",
    "ledger": "not recorded (offline, synthetic HOME)",
-   "result": "not effective in agy 1.5.21: a marker plugin still loads; the exclusion file was removed from the seat"
+   "result": "not effective in agy 1.5.21 through a workspace exclusion file; replaced by a private HOME for the seat (see the next entry)"
+  },
+  {
+   "what": "Claude applied model, effort and usage read before sending",
+   "ledger": "#196-#200",
+   "result": "get_settings and get_usage on the same CLI process matched the choice; the message went out after the check"
+  },
+  {
+   "what": "Claude command tool in the CLI sandbox",
+   "ledger": "#201-#207",
+   "result": "ran ls and created bash.txt in the working folder; outside read refused, outside write \"operation not permitted\" and network blocked in direct CLI checks"
+  },
+  {
+   "what": "Codex with other MCP servers off",
+   "ledger": "#208-#212",
+   "result": "only pacer_progress left on, confirmed with mcpServerStatus/list; reply accepted"
+  },
+  {
+   "what": "Neon with a private HOME (only the Pacer plugin)",
+   "ledger": "#213-#225",
+   "result": "#215 stopped because the private home lacked the Pacer allow rule; with it, #221 read and wrote in the folder and reported progress"
+  },
+  {
+   "what": "Automatic routing with a small model",
+   "ledger": "#226-#234",
+   "result": "claude-haiku-5-5 (low) sent a question to Claude, which answered; a notice needed no reply"
+  },
+  {
+   "what": "Activity file for other local apps",
+   "ledger": "not recorded (read-only)",
+   "result": "run-file paths for the latest Claude, Codex and Neon runs in 测试记录 all exist"
+  },
+  {
+   "what": "macOS app with the new layout",
+   "ledger": "not recorded",
+   "result": "AIROOM_SNAPSHOT self-check loaded the real room in the app window"
   }
  ],
  "evidence": "p1/live/real-evidence.json",
  "not_verified": [
-  "Claude reports no effective effort; it is recorded as requested.",
-  "Neon output carries no billing or quota reading; whether credits are used rests on the useG1Credits setting passed per session.",
-  "Codex and Neon cannot have their tools switched off; a reply that uses a tool is refused instead.",
-  "Whether a cancelled turn also stopped on the provider's side is unknown.",
-  "Claude was never seen attempting a read outside the folder, so the CLI permission rule that would deny it was not exercised for real."
+  "Neon still reports no per-reply billing; a quota reading is taken before sending.",
+  "Codex and Neon tools cannot be switched off beforehand; a reply that uses a disallowed tool is refused afterwards.",
+  "Whether a cancelled turn stopped on the provider side is confirmed by the official client for Claude and Codex only; for Neon the process is ended.",
+  "Claude was never seen attempting a read outside the folder through the room; the deny rule was checked with the CLI directly.",
+  "Routing has no room context beyond the message itself.",
+  "Options for each item are in docs/OPEN-ISSUES.md."
  ]
 }

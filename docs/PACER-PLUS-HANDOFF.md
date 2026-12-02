@@ -1,0 +1,109 @@
+# 交接给 Pacer Plus：读取 AI Room 各席的型号和运行数据
+
+2026-12-02。写给维护 Pacer Plus 的人（或 Agent）。目标：Pacer Plus 能分清 AI Room 里每一席是谁、用哪个型号和档位、正在做什么、这次运行的原始记录在哪，并能读到额度。
+
+## 1. AI Room 怎么跑三席
+
+AI Room 是本机应用（`p1/live/`，Node 24），每席直接调用官方客户端，走本机订阅登录，不用 API key。房间记录在 `p1/live/state/**/room.sqlite`。
+
+| 席位 | 官方客户端和启动方式 | 工作目录 | 这一席的原始会话记录 |
+|---|---|---|---|
+| Claude | `~/.local/bin/claude`，`-p` + stream-json 输入输出，`--safe-mode --setting-sources '' --strict-mcp-config` | `p1/live/state/seats/claude` | `~/.claude/projects/-Users-<…>-AI-Room-p1-live-state-seats-claude/<会话 id>.jsonl` |
+| Codex | ChatGPT.app 内置的 `codex app-server`（JSON-RPC），HOME 是用户自己的 | `p1/live/state/seats/codex` | `~/.codex/sessions/<年>/<月>/<日>/rollout-…-<thread id>.jsonl` |
+| 基米氖（反重力 Neon） | `agy` 的 stream-json 模式，**HOME 指向席位自己的私有目录**（只把 `~/Library` 链过去以沿用登录，只链接 `codex-pacer` 一个插件） | `p1/live/state/seats/neon` | `p1/live/state/seats/neon/home/.gemini/antigravity-cli/conversations/<对话 id>.db` |
+
+基米氖用私有 HOME，是因为 agy 1.5.21 不认工作区的插件排除清单，又不能改全局插件设置；这样其他全局插件和 MCP 进不来。
+
+## 2. 现在每席和 Pacer 的接法
+
+| 席位 | 进度上报 | 说明 |
+|---|---|---|
+| Codex | ✅ `pacer_progress` MCP（来自 `~/.codex/config.toml`，`CodexPacerIsland --codex-progress-mcp ~/.codex`，环境变量 `PACER_CODEX_PROGRESS_OWNER`） | AI Room 用 `-c mcp_servers.<名>.enabled=false` 逐个关掉其他 MCP，只留它；发送前用 `mcpServerStatus/list` 核实 |
+| 基米氖 | ✅ `codex-pacer` 插件（`CodexPacerIsland --task-progress-mcp --pacer-progress-flag ~/.gemini/config/pacer-progress/enabled`，绝对路径） | 插件链接进私有 HOME；会话设置里放行 `mcp(codex-pacer_pacer_progress/report_progress)` 这一个调用 |
+| Claude | ❌ 没有 | `--strict-mcp-config` 不加载任何 MCP；这一席默认只回文字，不开工具 |
+
+## 3. 读写失败的记录
+
+| 现象 | 原因 | 现状 |
+|---|---|---|
+| 基米氖在私有 HOME 里调用 Pacer 被拒，整条回复作废（房间记录 #215） | 私有 HOME 没有全局的 MCP 放行规则 | AI Room 在会话设置里放行 `report_progress`，#221–222 已真实通过 |
+| 更早：基米氖调用 Pacer 后 AI Room 把回复判成失败 | agy 的工具步骤里 `tool_info` 有时是对象不是字符串 | AI Room 已兼容两种格式，Pacer 调用会记进“动手记录” |
+| Codex 的 `mcp_servers={}` 没能关掉已配置的 MCP | 这个写法不覆盖用户配置里的条目 | 改成逐个 `enabled=false`，只留 `pacer_progress` |
+| **Pacer 读不到基米氖席的运行数据** | Pacer 在 `~/.gemini/antigravity…` 下找 agy 的数据；基米氖席的对话、presence、mcp 状态都写在私有 HOME `p1/live/state/seats/neon/home/.gemini/antigravity-cli/` 下 | 需要 Pacer 这边处理，见第 5 节 |
+| **Pacer 读不了房间账本** | `room.sqlite` 用 SQLite 独占锁打开，房间开着时别的进程读不了 | AI Room 新增了活动文件，见第 4 节 |
+| Claude 席没有进度环 | 这一席不加载 MCP | 原始记录在 `~/.claude/projects/` 下，Pacer 能读；要进度环见第 5 节方案 E |
+
+## 4. AI Room 新增的活动文件（已实现）
+
+位置：`~/Library/Application Support/AI Room/activity.json`（只在正式状态目录下写这里；测试和其他目录写在该目录的 `activity.json`；环境变量 `AIROOM_ACTIVITY_FILE` 可改路径，设为 `off` 关闭）。
+
+- 每次房间记录变化、开始或结束自动分派、切换或新建房间时重写；先写临时文件再改名，读到的总是完整 JSON。权限 600。
+- **不含任何消息正文**，只有席位、型号、状态、会话 id、文件路径和额度读数。
+- 只反映当前打开的房间。
+- 代码：`p1/live/activity.mjs`，测试：`p1/live/activity.test.mjs`。
+
+示例（字段都在，值是示意）：
+
+```json
+{
+ "schema": "airoom-activity/1",
+ "app": "AI Room",
+ "updatedAt": "2026-12-02T01:35:20.000Z",
+ "stateDirectory": "/Users/<你>/Projects/AI Room/p1/live/state/",
+ "room": { "id": "first", "name": "测试记录" },
+ "task": { "id": "task-…", "state": "running", "scope": "single", "seat": "codex" },
+ "routing": null,
+ "seats": {
+  "codex": {
+   "client": "codex-app-server",
+   "model": "gpt-6.2-astra", "effort": "high",
+   "state": "replying",
+   "access": "text",
+   "lastRun": {
+    "opId": "…", "taskId": "task-…", "startedAt": "…", "finishedAt": null,
+    "model": "gpt-6.2-astra", "effort": "high",
+    "sessionId": "01a2342d-…",
+    "runFile": "/Users/<你>/.codex/sessions/2026/12/02/rollout-…-01a2342d-….jsonl"
+   },
+   "quota": "5 小时窗口已用 12% · 本周已用 30%", "quotaAt": "…"
+  },
+  "claude": { "client": "claude-code-cli", "…": "同上" },
+  "neon": { "client": "antigravity-agy", "…": "同上" }
+ }
+}
+```
+
+字段含义：
+
+- `model` / `effort`：房间里这一席当前选定的型号和档位。`lastRun.model` / `effort`：最近一次运行回执里记录的型号和档位（三席都核对过应答型号，不符的回复不会采用）。
+- `state`：`idle` 还没跑过；`replying` 正在回复；`done` 最近一次已收到回执；`blocked` 发送前被拦下（额度、登录、型号不符等）；`interrupted` 中断待核对；`skipped` 讨论轮里没参与。
+- `routing`：自动分派进行中时，判断用的席位、型号、档位（默认 Claude Haiku 5.5，low）。分派这一步不单独记派发，所以不会出现在 `lastRun`。
+- `runFile`：官方客户端自己写的这次会话记录的绝对路径。Claude 和 Codex 的已用真实记录核对过存在；Codex 按日期目录查找，找不到时为 `null`。
+
+## 5. 建议 Pacer Plus 这边做的（按推荐顺序）
+
+A. **读活动文件**：按 `seats` 显示三席各自的型号、档位、状态和额度；需要 token、耗时等细节时打开 `lastRun.runFile`。这是最省事、也不受独占锁影响的办法。文件不存在就说明 AI Room 没开过新版本。
+
+B. **把基米氖席的私有 HOME 当成额外的 agy 数据根**：`<stateDirectory>/seats/neon/home/.gemini/antigravity-cli/`。可以从活动文件的 `stateDirectory` 推出，或直接用 `seats.neon.lastRun.runFile` 所在目录。只读，不要往里写。
+
+C. **识别 Codex 和 Claude 的 AI Room 会话**：Codex rollout 里的工作目录是 `…/p1/live/state/seats/codex`；Claude 的项目文件夹名以 `-p1-live-state-seats-claude` 结尾。也可以用活动文件里的 `sessionId` 精确对上。
+
+D. **给进度上报带上来源**（需要两边都改）：Pacer 的 MCP 进程读取环境变量 `AIROOM_SEAT`、`AIROOM_ROOM`、`AIROOM_OP`。AI Room 这边 Codex 席可以用 `-c mcp_servers.pacer_progress.env.AIROOM_SEAT="codex"` 传入；基米氖席可以把私有 HOME 里的插件从链接改成带环境变量的副本。Pacer 这边先支持，AI Room 再接。
+
+E. **Claude 席的进度环**（可选）：AI Room 可以给 Claude 席单独放行 Pacer 的 MCP（`--mcp-config` 只写这一个服务器，`--allowedTools` 只放行 `report_progress`）。代价是只回文字的席位也要多一次工具调用。需要 Pacer 告诉 AI Room 用哪个启动参数（Codex 用 `--codex-progress-mcp`，agy 插件用 `--task-progress-mcp`，Claude 应该用哪个）。
+
+不建议：直接读 `room.sqlite`（被独占锁住，而且是 AI Room 的内部格式）；让 AI Room 放弃私有 HOME（会把全局插件和其他 MCP 一起放进来）。
+
+## 6. 怎么验证
+
+1. 打开 AI Room（`p1/live/app/build/AI Room.app`），切到“测试记录”房间。
+2. `cat ~/Library/Application\ Support/AI\ Room/activity.json`，看到三席和当前房间名。
+3. 在房间里点名一席发一条不含私人数据的测试消息；回复期间该席 `state` 是 `replying`，结束后是 `done`，`lastRun.runFile` 指向的文件存在。
+4. Pacer Plus 里应能看到这一席的型号和运行数据；基米氖席的数据来自私有 HOME。
+
+## 7. 相关文件
+
+- `p1/live/activity.mjs`：活动文件的生成和写入。
+- `p1/live/providers/neon/seat.mjs`：私有 HOME（`preparePrivateHome`）、Pacer 放行规则。
+- `p1/live/providers/codex/seat.mjs`：MCP 逐个关闭、`allowedMcp = ['pacer_progress']`。
+- `p1/live/providers/claude/send.mjs`：Claude 席的启动参数。

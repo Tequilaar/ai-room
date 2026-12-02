@@ -286,7 +286,7 @@ function cancellable(work, signal) {
   })
 }
 
-export async function openRoom({ directory, providers, mode = 'local' }) {
+export async function openRoom({ directory, providers, mode = 'local', onChange }) {
   if (!['local', 'protocol-fixture'].includes(mode)) throw error('不支持的房间模式。', 400)
   const db = openLedger(directory, mode)
   let view = { selections: bySeat(null), credits: bySeat(false), auto: bySeat(false), access: bySeat('text'),
@@ -319,6 +319,13 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
   } catch (cause) { db.close(); throw cause }
 
   function revision() { return view.events.length }
+  // Lets the host mirror the room's state elsewhere (the activity file). Calls are coalesced.
+  let changeQueued = false
+  function changed() {
+    if (!onChange || changeQueued) return
+    changeQueued = true
+    setImmediate(() => { changeQueued = false; if (!closing) { try { onChange() } catch {} } })
+  }
   function commit(...changes) {
     const next = { selections: structuredClone(view.selections), credits: structuredClone(view.credits),
       auto: structuredClone(view.auto), access: structuredClone(view.access), workspace: view.workspace, mentions: view.mentions,
@@ -352,6 +359,7 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
       for (const event of batch) insert.run(event.seq, JSON.stringify(event))
       db.exec('COMMIT')
       view = next
+      changed()
     } catch (cause) {
       try { db.exec('ROLLBACK') } catch {}
       fault = true
