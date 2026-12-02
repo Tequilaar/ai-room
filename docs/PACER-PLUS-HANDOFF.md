@@ -115,7 +115,7 @@ C. **识别 Codex 和 Claude 的 AI Room 会话**：Codex rollout 里的工作�
 
 D. **给进度上报带上来源**（需要两边都改）：Pacer 的 MCP 进程读取环境变量 `AIROOM_SEAT`、`AIROOM_ROOM`、`AIROOM_OP`。AI Room 这边 Codex 席可以用 `-c mcp_servers.pacer_progress.env.AIROOM_SEAT="codex"` 传入；基米氖席可以把私有 HOME 里的插件从链接改成带环境变量的副本。Pacer 这边先支持，AI Room 再接。
 
-E. **Claude 席的进度环**：已接上（第 2 节）。还没在真实回复里看过进度环是否亮起，请 Pacer Plus 那边确认。
+E. **Claude 席的进度环**：已接上（第 2 节）。真实验证（房间记录 #391–#396）：Claude 席报告了 5%、50%、100%，Pacer 自己的 `~/.claude/pacer/events.jsonl` 里有这一席会话的 metadata、三次 toolStart 和这三条 progress。进度环在岛上的显示请 Pacer Plus 那边再看一眼。
 
 不建议：直接读 `room.sqlite`（被独占锁住，而且是 AI Room 的内部格式）；让 AI Room 放弃私有 HOME（会把全局插件和其他 MCP 一起放进来）。
 
