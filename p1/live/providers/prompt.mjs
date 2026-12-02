@@ -28,13 +28,22 @@ export function accessNote(access) {
 }
 export const mentionNote = '如果需要别的席位接手，可以在单独一行的开头写 @基米氖、@Claude 或 @Codex，后面写清楚请对方做什么，房间会把这一行转给对方。不需要时不要点名，也不要点名自己。'
 
+export const memoryNote = '有值得整个房间长期记住的决定、约定或规则时，可以在单独一行写“记住：”加一句话，房间会记下来。'
+// The room's long-lived notes. A new session gets all of them; a continued one only those added since its last turn.
+export function memorySection(memory) {
+  if (!memory?.notes?.length) return null
+  return (memory.fresh === false ? '房间记忆里新加了：\n' : '房间记忆（长期有效的决定和规则）：\n') +
+    memory.notes.map(item => '- ' + item.note + '（' + nameOf(item.by) + '）').join('\n')
+}
+
 export const passInstruction = '你没有被单独点名。只在你能补充新东西时发言：回答还没人答好的问题、纠正错误、补上别人漏掉的要点，' +
   '或者 Yan 明显在问你。发言要简短，像群聊。如果没有要补充的，只回复 PASS（四个大写字母，不加任何其它内容）。不要为了附和而发言。'
 
-export function compose({ seat, scope, text, handoffs = [], context, fresh = true, access, mentions = false, askedBy, roles }) {
+export function compose({ seat, scope, text, handoffs = [], context, fresh = true, access, mentions = false, askedBy, roles, memory, review }) {
   const earlier = handoffs.map(item => '【' + nameOf(item.seat) + ' 的产物】\n' + item.text).join('\n\n')
-  const room = unread(context, fresh)
-  const notes = [accessNote(access), mentions && scope !== 'relay' ? mentionNote : null].filter(Boolean)
+  const recalled = memorySection(memory)
+  const room = [recalled, unread(context, fresh)].filter(Boolean).join('\n\n') || null
+  const notes = [accessNote(access), mentions && scope !== 'relay' ? mentionNote : null, memory && memory.fresh !== false ? memoryNote : null].filter(Boolean)
   const who = seats[seat] ? '你在 AI Room 群聊房间里，成员有 Yan（使用者）、基米氖、Claude、Codex。你是 ' + seats[seat].name + ' 席。' : null
   if (scope === 'round' && seats[seat]) {
     // A discussion round: Yan spoke to the room, and this seat decides whether it has anything to add.

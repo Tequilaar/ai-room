@@ -45,3 +45,14 @@ test('in a relay each seat is told its own part and receives the earlier work un
   assert.ok(last.indexOf('【任务原文】\n写通知') < last.indexOf('【基米氖 的产物】\n要点'))
   assert.ok(last.indexOf('【基米氖 的产物】\n要点') < last.indexOf('【Claude 的产物】\n通知稿'))
 })
+
+test('room memory: a new session gets every note and the way to add one; a continued session only the new notes', () => {
+  const notes = [{ note: '接口统一用 JSON', by: 'yan' }, { note: '测试放进测试记录房间', by: 'codex' }]
+  const fresh = compose({ seat: 'claude', scope: 'single', text: '问题', memory: { notes, fresh: true } })
+  assert.match(fresh, /房间记忆（长期有效的决定和规则）：\n- 接口统一用 JSON（Yan）\n- 测试放进测试记录房间（Codex）/)
+  assert.match(fresh, /单独一行写“记住：”/)
+  const later = compose({ seat: 'claude', scope: 'single', text: '问题', fresh: false, memory: { notes: notes.slice(1), fresh: false } })
+  assert.match(later, /房间记忆里新加了：\n- 测试放进测试记录房间（Codex）/)
+  assert.doesNotMatch(later, /单独一行写“记住：”/)
+  assert.equal(compose({ seat: 'claude', scope: 'single', text: '问题', fresh: false, memory: { notes: [], fresh: false } }), '问题')
+})

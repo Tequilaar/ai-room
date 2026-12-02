@@ -81,6 +81,7 @@ input[type=checkbox] { width: auto; margin: 0; accent-color: var(--ink) }
 .conv-head { display: flex; align-items: baseline; gap: 10px; padding: 10px 16px 8px; border-bottom: 1px solid var(--soft) }
 h1 { font-size: 16px; font-weight: 680; letter-spacing: -.2px; overflow-wrap: anywhere }
 .count { color: var(--muted); font: 11px var(--mono) }
+.head-actions { display: flex; gap: 4px }
 .toggle { margin-left: auto; display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted); cursor: pointer; white-space: nowrap }
 .taskbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 7px 16px; background: var(--sunk); border-bottom: 1px solid var(--line) }
 .chip { display: inline-flex; align-items: center; gap: 5px; padding: 1px 8px; border-radius: 3px; font-size: 11px; font-weight: 650; border: 1px solid var(--line); background: var(--panel); color: var(--muted) }
@@ -200,3 +201,8 @@ button.ref { justify-self: start }
   .inspector { border-left: 0; border-top: 1px solid var(--line) }
   .panel { max-height: none }
 }
+
+.memory-list { list-style: none; padding: 0; display: grid; gap: 4px }
+.memory-list li { display: flex; justify-content: space-between; align-items: start; gap: 8px; font-size: 12px; padding: 4px 0; border-bottom: 1px solid var(--soft); overflow-wrap: anywhere }
+.memory-list small { color: var(--muted) }
+#memory-form { align-items: center }

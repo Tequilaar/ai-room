@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, rm } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawn } from 'node:child_process'
@@ -1016,4 +1017,61 @@ test('in the local room the router goes through the seat checks, and an answer f
   state=await route('再核对一次')
   assert.match(state.events.at(-1).text,/没有完成（应答型号 another-model 与所选 test-claude 不符）/)
   assert.equal(state.events.filter(e=>e.kind==='original').length,1)
+})
+
+test('room memory: seats add notes with a 记住 line, Yan adds and removes them, and every seat is told; MEMORY.md mirrors it',async t=>{
+  const directory=await temporary(t)
+  let replies=0
+  const {providers}=liveProviders({claude:()=>replies++ ? '还记得。' : '好的。\n记住：接口统一用 JSON\n```\n记住：代码块里的不算\n```'})
+  const seen=[]
+  for (const seat of seats) { const authorize=providers[seat].authorize; providers[seat].authorize=async input=>{const permit=await authorize(input); return {...permit,execute:args=>{seen.push({seat,memory:structuredClone(args.memory)}); return permit.execute(args)}}} }
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  await choose(room)
+  await command(room,{type:'ask',seat:'claude',text:'定个规矩'})
+  await room.whenIdle()
+  let state=await room.snapshot()
+  assert.deepEqual(state.memory.map(m=>[m.note,m.by]),[['接口统一用 JSON','claude']])
+  await assert.rejects(command(room,{type:'remember',text:''}),/1 到 300/)
+  await command(room,{type:'remember',text:'测试放进测试记录房间'})
+  state=await room.snapshot()
+  assert.equal(state.events.at(-1).actor,'yan')
+  assert.match(readFileSync(join(directory,'MEMORY.md'),'utf8'),/- 接口统一用 JSON（Claude，#\d+）\n- 测试放进测试记录房间（Yan，#\d+）/)
+  await command(room,{type:'ask',seat:'codex',text:'看看'})
+  await room.whenIdle()
+  assert.deepEqual(seen.at(-1).memory,{notes:[{note:'接口统一用 JSON',by:'claude'},{note:'测试放进测试记录房间',by:'yan'}],fresh:true})
+  await command(room,{type:'forget',id:state.memory[0].id})
+  await assert.rejects(command(room,{type:'forget',id:'evt-999'}),/找不到/)
+  await command(room,{type:'ask',seat:'claude',text:'还记得吗'})
+  await room.whenIdle()
+  assert.deepEqual(seen.at(-1).memory,{notes:[{note:'测试放进测试记录房间',by:'yan'}],fresh:true})
+  assert.deepEqual((await room.snapshot()).memory.map(m=>m.note),['测试放进测试记录房间'])
+})
+
+test('export writes the conversation as Markdown beside the ledger, all of it or only what came after the last export',async t=>{
+  const directory=await temporary(t)
+  const {providers}=liveProviders({claude:'## 结论\n可以'})
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  room.setTitle('测试房间')
+  await choose(room)
+  await command(room,{type:'note',text:'先说背景'})
+  await command(room,{type:'ask',seat:'claude',text:'能做吗'})
+  await room.whenIdle()
+  let state=await command(room,{type:'export',since:'all'})
+  const first=state.events.at(-1)
+  assert.equal(first.kind,'exported')
+  const text=readFileSync(first.path,'utf8')
+  assert.ok(first.path.startsWith(join(directory,'exports')))
+  assert.match(text,/^# 测试房间 纪要/)
+  assert.match(text,/\*\*Yan\*\*（[^）]+）\n\n先说背景/)
+  assert.match(text,/\*\*Yan → @Claude\*\*（[^）]+）\n\n能做吗/)
+  assert.match(text,/\*\*Claude（test-claude · test-high）\*\*（[^）]+）\n\n## 结论\n可以/)
+  assert.doesNotMatch(text,/已登记本次派发意图|回执/)
+  await assert.rejects(command(room,{type:'export',since:'new'}),/没有新的记录/)
+  await command(room,{type:'note',text:'补一句'})
+  state=await command(room,{type:'export',since:'new'})
+  const second=readFileSync(state.events.at(-1).path,'utf8')
+  assert.match(second,/补一句/)
+  assert.doesNotMatch(second,/先说背景/)
 })

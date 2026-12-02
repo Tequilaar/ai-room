@@ -52,6 +52,7 @@ export async function openRoomSet({ directory, open }) {
   const dirOf = entry => resolve(directory, entry.dir)
   let current = registry.rooms.find(room => room.id === registry.current)
   let room = await open(dirOf(current))
+  room.setTitle?.(current.name)
   writeRegistry(directory, registry)
   let changing = false
 
@@ -80,6 +81,7 @@ export async function openRoomSet({ directory, open }) {
         try { await inherit(room, next) } catch (cause) { await next.close(); throw cause }
         await room.close()
         room = next
+        room.setTitle?.(entry.name)
         current = entry
         registry.rooms.push(entry)
         registry.current = id
@@ -94,6 +96,7 @@ export async function openRoomSet({ directory, open }) {
         const next = await open(dirOf(entry))
         await room.close()
         room = next
+        room.setTitle?.(entry.name)
         current = entry
         registry.current = id
         writeRegistry(directory, registry)

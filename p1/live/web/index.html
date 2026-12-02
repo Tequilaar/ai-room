@@ -33,6 +33,7 @@
         <h1 id="room-title">房间</h1>
         <span class="count" id="event-count">—</span>
         <label class="toggle"><input type="checkbox" id="compact"><span>收起系统记录</span></label>
+        <span class="head-actions"><button type="button" class="small" id="export" title="把对话导出成 Markdown 纪要，存在房间文件夹的 exports 里">导出纪要</button><button type="button" class="small" id="export-new" title="只导出上次导出之后的记录">只导新增</button></span>
       </div>
       <section class="taskbar" aria-label="当前任务">
         <span class="chip" id="task-status" role="status">读取中</span>
@@ -101,6 +102,11 @@
           <label for="workspace-path">可读写文件的席位只在这里动手</label>
           <input id="workspace-path" autocomplete="off" spellcheck="false">
           <div class="row"><small id="workspace-note"></small><span><button type="button" class="small" id="workspace-default">用默认</button> <button type="submit" class="small" id="workspace-save">保存</button></span></div></form>
+        <div class="block"><h3>房间记忆</h3>
+          <p class="hint">长期有效的决定和规则。新会话的席位会看到全部，接续的只看到新加的；席位回复里单独一行写“记住：……”也会记进来。</p>
+          <ul class="memory-list" id="memory-list"></ul>
+          <form class="row" id="memory-form"><input id="memory-text" maxlength="300" placeholder="加一条，例如：接口统一用 JSON" aria-label="新的房间记忆" autocomplete="off"><button type="submit" class="small" id="memory-save">记住</button></form>
+        </div>
         <div class="block"><h3>互相点名</h3>
           <label class="check"><input type="checkbox" id="mentions" aria-label="允许席位互相点名"><span>允许席位互相点名（每条链最多 3 跳）</span></label>
           <p class="hint">开：某席回复里单独一行以 @席位 开头时，房间把那一行转交给对方，排在队首。</p></div>

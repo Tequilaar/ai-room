@@ -13,11 +13,11 @@ const kinds = {
   queued: '排队', unqueued: '取消排队', notice: '房间提示', access: '权限设置', workspace: '工作文件夹', mentions: '互相点名设置', intent: '派发意图', receipt: '回执', artifact: '产物', handoff: '交接',
   blocked: '已阻断', interrupted: '中断', recovered: '恢复核对', resume: '核对后继续', pause: '暂停派发', abort: '中止',
   complete: '完成', completed: '完成', decision: '决定', task_started: '任务开始',
-  roles: '分工设置', router: '分派设置', routed: '自动分派'
+  roles: '分工设置', router: '分派设置', routed: '自动分派', memory: '房间记忆', exported: '导出纪要'
 }
 // Conversation records get a full body; the room's own bookkeeping is one line each.
 const talk = new Set(['original', 'message', 'artifact', 'queued'])
-const alerts = new Set(['blocked', 'interrupted', 'notice', 'routed', 'recovered'])
+const alerts = new Set(['blocked', 'interrupted', 'notice', 'routed', 'recovered', 'memory', 'exported'])
 const tabs = ['seats', 'roles', 'room', 'detail']
 const store = {
   get(key) { try { return localStorage.getItem(key) } catch { return null } },
@@ -324,6 +324,9 @@ function updateButtons() {
   for (const field of byId('roles-form').elements) field.disabled = locked
   for (const field of byId('router-form').elements) field.disabled = locked
   byId('roles-save').disabled = locked || !rolesDirty
+  byId('export').disabled = byId('export-new').disabled = locked || !snapshot?.events?.length
+  byId('memory-save').disabled = locked || !byId('memory-text').value.trim()
+  for (const button of byId('memory-list').querySelectorAll('button')) button.disabled = locked
   byId('router-save').disabled = locked || !routerDirty
   byId('note').disabled = locked || blank
   const autoSeats = seats.filter(seat => snapshot?.auto?.[seat])
@@ -453,6 +456,22 @@ function showRooms(data) {
   const here = rooms.find(room => room.id === data.rooms?.current)
   byId('room-title').textContent = here ? here.name : 'AI Room'
   document.title = here ? here.name + ' · AI Room' : 'AI Room'
+}
+
+function showMemory(data) {
+  const list = byId('memory-list')
+  const items = data.memory ?? []
+  list.replaceChildren(...(items.length ? items.map(item => {
+    const row = elt('li')
+    const text = elt('span', '', item.note)
+    text.append(' ', elt('small', '', '（' + (names[item.by] ?? item.by) + '，#' + item.seq + '）'))
+    const drop = elt('button', 'small', '删除')
+    drop.type = 'button'
+    drop.setAttribute('aria-label', '删除记忆：' + item.note)
+    drop.addEventListener('click', () => mutate({ type: 'forget', id: item.id }))
+    row.append(text, drop)
+    return row
+  }) : [elt('li', 'hint', '还没有记忆。')]))
 }
 
 function showQueue(data) {
@@ -638,6 +657,7 @@ function apply(data, force = false) {
   if (stick) thread.scrollTop = thread.scrollHeight
   showRooms(data)
   showQueue(data)
+  showMemory(data)
   if (!rolesDirty) fillRoles(data)
   fillRouter(data, routerDirty)
   const order = data.roles?.order ?? seats
@@ -699,7 +719,7 @@ async function refresh(explicit) {
   }
 }
 
-async function mutate(command, success) {
+async function mutate(command, success, announce = false) {
   if (!token || !snapshot || busy || needRefresh) return
   busy = true
   clearTimeout(poll)
@@ -714,7 +734,7 @@ async function mutate(command, success) {
     validate(payload)
     success?.()
     apply(payload, true)
-    notify('')
+    notify(announce ? payload.events.at(-1)?.text ?? '' : '')
   } catch (error) {
     needRefresh = true
     notify(token ? (error.message || '未收到回执。') + ' 请先刷新并核对房间记录。本页不会自动重发。' : reopen)
@@ -746,6 +766,14 @@ byId('thread').classList.toggle('compact', byId('compact').checked)
 byId('compact').addEventListener('change', () => {
   byId('thread').classList.toggle('compact', byId('compact').checked)
   store.set('ai-room:compact', byId('compact').checked ? '1' : '0')
+})
+byId('export').addEventListener('click', () => mutate({ type: 'export', since: 'all' }, () => {}, true))
+byId('export-new').addEventListener('click', () => mutate({ type: 'export', since: 'new' }, () => {}, true))
+byId('memory-text').addEventListener('input', updateButtons)
+byId('memory-form').addEventListener('submit', event => {
+  event.preventDefault()
+  const text = byId('memory-text').value.trim()
+  if (text) mutate({ type: 'remember', text }, () => { byId('memory-text').value = '' })
 })
 byId('roles-preset').addEventListener('change', () => {
   const preset = snapshot?.presets?.[byId('roles-preset').value]

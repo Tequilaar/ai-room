@@ -97,7 +97,8 @@ async function withSurface(server, profile, body) {
             credits: ['allow','revision','seat','type'], reset: ['revision','seat','type'],
             access: ['level','revision','seat','type'], workspace: ['path','revision','type'], mentions: ['enabled','revision','type'],
             next: ['revision','type'], unqueue: ['id','revision','type'], newroom: ['name','revision','type'], openroom: ['id','revision','type'],
-            roles: ['order','parts','preset','revision','type'], router: ['effort','model','revision','seat','type'], route: ['revision','text','type']
+            roles: ['order','parts','preset','revision','type'], router: ['effort','model','revision','seat','type'], route: ['revision','text','type'],
+            remember: ['revision','text','type'], forget: ['id','revision','type'], export: ['revision','since','type']
           }[command.type]
           if (!fields || Object.keys(command).sort().join(',') !== fields.join(',') ||
               !Number.isSafeInteger(command.revision)) violations.push('unexpected command fields')
@@ -428,7 +429,17 @@ async function checkRoles(directory, profile) {
     await room.whenIdle()
     assert.deepEqual(fixture.trace.map(record => record.seat),['codex'])
     assert.match(asked[0], /codex（Codex）：验收：逐条核对/)
-    assert.deepEqual(uiPosts(calls),['select','select','select','roles','roles','router','route'])
+    // Room memory and export.
+    await tab(page,'room')
+    await page.locator('#memory-text').fill('接口统一用 JSON')
+    await page.locator('#memory-save').click()
+    await expect(page.locator('#memory-list li')).toHaveCount(1)
+    await expect(page.locator('#memory-list li')).toContainText('接口统一用 JSON')
+    await page.locator('#export').click()
+    await expect(page.locator('#notice')).toContainText('已导出纪要')
+    await page.locator('#memory-list li button').click()
+    await expect(page.locator('#memory-list li')).toHaveText('还没有记忆。')
+    assert.deepEqual(uiPosts(calls),['select','select','select','roles','roles','router','route','remember','export','forget'])
   })
 }
 

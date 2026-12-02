@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { constants, closeSync, lstatSync, mkdirSync, openSync, realpathSync, statSync } from 'node:fs'
+import { constants, closeSync, lstatSync, mkdirSync, openSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -55,6 +55,24 @@ export function mentionsIn(text, self) {
     if (seat === self || found.some(item => item.seat === seat)) continue
     found.push({ seat, line: line.slice(0, 2000) })
     if (found.length >= 2) break
+  }
+  return found
+}
+export const reviewStages = Object.freeze({ answer: '各自回答', judge: '匿名互评', chair: '主席汇总' })
+// A seat adds to the room's memory with a line of its own that starts with 记住： (outside code).
+export const memoryLimit = 300
+const validNote = note => textValue(note) && note.trim().length <= memoryLimit && !/[\x00-\x1f\x7f]/.test(note)
+export function notesIn(text) {
+  const found = []
+  let fence = false
+  for (const raw of String(text ?? '').split('\n')) {
+    if (/^\s*(```|~~~)/.test(raw)) { fence = !fence; continue }
+    if (fence) continue
+    const match = /^\s*(?:[-*+]\s+|>\s*)?(?:\*\*)?(?:记住[:：]|【记住】)(?:\*\*)?\s*(.+)$/.exec(raw)
+    if (!match) continue
+    const note = match[1].replace(/\*\*$/, '').trim().slice(0, memoryLimit)
+    if (validNote(note) && !found.includes(note)) found.push(note)
+    if (found.length >= 3) break
   }
   return found
 }
@@ -143,6 +161,19 @@ function apply(view, event, mode) {
     view.router = { seat: event.seat, model: event.model, effort: event.effort }
   } else if (kind === 'routed') {
     if (taskId !== null) throw error('分派记录无效。', 503)
+  } else if (kind === 'memory') {
+    // The room's long-lived notes: decisions and rules every seat should keep in mind.
+    if (taskId !== null || opId !== null) throw error('房间记忆记录无效。', 503)
+    if (event.action === 'add') {
+      if (!validNote(event.note) || !(event.by === 'yan' || seats.includes(event.by))) throw error('房间记忆记录无效。', 503)
+      view.memory.push({ id: event.event_id, note: event.note, by: event.by, seq: event.seq, at: event.at ?? null })
+    } else if (event.action === 'remove') {
+      const index = view.memory.findIndex(item => item.id === event.ref)
+      if (index < 0) throw error('删除的房间记忆不存在。', 503)
+      view.memory.splice(index, 1)
+    } else throw error('房间记忆记录无效。', 503)
+  } else if (kind === 'exported') {
+    if (taskId !== null || !textValue(event.path)) throw error('导出记录无效。', 503)
   } else if (kind === 'mentions') {
     if (taskId !== null || typeof event.enabled !== 'boolean') throw error('互相点名设置记录无效。', 503)
     view.mentions = event.enabled
@@ -290,8 +321,9 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
   if (!['local', 'protocol-fixture'].includes(mode)) throw error('不支持的房间模式。', 400)
   const db = openLedger(directory, mode)
   let view = { selections: bySeat(null), credits: bySeat(false), auto: bySeat(false), access: bySeat('text'),
-    workspace: null, mentions: false, roles: structuredClone(defaultRoles), router: { ...defaultRouter }, queue: [], events: [], task: null }
+    workspace: null, mentions: false, roles: structuredClone(defaultRoles), router: { ...defaultRouter }, memory: [], queue: [], events: [], task: null }
   const defaultWorkspace = join(directory, 'workspace')
+  let title = null
   let closing = false
   let fault = false
   let pending = null
@@ -327,18 +359,17 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
     setImmediate(() => { changeQueued = false; if (!closing) { try { onChange() } catch {} } })
   }
   function commit(...changes) {
-    const next = { selections: structuredClone(view.selections), credits: structuredClone(view.credits),
-      auto: structuredClone(view.auto), access: structuredClone(view.access), workspace: view.workspace, mentions: view.mentions,
-      roles: structuredClone(view.roles), router: { ...view.router },
-      queue: structuredClone(view.queue), task: structuredClone(view.task), events: view.events.slice() }
+    const { events: past, ...settled } = view
+    const next = { ...structuredClone(settled), events: past.slice() }
     const batch = []
     for (const change of changes) {
       const seq = next.events.length + 1
       const event = { seq, event_id: 'evt-' + seq, taskId: next.task?.id ?? null,
         seat: next.task?.seat ?? null, opId: next.task?.opId ?? null, ...change }
       event.at ??= new Date().toISOString()
-      event.actor = ['queued','original'].includes(event.kind) && event.mentionedBy ? event.mentionedBy.seat
-        : ['message','original','selection','credits','auto','access','workspace','mentions','roles','router','resume','abort','queued'].includes(event.kind) ||
+      event.actor = event.kind === 'memory' ? event.by ?? 'yan'
+        : ['queued','original'].includes(event.kind) && event.mentionedBy ? event.mentionedBy.seat
+        : ['message','original','selection','credits','auto','access','workspace','mentions','roles','router','resume','abort','queued','exported'].includes(event.kind) ||
           (event.kind === 'session' && !event.auto) || (event.kind === 'unqueued' && event.byYan) ? 'yan'
         : ['artifact','handoff'].includes(event.kind) ? event.seat : 'system'
       event.task_id = event.taskId
@@ -557,6 +588,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
         roles: view.task.scope ? undefined : { order: view.task.order ?? seats, parts: view.roles.parts },
         mentions: view.mentions && ['single','round'].includes(view.task.scope) && (view.task.hop ?? 0) < mentionLimit,
         ...(view.task.mentionedBy ? {askedBy:view.task.mentionedBy.seat} : {}), onText, signal,
+        memory: { notes: view.memory.filter(item => !resumed || item.seq > memory.seenThrough).map(({ note, by }) => ({ note, by })), fresh: !resumed },
         // After a pause or abort, the seat reports whether its CLI confirmed that the turn stopped.
         onStopped: confirmed => {
           if (closing || fault) return
@@ -613,6 +645,58 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
       nextSeat ? { kind:'handoff', opId, toSeat:nextSeat, text:'已把结果交给下一席。', refs:[receiptId], handoff_refs:[artifactId] } :
         { kind:'complete', opId, text:view.task.scope === 'single' ? '已收到指定席位的回执。' : round ? '本轮讨论结束。' : '接力回执已收齐。',
           refs:[receiptId], handoff_refs:[artifactId] })
+    if (!passed) remember(notesIn(result.text), seat, artifactId)
+  }
+
+  // Room memory: kept in the ledger, mirrored to MEMORY.md beside it for people and other tools.
+  function remember(notes, by, fromEvent) {
+    const known = new Set(view.memory.map(item => item.note))
+    const fresh = notes.filter(note => !known.has(note))
+    if (!fresh.length) return
+    commit(...fresh.map(note => ({ kind:'memory', taskId:null, seat:null, opId:null, action:'add', note, by,
+      ...(fromEvent ? {fromEvent} : {}), text:'记住：' + note })))
+    writeMemory()
+  }
+  function writeMemory() {
+    try {
+      const lines = ['# 房间记忆', '', '由 AI Room 维护；在房间里增删，这里只是副本。', '',
+        ...view.memory.map(item => '- ' + item.note + '（' + (item.by === 'yan' ? 'Yan' : names[item.by]) + '，#' + item.seq + '）')]
+      writeFileSync(join(directory, 'MEMORY.md'), lines.join('\n') + '\n', { mode: 0o600 })
+    } catch { /* The ledger stays the record. */ }
+  }
+
+  // A plain Markdown record of the conversation: what Yan said, each seat's reply with its model, and the
+  // room's own decisions. Bookkeeping (dispatches, receipts) is left out.
+  function exportMarkdown(since) {
+    const when = at => at ? new Date(at).toLocaleString('zh-CN', { hour12:false }) : ''
+    const who = seat => seat === 'yan' ? 'Yan' : names[seat] ?? seat
+    const quote = text => text.split('\n').map(line => '> ' + line).join('\n')
+    const out = ['# ' + (title ?? 'AI Room') + ' 纪要', '', '导出时间：' + when(new Date().toISOString()) +
+      (since ? '（第 ' + (since + 1) + ' 条之后）' : ''), '', '## 成员', '', '- Yan',
+      ...seats.map(seat => '- ' + names[seat] + '：' + (view.selections[seat] ? view.selections[seat].model + ' · ' + view.selections[seat].effort : '未选择')),
+      '', '## 记录', '']
+    let count = 0
+    for (const e of view.events) {
+      if (e.seq <= since) continue
+      let head = null, body = null
+      if (e.kind === 'message') { head = 'Yan'; body = e.text }
+      else if (e.kind === 'original' && !e.fromMessage) {
+        const to = e.mentionedBy ? who(e.mentionedBy.seat) + ' → @' + who(e.seat)
+          : 'Yan → ' + (e.scope === 'single' ? '@' + who(e.seat) : e.scope === 'round' ? '群聊' : e.scope === 'review' ? '评审（' + reviewStages[e.stage] + '）'
+            : '接力（' + (e.order ?? seats).map(who).join(' → ') + '）')
+        if (e.fromQueue || (e.scope === 'review' && e.stage !== 'answer')) { out.push('*' + to + '*（' + when(e.at) + '）', ''); count++; continue }
+        head = to; body = e.text
+      } else if (e.kind === 'artifact' && !e.passed) {
+        head = who(e.seat) + '（' + e.selection.model + ' · ' + e.selection.effort + '）'
+        body = e.text + (e.activity?.length ? '\n\n动手记录：\n' + e.activity.map(line => '- ' + line).join('\n') : '')
+      } else if (['routed', 'memory', 'blocked', 'interrupted', 'notice', 'undone', 'approval_result', 'steered', 'handover'].includes(e.kind)) {
+        out.push(quote(e.text), ''); count++; continue
+      } else continue
+      out.push('**' + head + '**（' + when(e.at) + '）', '', body, '')
+      count++
+    }
+    out.push('## 房间记忆', '', ...(view.memory.length ? view.memory.map(item => '- ' + item.note + '（' + who(item.by) + '）') : ['（没有）']), '')
+    return { text: out.join('\n'), count }
   }
 
   function schedule() {
@@ -897,6 +981,31 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
         routeMessage(view.events.at(-1))
         break
       }
+      case 'remember':
+        if (!validNote(cmd.text)) throw error('记忆需要 1 到 ' + memoryLimit + ' 个字的一行。',400)
+        remember([cmd.text.trim()], 'yan')
+        break
+      case 'forget': {
+        const item = view.memory.find(entry => entry.id === cmd.id)
+        if (!item) throw error('找不到这条记忆。',404)
+        commit({ kind:'memory', taskId:null, seat:null, opId:null, action:'remove', ref:item.id, text:'不再记住：' + item.note })
+        writeMemory()
+        break
+      }
+      case 'export': {
+        if (!['all','new'].includes(cmd.since)) throw error('请选择导出全部还是上次之后的记录。',400)
+        const since = cmd.since === 'new' ? view.events.findLast(e => e.kind === 'exported')?.seq ?? 0 : 0
+        const { text, count } = exportMarkdown(since)
+        if (!count) throw error('上次导出之后没有新的记录。',409)
+        const now = new Date(), two = n => String(n).padStart(2, '0')
+        const stamp = now.getFullYear() + two(now.getMonth() + 1) + two(now.getDate()) + '-' + two(now.getHours()) + two(now.getMinutes()) + two(now.getSeconds())
+        const folder = join(directory, 'exports')
+        mkdirSync(folder, { recursive: true, mode: 0o700 })
+        const path = join(folder, '纪要-' + stamp + '.md')
+        writeFileSync(path, text, { mode: 0o600 })
+        commit({ kind:'exported', taskId:null, seat:null, opId:null, path, since, count, text:'已导出纪要（' + count + ' 条）：' + path })
+        break
+      }
       case 'mentions':
         if (typeof cmd.enabled !== 'boolean') throw error('请提供互相点名设置。',400)
         if (view.mentions !== cmd.enabled) {
@@ -910,6 +1019,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
   }
   return {
     snapshot, dispatch, whenIdle,
+    setTitle(name) { title = typeof name === 'string' ? name : null },
     async disconnect() { interrupt(); await whenIdle(); return snapshot() },
     async close() {
       if (closing) return
