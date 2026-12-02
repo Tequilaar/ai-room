@@ -2,20 +2,23 @@
 // there, so one turn's changes can be undone. They live in a separate git store beside the room's
 // ledger (never in the folder's own .git) and use git's own ignore rules plus a few defaults.
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, normalize, sep } from 'node:path'
 
 const defaults = ['.git', 'node_modules/', '.DS_Store', '*.sqlite', '*.sqlite-journal']
 const environment = { PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' }
 
-function git(args, cwd, timeout = 30000) {
+function git(args, cwd, timeout = 30000, env = environment) {
   return new Promise((resolve, reject) => {
-    execFile('/usr/bin/git', args, { cwd, timeout, maxBuffer: 32 * 1024 * 1024, env: environment },
+    execFile('/usr/bin/git', args, { cwd, timeout, maxBuffer: 32 * 1024 * 1024, env },
       (failure, stdout) => failure ? reject(failure) : resolve(stdout))
   })
 }
+// Each folder keeps its own index in the store, so a room with several folders does not rehash them all every time.
 const run = (store, folder, args) => git(['--git-dir=' + store, '--work-tree=' + folder, '-c', 'core.quotepath=false', '-c', 'user.name=AI Room',
-  '-c', 'user.email=airoom@localhost', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args], folder)
+  '-c', 'user.email=airoom@localhost', '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args], folder, 30000,
+  { ...environment, GIT_INDEX_FILE: store + '/index-' + createHash('sha1').update(folder).digest('hex').slice(0, 12) })
 
 export function createSnapshots(store) {
   async function ready(folder) {
@@ -54,7 +57,14 @@ export function createSnapshots(store) {
     if (back.length) await run(store, folder, ['checkout', before, '--', ...back])
     for (const file of files.filter(item => item.status === 'A')) rmSync(inside(folder, file.path), { force: true })
   }
-  return { take, changes, edited, restore }
+  // The unified diff of one file between two snapshots (at most 400 KB of it).
+  async function diff(folder, before, after, path) {
+    inside(folder, path)
+    const out = await run(store, folder, ['diff', '--no-color', '--no-ext-diff', '-U3', before, after, '--', path])
+    const binary = /^Binary files /m.test(out)
+    return { diff: out.length > 400 * 1024 ? out.slice(0, 400 * 1024) + '\n…（改动太长，只显示前 400 KB）' : out, binary }
+  }
+  return { take, changes, edited, restore, diff }
 }
 
 // A path from the store, resolved inside the folder; anything that would leave it is refused.

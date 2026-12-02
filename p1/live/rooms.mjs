@@ -4,6 +4,7 @@
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { defaultRoles, defaultRouter } from './room.mjs'
 
 const error = (message, status = 409) => Object.assign(new Error(message), { status, statusCode: status })
@@ -104,6 +105,36 @@ export async function openRoomSet({ directory, open }) {
         registry.current = id
         writeRegistry(directory, registry)
       })
+    },
+    // What Yan said and the seats replied, in every room, matching the words (case-insensitive). Other rooms'
+    // ledgers are read without taking their lock.
+    async search(query) {
+      const q = String(query ?? '').trim().toLowerCase()
+      if (!q || q.length > 200) return []
+      const found = []
+      const wanted = e => ['message', 'original', 'artifact'].includes(e.kind) && !e.fromQueue && typeof e.text === 'string' && e.text.toLowerCase().includes(q)
+      const hit = (entry, e) => {
+        const at = e.text.toLowerCase().indexOf(q)
+        found.push({ roomId: entry.id, room: entry.name, seq: e.seq, kind: e.kind, actor: e.actor ?? e.seat ?? null, at: e.at ?? null,
+          snippet: (at > 40 ? '…' : '') + e.text.slice(Math.max(0, at - 40), at + q.length + 80).replace(/\s+/g, ' ') })
+      }
+      for (const entry of registry.rooms) {
+        if (found.length >= 100) break
+        if (entry.id === current.id) { for (const e of (await room.snapshot()).events) if (wanted(e)) hit(entry, e); continue }
+        const file = join(dirOf(entry), 'room.sqlite')
+        if (!existsSync(file)) continue
+        let db
+        try {
+          db = new DatabaseSync(file, { readOnly: true })
+          for (const row of db.prepare('SELECT body FROM events ORDER BY seq').iterate()) {
+            const e = JSON.parse(row.body)
+            if (wanted(e)) hit(entry, e)
+            if (found.length >= 100) break
+          }
+        } catch { /* A room another process holds, or an unreadable ledger, is skipped. */ }
+        finally { try { db?.close() } catch {} }
+      }
+      return found.slice(0, 100)
     },
     close: () => room.close(),
   }

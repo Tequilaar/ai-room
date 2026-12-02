@@ -205,7 +205,8 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
     const report = await inspect({ selection })
     if (report.state !== 'ready') return report
     const credits = allowCredits === true
-    const files = access.level !== 'text' && access.workspace ? { level: access.level, workspace: access.workspace } : { level: 'text' }
+    const files = access.level !== 'text' && access.workspace
+      ? { level: access.level, workspace: access.workspace, folders: access.folders?.length ? [...access.folders] : [access.workspace] } : { level: 'text' }
     let link
     const stop = (code, reason, facts) => { link?.close(); return blocked(code, reason, facts) }
     try {
@@ -258,7 +259,9 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
     if (offline() || !validSelection(selection) || link.closed) return null
     // The sandbox is Codex's own: read-only, or writable only inside the room's working folder.
     await mkdir(project, { recursive: true, mode: 0o700 })
-    const where = files.workspace ? '房间的工作文件夹是 ' + files.workspace + '（不是当前目录）：读写文件和运行命令都用这个绝对路径，不要在当前目录里建文件。' : ''
+    const where = !files.workspace ? '' : files.folders.length > 1
+      ? '房间的工作文件夹是 ' + files.folders.join('、') + '（第一个是主文件夹，都不是当前目录）：读写文件和运行命令都用这些绝对路径，不要在当前目录里建文件。'
+      : '房间的工作文件夹是 ' + files.workspace + '（不是当前目录）：读写文件和运行命令都用这个绝对路径，不要在当前目录里建文件。'
     const session = { model: selection.model, cwd: project, approvalPolicy: policyFor(files.level),
       sandbox: writable(files.level) ? 'workspace-write' : 'read-only',
       developerInstructions: seatNotes[files.level] + where, config: { model_reasoning_effort: selection.effort } }
@@ -288,11 +291,16 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
     return {
       provider: 'codex', taskId, opId, model: selection.model, effort: selection.effort, nativeSessionId: threadId,
       selectionEvidence: { model: 'session', effort: 'session' }, resumed,
-      execute: ({ text, handoffs, context, onText, onStopped, mentions, askedBy, roles, memory, review, persona, names, approve, onSteerReady, signal }) => {
+      execute: ({ text, handoffs, context, onText, onStopped, mentions, askedBy, roles, memory, review, persona, names, approve, onSteerReady, signal,
+        attachments = [], plan: planOnly = false, revised }) => {
         const reply = { taskId, opId, nativeSessionId: threadId }
         if (used) return { ...reply, stopped: '同一许可不能发送两次' }
         used = true
-        return runTurn({ link, threadId, selection, prompt: compose({ seat: 'codex', scope, text, handoffs, context, fresh: !resumed, access: files, mentions, askedBy, roles, memory, review, persona, names }), signal, plan, before, credits, onText, onStopped, files, stopping, approve, onSteerReady })
+        // Images go as Codex's own local-image input; PDFs and other binary files are named only.
+        const images = attachments.filter(item => item.image).map(item => item.path)
+        const listed = attachments.map(item => item.image ? { ...item, sent: true, image: true } : item.pdf ? { ...item, pdf: undefined } : item)
+        return runTurn({ link, threadId, selection, prompt: compose({ seat: 'codex', scope, text, handoffs, context, fresh: !resumed, access: files, mentions, askedBy, roles, memory, review, persona, names,
+          attachments: listed, plan: planOnly, revised }), images, signal, plan, before, credits, onText, onStopped, files, stopping, approve, onSteerReady })
           .then(turn => turn.ok
           ? { ...reply, model: selection.model, effort: selection.effort, text: turn.text, route: turn.route, activity: turn.activity,
             selectionEvidence: { model: 'session', effort: 'session' } }
@@ -301,8 +309,11 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
     }
   }
 
-  function runTurn({ link, threadId, selection, prompt, signal, plan, before, credits, onText, onStopped, files = { level: 'text' }, stopping = {},
+  function runTurn({ link, threadId, selection, prompt, images = [], signal, plan, before, credits, onText, onStopped, files = { level: 'text' }, stopping = {},
     approve, onSteerReady }) {
+    const folders = files.folders?.length ? files.folders : files.workspace ? [files.workspace] : []
+    const insideRoom = path => folders.some(folder => inside(path, folder))
+    let context = null
     return new Promise(resolve => {
       let turnId = null, answer = null, settled = false, liveItem = null, liveText = '', timer
       const activity = []
@@ -333,13 +344,13 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
       const answerRequest = async (method, params) => {
         if (method === 'item/commandExecution/requestApproval') {
           const summary = ('运行 ' + String(params.command ?? '')).slice(0, 300)
-          if (params.networkApprovalContext || (params.cwd && !inside(params.cwd, files.workspace) && !inside(params.cwd, project))) { activity.push('自动拒绝：' + summary); return { decision: 'decline' } }
+          if (params.networkApprovalContext || (params.cwd && !insideRoom(params.cwd) && !inside(params.cwd, project))) { activity.push('自动拒绝：' + summary); return { decision: 'decline' } }
           return { decision: await decide(summary, 'command') }
         }
         if (method === 'item/fileChange/requestApproval') {
           const paths = pending.get(params.itemId) ?? []
           const summary = ('修改 ' + (paths.join('、') || '文件')).slice(0, 300)
-          if ((params.grantRoot && !inside(params.grantRoot, files.workspace)) || paths.some(path => !inside(path, files.workspace))) {
+          if ((params.grantRoot && !insideRoom(params.grantRoot)) || paths.some(path => !insideRoom(path))) {
             activity.push('自动拒绝：' + summary)
             return { decision: 'decline' }
           }
@@ -358,7 +369,7 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
         signal?.removeEventListener('abort', cancel)
         let after = null
         if (!reason) { try { after = limitsOf(await link.call('account/rateLimits/read', {})) } catch {} }
-        const route = routeOf(plan, before, after, { useCredits: credits })
+        const route = { ...routeOf(plan, before, after, { useCredits: credits }), ...(context ?? {}) }
         if (!reason && route.creditsBalanceChanged === true && !credits) reason = 'credits 余额在本轮前后发生了变化'
         resolve(reason ? { ok: false, reason, route, activity } : { ok: true, text: answer, route, activity })
       }
@@ -380,6 +391,13 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
         if (method === 'transport/closed') return finish('与官方 Codex CLI 的连接中断，远端结果未知')
         if (method === 'server/request') return finish('官方 CLI 请求审批或工具调用（' + params.method + '），已拒绝')
         if (params.threadId !== threadId) return
+        // How full the thread's context is, as Codex reports it after each model call.
+        if (method === 'thread/tokenUsage/updated') {
+          const usage = params.tokenUsage
+          const used = usage?.last?.totalTokens ?? usage?.total?.totalTokens
+          if (Number.isFinite(used)) context = { contextUsed: used, ...(Number.isFinite(usage.modelContextWindow) ? { contextWindow: usage.modelContextWindow } : {}) }
+          return
+        }
         // Remember which files each change touches, so an approval request for it can name them.
         if (params.item?.type === 'fileChange' && typeof params.item.id === 'string' && Array.isArray(params.item.changes)) {
           pending.set(params.item.id, params.item.changes.map(change => String(change?.path ?? '')))
@@ -409,7 +427,7 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
           if (!allowed.includes(item.type)) return finish('回复过程中出现了这一席不允许的工具调用（' + item.type + '）')
           if (item.type === 'fileChange') {
             const changes = Array.isArray(item.changes) ? item.changes : []
-            if (changes.some(change => !inside(change?.path, files.workspace))) return finish('Codex 试图改动工作文件夹以外的文件')
+            if (changes.some(change => !insideRoom(change?.path))) return finish('Codex 试图改动工作文件夹以外的文件')
             if (files.level === 'read' && method === 'item/completed' && item.status === 'completed') return finish('只读的席位改动了文件')
             if (method === 'item/completed') for (const change of changes) {
               activity.push((changeVerb(change.kind) + ' ' + change.path + (item.status === 'completed' ? '' : '（' + item.status + '）')).slice(0, 300))
@@ -432,9 +450,9 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
       signal?.addEventListener('abort', cancel, { once: true })
       link.call('turn/start', { threadId, model: selection.model, effort: selection.effort, approvalPolicy: policyFor(files.level),
         sandboxPolicy: writable(files.level)
-          ? { type: 'workspaceWrite', writableRoots: [files.workspace], networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
+          ? { type: 'workspaceWrite', writableRoots: folders, networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
           : { type: 'readOnly', networkAccess: false },
-        input: [{ type: 'text', text: prompt, text_elements: [] }] })
+        input: [{ type: 'text', text: prompt, text_elements: [] }, ...images.map(path => ({ type: 'localImage', path }))] })
         .then(reply => {
           if (typeof reply?.turn?.id !== 'string') return finish('官方 CLI 没有返回轮次编号，远端结果未知')
           turnId = reply.turn.id

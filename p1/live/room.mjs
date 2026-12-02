@@ -5,6 +5,11 @@ import { join, resolve, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { createSnapshots } from './snapshots.mjs'
 import { defaultScene, normalizeScene, sceneModes } from './scenes.mjs'
+import { checkFolders, folderLimit } from './folders.mjs'
+import { createAttachments } from './attachments.mjs'
+import { defaultContext, normalizeContext, readSummary, summaryLimit, summaryPrompt } from './summary.mjs'
+import { isDue, isSeat, nextRun, normalizeSchedule, scheduleLimit } from './schedules.mjs'
+import { addWorktree, commitWorktree, mergeBranch, removeWorktree, worktreeChanges } from './git.mjs'
 
 const seats = ['neon', 'claude', 'codex']
 const bySeat = (value) => Object.fromEntries(seats.map(seat => [seat, value]))
@@ -46,7 +51,12 @@ export const askingSeats = Object.freeze(['neon', 'claude', 'codex'])
 const approvalTimeoutMs = 10 * 60 * 1000
 // Codes a seat reports when it stopped before sending because its plan quota is used up.
 export const quotaCodes = Object.freeze(['claude_quota_full', 'codex_limit_reached', 'neon_quota_empty'])
-const sameAccess = (a, b) => (a?.level ?? 'text') === (b?.level ?? 'text') && (a?.workspace ?? null) === (b?.workspace ?? null)
+// The room's folders an access covers (a task worktree stands in for the main folder but counts as it).
+const foldersOf = access => access?.roomFolders ?? access?.folders ?? (access?.workspace ? [access.workspace] : [])
+const sameAccess = (a, b) => (a?.level ?? 'text') === (b?.level ?? 'text') && foldersOf(a).join('\n') === foldersOf(b).join('\n')
+// The changed files of a turn, per folder. Older records kept one folder at the top level.
+export const fileSets = files => files?.sets ?? (files?.workspace ? [{ workspace: files.workspace, before: files.before, after: files.after, changed: files.changed ?? [] }] : [])
+const revertKey = (ref, folder, path) => ref + '\n' + folder + '\n' + path
 const names = { neon: '基米氖', claude: 'Claude', codex: 'Codex' }
 // Seat-to-seat hand-offs: a reply line that starts with @name (outside code) asks that seat next.
 export const mentionLimit = 3
@@ -182,7 +192,56 @@ function apply(view, event, mode) {
     view.access[seat] = event.level
   } else if (kind === 'workspace') {
     if (taskId !== null || !textValue(event.path) || !event.path.startsWith('/')) throw error('工作文件夹记录无效。', 503)
-    view.workspace = event.byDefault ? null : event.path
+    view.folders = event.byDefault ? [] : [event.path]
+  } else if (kind === 'folders') {
+    // The room's folders, main one first. Empty: the room's own default folder.
+    if (taskId !== null || !Array.isArray(event.list) || event.list.length > folderLimit || !event.list.every(path => textValue(path) && path.startsWith('/'))) throw error('文件夹记录无效。', 503)
+    view.folders = [...event.list]
+  } else if (kind === 'reverted') {
+    // One file of one turn put back as it was before that turn.
+    const source = view.events.find(e => e.event_id === event.ref)
+    const set = fileSets(source?.files).find(item => item.workspace === event.folder)
+    if (taskId !== null || !set?.changed.some(file => file.path === event.path) || view.reverted.includes(revertKey(event.ref, event.folder, event.path)) || view.undone.includes(event.ref)) throw error('单个文件的撤销记录无效。', 503)
+    view.reverted.push(revertKey(event.ref, event.folder, event.path))
+  } else if (kind === 'revised') {
+    // Yan rewrote a message of theirs; the new version follows as its own request.
+    const source = view.events.find(e => e.event_id === event.ref)
+    if (taskId !== null || !source || !['original', 'message'].includes(source.kind) || source.actor !== 'yan' || view.revised.includes(event.ref)) throw error('改写记录无效。', 503)
+    view.revised.push(event.ref)
+  } else if (kind === 'context') {
+    const config = normalizeContext(event)
+    if (taskId !== null || !config || !seats.includes(event.by?.seat) || !textValue(event.by?.model) || !textValue(event.by?.effort)) throw error('上下文设置记录无效。', 503)
+    view.context = config
+    view.summarizer = { seat: event.by.seat, model: event.by.model, effort: event.by.effort }
+  } else if (kind === 'summary') {
+    if (taskId !== null || !Number.isInteger(event.upTo) || event.upTo < 1 || event.upTo >= event.seq || (view.summary && event.upTo <= view.summary.upTo) ||
+        !textValue(event.summary) || event.summary.length > summaryLimit) throw error('房间摘要记录无效。', 503)
+    view.summary = { upTo: event.upTo, text: event.summary, by: event.by ?? null, seq: event.seq, at: event.at ?? null }
+  } else if (kind === 'schedules') {
+    if (taskId !== null || !Array.isArray(event.list) || event.list.length > scheduleLimit) throw error('定时任务记录无效。', 503)
+    const list = event.list.map(item => ({ ...normalizeSchedule(item), created: item.created ?? null }))
+    if (list.some(item => !item.id)) throw error('定时任务记录无效。', 503)
+    view.schedules = list
+  } else if (kind === 'scheduled') {
+    if (taskId !== null || typeof event.ref !== 'string') throw error('定时运行记录无效。', 503)
+  } else if (kind === 'isolation') {
+    if (taskId !== null || !['none', 'worktree'].includes(event.mode)) throw error('隔离设置记录无效。', 503)
+    view.isolation = event.mode
+  } else if (kind === 'worktree') {
+    // A task's own git worktree: created when the task first writes, then merged, dropped or kept by Yan.
+    if (taskId !== null || !textValue(event.task) || !['created', 'merged', 'discarded', 'kept'].includes(event.action)) throw error('worktree 记录无效。', 503)
+    if (event.action === 'created') {
+      if (view.worktrees[event.task] || !textValue(event.path) || !textValue(event.branch) || !textValue(event.base) || !textValue(event.folder)) throw error('worktree 记录无效。', 503)
+      view.worktrees[event.task] = { task: event.task, path: event.path, branch: event.branch, base: event.base, baseBranch: event.baseBranch ?? null, folder: event.folder, state: 'created', seq: event.seq }
+    } else {
+      if (view.worktrees[event.task]?.state !== 'created') throw error('worktree 记录无效。', 503)
+      view.worktrees[event.task].state = event.action
+    }
+  } else if (kind === 'preview') {
+    if (taskId !== null || typeof event.command !== 'string' || event.command.length > 1000 || typeof event.url !== 'string' || event.url.length > 300) throw error('预览设置记录无效。', 503)
+    view.preview = { command: event.command, url: event.url }
+  } else if (kind === 'plan_dropped') {
+    if (taskId !== null || typeof event.ref !== 'string') throw error('计划记录无效。', 503)
   } else if (kind === 'roles') {
     if (taskId !== null || !validOrder(event.order) || !validParts(event.parts)) throw error('分工记录无效。', 503)
     view.roles = { preset: typeof event.preset === 'string' ? event.preset : 'custom', order: [...event.order], parts: { ...event.parts } }
@@ -266,7 +325,7 @@ function apply(view, event, mode) {
           : event.scope !== undefined || seat !== (event.order ?? seats)[0] || (event.order !== undefined && !validOrder(event.order)))) {
       throw error('账本任务顺序无效。', 503)
     }
-    view.task = { id: taskId, state: 'ready', seat, opId: null, reason: '', ...(single ? {scope:'single'} : {}),
+    view.task = { id: taskId, state: 'ready', seat, opId: null, reason: '', ...(single ? {scope:'single'} : {}), ...(event.plan === true ? {plan:true} : {}),
       ...(!single && !round && event.order ? {order:[...event.order]} : {}),
       ...(round ? {scope:'round', members:[...event.members], ...(event.chat ? {chat:true} : {})} : {}), hop: event.hop ?? 0,
       ...(chat ? {scope:'chat', members:[...event.members], ops:{}} : {}),
@@ -440,9 +499,14 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
   if (!['local', 'protocol-fixture'].includes(mode)) throw error('不支持的房间模式。', 400)
   const db = openLedger(directory, mode)
   let view = { selections: bySeat(null), credits: bySeat(false), auto: bySeat(false), access: bySeat('text'),
-    workspace: null, mentions: false, roles: structuredClone(defaultRoles), router: { ...defaultRouter }, memory: [], undone: [], fallback: false, chair: null, scene: structuredClone(defaultScene), queue: [], events: [], task: null }
+    folders: [], mentions: false, roles: structuredClone(defaultRoles), router: { ...defaultRouter }, memory: [], undone: [], reverted: [], revised: [],
+    context: { ...defaultContext }, summarizer: { ...defaultRouter }, summary: null, schedules: [], isolation: 'none', worktrees: {}, preview: { command: '', url: '' },
+    fallback: false, chair: null, scene: structuredClone(defaultScene), queue: [], events: [], task: null }
   const defaultWorkspace = join(directory, 'workspace')
   const snapshots = createSnapshots(join(directory, 'snapshots.git'))
+  const attachments = createAttachments(directory)
+  // Summaries being written now (not in the ledger until done).
+  let summarizing = null
   // Requests waiting for Yan's approval while a seat replies. Not in the ledger until asked or answered.
   const approvals = new Map()
   let approvalSerial = 0
@@ -493,7 +557,8 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       event.at ??= new Date().toISOString()
       event.actor = ['memory','approval','approval_result','steered'].includes(event.kind) ? event.by ?? 'yan'
         : ['queued','original'].includes(event.kind) && event.mentionedBy ? event.mentionedBy.seat
-        : ['message','original','selection','credits','auto','access','workspace','mentions','roles','router','resume','abort','queued','exported','fallback','chair','scene'].includes(event.kind) ||
+        : ['message','original','selection','credits','auto','access','workspace','mentions','roles','router','resume','abort','queued','exported','fallback','chair','scene',
+          'folders','reverted','revised','context','schedules','isolation','preview','plan_dropped'].includes(event.kind) || (event.kind === 'worktree' && event.action !== 'created') ||
           (event.kind === 'session' && !event.auto) || (event.kind === 'unqueued' && event.byYan) ? 'yan'
         : ['artifact','handoff'].includes(event.kind) ? event.seat : 'system'
       event.task_id = event.taskId
@@ -555,29 +620,48 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
   }
   const personaOf = seat => view.scene?.personas?.[seat] ?? ''
   const personaKey = seat => personaOf(seat) ? createHash('sha256').update(personaOf(seat)).digest('hex').slice(0, 16) : null
-  function accessOf(seat) {
+  const roomFolders = () => view.folders.length ? [...view.folders] : [defaultWorkspace]
+  // A task with its own worktree works there instead of the main folder; the other folders stay as they are.
+  function accessOf(seat, task = view.task) {
     const level = view.access[seat] ?? 'text'
-    return level === 'text' ? { level } : { level, workspace: view.workspace ?? defaultWorkspace }
+    if (level === 'text') return { level }
+    const folders = roomFolders()
+    const tree = task ? view.worktrees[task.id] : null
+    const effective = tree?.state === 'created' ? [tree.path, ...folders.slice(1)] : folders
+    return { level, workspace: effective[0], folders: effective, ...(tree?.state === 'created' ? { roomFolders: folders } : {}) }
+  }
+  // Tasks whose message Yan rewrote: their replies no longer count as room context.
+  const revisedTasks = () => new Set(view.events.filter(e => e.kind === 'original' && view.revised.includes(e.event_id)).map(e => e.taskId))
+  const withFiles = e => e.attachments?.length && ['original', 'message'].includes(e.kind)
+    ? e.text + '\n（附件：' + e.attachments.map(item => item.name).join('、') + '）' : e.text
+  // Everything said in the room after a point, as plain lines (Yan's words and the seats' replies).
+  function allLines(afterSeq, { taskId = null, skipOwnRepliesOf = null, upTo = Infinity } = {}) {
+    const all = []
+    const dropped = revisedTasks()
+    for (const e of view.events) {
+      if (e.seq <= afterSeq || e.seq > upTo || (taskId && e.taskId === taskId) || dropped.has(e.taskId) || view.revised.includes(e.event_id)) continue
+      if (e.kind === 'message') all.push({ seq:e.seq, author:'yan', text:withFiles(e) })
+      else if (e.kind === 'original' && e.fromMessage) continue
+      else if (e.kind === 'original') all.push({ seq:e.seq, author:e.mentionedBy?.seat ?? 'yan', ...(e.scope === 'round' || e.scope === 'chat' ? {} : { to:e.scope === 'single' ? e.seat : 'relay' }), text:withFiles(e) })
+      else if (e.kind === 'artifact' && !e.passed && e.seat !== skipOwnRepliesOf) all.push({ seq:e.seq, author:e.seat, text:e.text })
+    }
+    return all
   }
   // What was said in the room outside the current task, as plain lines for a seat that was not addressed.
+  // A new session gets the room summary (when there is one) and the lines after it, up to the room's limits.
   function roomLines(taskId, afterSeq, skipOwnRepliesOf) {
-    const all = []
-    for (const e of view.events) {
-      if (e.seq <= afterSeq || e.taskId === taskId) continue
-      if (e.kind === 'message') all.push({ author:'yan', text:e.text })
-      else if (e.kind === 'original' && e.fromMessage) continue
-      else if (e.kind === 'original') all.push({ author:'yan', ...(e.scope === 'round' ? {} : { to:e.scope === 'single' ? e.seat : 'relay' }), text:e.text })
-      else if (e.kind === 'artifact' && !e.passed && e.seat !== skipOwnRepliesOf) all.push({ author:e.seat, text:e.text })
-    }
+    const summary = view.summary && afterSeq < view.summary.upTo ? view.summary : null
+    const all = allLines(summary ? summary.upTo : afterSeq, { taskId, skipOwnRepliesOf })
     const lines = []
     let size = 0
     for (const line of all.reverse()) {
       const text = line.text.length > 4000 ? line.text.slice(0,4000) + '…（已截断）' : line.text
-      if (lines.length >= 40 || size + text.length > 24000) break
+      if (lines.length >= view.context.lines || size + text.length > view.context.chars) break
       size += text.length
-      lines.unshift({ ...line, text })
+      const { seq, ...rest } = line
+      lines.unshift({ ...rest, text })
     }
-    return { lines, omitted: all.length - lines.length }
+    return { lines, omitted: all.length - lines.length, ...(summary ? { summary: { upTo: summary.upTo, text: summary.text } } : {}) }
   }
 
   async function snapshot() {
@@ -601,8 +685,36 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
         return { live: current[0] ?? null, lives: current }
       })(),
       approvals: [...approvals.values()].map(({ id, seat, kind, summary, at }) => ({ id, seat, kind, summary, at })),
-      workspaceInUse: view.workspace ?? defaultWorkspace, workspaceIsDefault: !view.workspace,
+      workspaceInUse: roomFolders()[0], workspaceIsDefault: !view.folders.length, foldersInUse: roomFolders(),
+      contextUse: Object.fromEntries(seats.map(seat => [seat, contextUseOf(seat)])),
+      unsummarized: allLines(view.summary?.upTo ?? 0).length,
+      summarizing: summarizing ? { ...summarizing } : null,
+      pendingPlan: pendingPlan(),
+      scheduleTimes: Object.fromEntries(view.schedules.map(item => [item.id, scheduleTimes(item)])),
+      pendingWorktrees: Object.values(view.worktrees).filter(tree => tree.state === 'created' && !(active(view.task) && view.task.id === tree.task)),
       routing: routing ? { ...routing } : null, presets: rolePresets }
+  }
+  // How full each seat's current session is, as the seat's client last reported it. Null for a seat whose
+  // next turn starts a new session.
+  function contextUseOf(seat) {
+    const memory = seatMemory(seat)
+    if (!memory) return null
+    const receipt = view.events.findLast(e => e.kind === 'receipt' && e.seat === seat)
+    const used = receipt?.route?.contextUsed, window = receipt?.route?.contextWindow
+    return Number.isFinite(used) ? { used, window: Number.isFinite(window) ? window : null, at: receipt.at ?? null } : { used: null, window: null, at: receipt?.at ?? null }
+  }
+  // The latest plan Yan asked for that is finished and not yet approved or set aside.
+  function pendingPlan() {
+    const plan = view.events.findLast(e => e.kind === 'original' && e.plan === true)
+    if (!plan || view.revised.includes(plan.event_id)) return null
+    if (!view.events.some(e => e.kind === 'complete' && e.taskId === plan.taskId)) return null
+    if (view.events.some(e => (e.kind === 'original' && e.fromPlan === plan.event_id) || (e.kind === 'plan_dropped' && e.ref === plan.event_id))) return null
+    const replies = view.events.filter(e => e.kind === 'artifact' && e.taskId === plan.taskId && !e.passed)
+    return replies.length ? { ref: plan.event_id, seq: plan.seq, text: plan.text, plans: replies.map(e => ({ seat: e.seat, seq: e.seq })) } : null
+  }
+  function scheduleTimes(item) {
+    const lastRun = view.events.findLast(e => e.kind === 'scheduled' && e.ref === item.id)?.at ?? null
+    return { lastRun, next: nextRun(item, { lastRun, created: item.created }) }
   }
 
   // Model lists come from the official clients themselves; reading one sends no model request.
@@ -773,8 +885,12 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
     const allowCredits = view.credits[seat] === true
     const memory = mode === 'local' && selection ? seatMemory(seat, selection) : null
     // Chatting is conversation: the seats answer in text whatever file access they have for tasks.
-    const textOnly = Boolean(member) || (view.task.scope === 'round' && view.task.chat === true)
+    // A plan is only words too: nothing is touched until Yan approves it.
+    const textOnly = Boolean(member) || (view.task.scope === 'round' && view.task.chat === true) || view.task.plan === true
     const accessFor = () => textOnly ? { level: 'text' } : accessOf(seat)
+    // With worktree isolation, the first seat that may write in this task gets the task its own worktree.
+    if (!textOnly && view.isolation === 'worktree' && ['write', 'ask'].includes(view.access[seat]) && !view.worktrees[taskId]) await isolate(taskId)
+    signal.throwIfAborted()
     const access = accessFor()
     if (access.workspace === defaultWorkspace) mkdirSync(defaultWorkspace, { recursive: true, mode: 0o700 })
     const resumeSessionId = memory?.sessionId ?? null
@@ -824,10 +940,10 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       }
     }
     if (!execute) { stop('缺少绑定本次操作、有效选择和同一原生会话的发送许可。'); return }
-    // A seat that may write gets a snapshot of the folder first, so this turn can be undone.
-    const writes = ['write','ask'].includes(access.level) && access.workspace
-    let before = null
-    if (writes) { try { before = await snapshots.take(access.workspace, 'before ' + opId) } catch { before = null } }
+    // A seat that may write gets a snapshot of each folder first, so this turn's changes can be seen and undone file by file.
+    const writes = ['write','ask'].includes(access.level) && access.folders?.length
+    const befores = []
+    if (writes) for (const folder of access.folders) { try { befores.push({ workspace: folder, before: await snapshots.take(folder, 'before ' + opId) }) } catch {} }
     signal.throwIfAborted()
     if (!equalChoice(selection,view.selections[seat]) || allowCredits !== (view.credits[seat] === true) || !sameAccess(access, accessFor())) {
       stop('预检期间选择或额度设置已变更，请核对后继续。'); return
@@ -845,17 +961,28 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       ...(access.level !== 'text' ? {access} : {}),
       ...(boundSession ? {nativeSessionId:boundSession,selectionEvidence:preflightEvidence} : {}) })
     const dispatchId = view.events.at(-1).event_id
-    lives.set(opId, { opId, seat, taskId, text:'', steer:null })
+    // Yan may stop this one reply without stopping the rest of the task (in a simultaneous chat) or the task.
+    const own = new AbortController()
+    const forward = () => own.abort(signal.reason)
+    if (signal.aborted) own.abort(signal.reason)
+    else signal.addEventListener('abort', forward, { once: true })
+    lives.set(opId, { opId, seat, taskId, text:'', steer:null, stop: () => own.abort(new Error('stopped_by_yan')) })
     const onText = text => { const entry = lives.get(opId); if (entry && typeof text === 'string') entry.text = text.slice(-200000) }
-    let result
+    // Files attached to Yan's message, as the seat's client takes them (read now, never kept in the ledger).
+    let files_ = []
+    try { files_ = attachments.forSeat(original.attachments ?? []) } catch { files_ = [] }
+    const revisedFrom = original.revises ? view.events.find(e => e.event_id === original.revises) : null
+    let result, stoppedByYan = false
     try {
       result = await cancellable(() => execute({ taskId, opId, text:original.text, handoffs, selection: structuredClone(selection),
+        ...(files_.length ? { attachments: files_ } : {}), ...(view.task.plan ? { plan: true } : {}),
+        ...(revisedFrom ? { revised: { text: revisedFrom.text } } : {}),
         scope:view.task.scope ?? 'relay', ...(context ? {context} : {}), access,
         roles: view.task.scope ? undefined : { order: view.task.order ?? seats, parts: { ...view.roles.parts, ...(view.task.parts ?? {}) } },
         review: reviewing ? { stage: view.task.stage, chair: view.task.chair, count: view.task.members.length } : undefined,
         mentions: view.mentions && ['single','round'].includes(view.task.scope) && (view.task.hop ?? 0) < mentionLimit,
-        ...(view.task.mentionedBy ? {askedBy:view.task.mentionedBy.seat} : {}), onText, signal,
-        approve: request => askYan(seat, opId, request, signal),
+        ...(view.task.mentionedBy ? {askedBy:view.task.mentionedBy.seat} : {}), onText, signal: own.signal,
+        approve: request => askYan(seat, opId, request, own.signal),
         persona: personaOf(seat), names: shown(),
         onSteerReady: fn => { const entry = lives.get(opId); if (entry && typeof fn === 'function') entry.steer = fn },
         memory: { notes: view.memory.filter(item => !resumed || item.seq > memory.seenThrough).map(({ note, by }) => ({ note, by })), fresh: !resumed },
@@ -864,19 +991,28 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
           if (closing || fault) return
           try { commit({ kind:'notice', taskId:null, seat:null, opId:null, aboutOp:opId,
             text:nameOf(seat) + (typeof note === 'string' && note ? note : confirmed ? ' 的官方客户端确认已停止被取消的这一轮。' : ' 的官方客户端没有确认是否停止被取消的这一轮。') }) } catch {}
-        } }), signal)
-    } finally { lives.delete(opId) }
-    // What changed in the folder during the turn, whether or not the reply is adopted.
+        } }), own.signal)
+    } catch (cause) {
+      if (signal.aborted || !own.signal.aborted) throw cause
+      stoppedByYan = true
+    } finally { lives.delete(opId); signal.removeEventListener('abort', forward) }
+    // What changed in the folders during the turn, whether or not the reply is adopted.
     let files = null
-    if (before) {
+    const sets = []
+    for (const { workspace, before } of befores) {
       try {
-        const after = await snapshots.take(access.workspace, 'after ' + opId)
-        const changed = await snapshots.changes(access.workspace, before, after)
-        if (changed.length) files = { workspace: access.workspace, before, after, changed: changed.slice(0, 200) }
-      } catch { files = null }
+        const after = await snapshots.take(workspace, 'after ' + opId)
+        const changed = await snapshots.changes(workspace, before, after)
+        if (changed.length) sets.push({ workspace, before, after, changed: changed.slice(0, 200) })
+      } catch {}
     }
+    if (sets.length) files = { sets, changed: sets.flatMap(set => set.changed.map(file => ({ ...file, folder: set.workspace }))).slice(0, 300) }
     // A chat member's failure voids only its own answer; anywhere else the task stops.
     const fail = text => member ? commit({ kind:'interrupted', seat, opId, text, ...(files ? { files } : {}) }) : interrupt(text, files ? { files } : undefined)
+    if (stoppedByYan) {
+      if (!closing && !fault) fail('已按 Yan 的要求停止 ' + nameOf(seat) + ' 的这一条回复。已经发出的消息不会重发。')
+      return
+    }
     // Words Yan added that the seat could not take mid-reply go to it as its next message.
     const missed = Array.isArray(result?.steerMissed) ? result.steerMissed.filter(textValue).slice(0, 5) : []
     if (missed.length && !closing && !fault) {
@@ -944,6 +1080,116 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
           : reviewing ? '评审：' + reviewStages[view.task.stage] + '完成。' : notTask ? '这不是需要分工的任务，接力到此结束。' : '接力回执已收齐。',
           refs:[receiptId], handoff_refs:[artifactId], ...(notTask ? {early:true} : {}) })
     if (!passed) remember(notesIn(replyText), seat, artifactId)
+  }
+
+  // A task's own git worktree, on a new airoom/… branch from the main folder's current commit. If the main
+  // folder is not a git repository, the task works in the folder itself and the room says so.
+  async function isolate(taskId) {
+    const folder = roomFolders()[0]
+    const short = taskId.replace(/-/g, '').slice(0, 8)
+    const now = new Date(), two = n => String(n).padStart(2, '0')
+    const branch = 'airoom/' + now.getFullYear() + two(now.getMonth() + 1) + two(now.getDate()) + '-' + short
+    const path = join(directory, 'worktrees', short)
+    try {
+      const made = await addWorktree(folder, path, branch)
+      if (closing || fault) return
+      commit({ kind:'worktree', taskId:null, seat:null, opId:null, action:'created', task:taskId, path, branch, base:made.base, baseBranch:made.baseBranch, folder,
+        text:'这个任务在自己的 worktree 里做：分支 ' + branch + '（从 ' + (made.baseBranch ?? made.base.slice(0, 7)) + ' 开出），位置 ' + path })
+    } catch (cause) {
+      if (closing || fault) return
+      commit({ kind:'notice', taskId:null, seat:null, opId:null, text:'没能为这个任务建 worktree（' + String(cause?.message ?? cause).slice(0, 200) + '），直接在主文件夹里做。' })
+    }
+  }
+
+  // Asks a chosen small model one thing through the normal seat path (subscription only, model checked).
+  async function oneShot(choice, opKey, prompt, signal) {
+    const provider = providers[choice.seat]
+    const report = await inspected(provider, choice.seat, { model: choice.model, effort: choice.effort }, mode === 'local' ? signal : undefined, false, null, { level: 'text' })
+    try {
+      if (report.state !== 'ready') return { failure: report.reason || '席位未就绪' }
+      const authorize = report.authorize ?? provider.authorize?.bind(provider)
+      const permit = mode === 'protocol-fixture' ? { execute: provider.route?.bind(provider) ?? provider.execute.bind(provider) }
+        : await authorize?.({ taskId: opKey, opId: opKey, selection: { model: choice.model, effort: choice.effort }, scope: 'single' })
+      if (!permit?.execute) return { failure: '席位没有给出发送许可' }
+      const result = await permit.execute({ taskId: opKey, opId: opKey, text: prompt, handoffs: [], scope: 'single',
+        selection: { model: choice.model, effort: choice.effort }, signal, onText: () => {}, onStopped: () => {} })
+      if (!textValue(result?.text)) return { failure: result?.stopped ?? '没有收到正文' }
+      if (mode === 'local' && result.model !== choice.model) return { failure: '应答型号 ' + (result.model ?? '未知') + ' 与所选 ' + choice.model + ' 不符' }
+      return { text: result.text, route: routeFacts(result.route) }
+    } catch { return { failure: '过程中断' } }
+    finally { await report.dispose?.() }
+  }
+
+  // The room summary: what is older than the recent lines a new session gets, folded into the previous
+  // summary by the chosen small model. Run by hand, or on its own after a task when the room is set to.
+  function summaryWanted() {
+    const pending = allLines(view.summary?.upTo ?? 0)
+    return pending.length > view.context.lines ? pending : null
+  }
+  async function summarize(byHand = false) {
+    if (summarizing || closing || fault) return
+    const pending = allLines(view.summary?.upTo ?? 0)
+    // Keep the newest lines out of the summary: a new session reads them as they were.
+    const keep = byHand ? Math.min(6, Math.floor(pending.length / 3)) : Math.floor(view.context.lines / 2)
+    let take = pending.slice(0, Math.max(0, pending.length - keep))
+    if (!take.length) { if (byHand) commit({ kind:'notice', taskId:null, seat:null, opId:null, text:'还没有需要整理进摘要的记录。' }); return }
+    // One pass reads at most about 80 000 characters; the rest waits for the next pass.
+    let size = 0
+    take = take.filter(line => (size += Math.min(line.text.length, 3000)) <= 80000)
+    const lines = take.map(line => ({ seq: line.seq, label: line.author === 'yan' ? 'Yan' : nameOf(line.author), text: line.text.length > 3000 ? line.text.slice(0, 3000) + '…（已截断）' : line.text }))
+    const upTo = take.at(-1).seq
+    const choice = { ...view.summarizer }
+    summaryController = new AbortController()
+    summarizing = { seat: choice.seat, model: choice.model, upTo }
+    changed()
+    let outcome
+    try {
+      outcome = await oneShot(choice, 'summary/' + upTo, summaryPrompt({ previous: view.summary, lines, names: Object.fromEntries(seats.map(seat => [seat, nameOf(seat)])) }), summaryController.signal)
+    } finally { summarizing = null; summaryController = null }
+    if (closing || fault) return
+    const text = outcome.text ? readSummary(outcome.text) : null
+    if (!text) {
+      commit({ kind:'notice', taskId:null, seat:null, opId:null, text:'房间摘要没有整理成（' + (outcome.failure ?? '结果无法使用') + '），新会话仍按原样附上最近的记录。' })
+      return
+    }
+    commit({ kind:'summary', taskId:null, seat:null, opId:null, upTo, summary:text, by:choice,
+      text:'房间摘要已更新：整理到 #' + upTo + '（' + nameOf(choice.seat) + ' ' + choice.model + '）。新会话会先读这份摘要。' })
+  }
+  function maybeSummarize() {
+    if (!view.context.summary || summarizing || closing || fault || active(view.task) || routing || !summaryWanted()) return
+    summarizeWork = summarize(false).catch(() => {}).finally(() => { summarizeWork = null })
+  }
+  let summarizeWork = null, summaryController = null
+
+  // Scheduled messages: checked every half minute while the room is open.
+  async function runSchedules(now = new Date()) {
+    if (closing || fault || routing) return
+    for (const item of view.schedules) {
+      const { lastRun } = scheduleTimes(item)
+      if (!isDue(item, { lastRun, created: item.created, now })) continue
+      await fire(item).catch(cause => { try { commit({ kind:'notice', taskId:null, seat:null, opId:null, text:'定时任务“' + (item.name || item.text.slice(0, 20)) + '”没有发出：' + String(cause?.message ?? cause).slice(0, 200) }) } catch {} })
+    }
+  }
+  async function fire(item) {
+    commit({ kind:'scheduled', taskId:null, seat:null, opId:null, ref:item.id, text:'定时任务' + (item.name ? '“' + item.name + '”' : '') + '：' + item.text.slice(0, 200) })
+    if (isSeat(item.target)) request({ type:'ask', seat:item.target, text:item.text })
+    else if (item.target === 'chat') {
+      const members = seats.filter(seat => view.selections[seat])
+      if (!members.length) throw error('还没有选好型号的席位。')
+      request({ type:'chat', text:item.text, members })
+    } else await dispatch({ type:'say', text:item.text, revision:revision() })
+  }
+  const clock = setInterval(() => { runSchedules().catch(() => {}) }, 30000)
+  clock.unref?.()
+
+  // The request a past message of Yan's made, to send again (approving a plan, or a rewrite).
+  function requestLike(source, text) {
+    const extra = { ...(source.attachments?.length ? { attachments: source.attachments } : {}) }
+    if (source.scope === 'single') return { type:'ask', seat:source.seat, text, ...extra }
+    if (source.scope === 'chat') return { type:'chat', text, members:source.members, ...extra }
+    if (source.scope === 'round') return { type:'round', text, members:source.members, ...(source.chat ? { scene:true } : {}), ...extra }
+    if (source.scope === 'review') return { type:'review', stage:'answer', text, members:source.members, chair:source.chair, ...extra }
+    return { type:'start', text, ...extra }
   }
 
   // Room memory: kept in the ledger, mirrored to MEMORY.md beside it for people and other tools.
@@ -1020,9 +1266,10 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       if (!closing && !fault && view.task?.state === 'ready') schedule()
       // A running task that was aborted leaves the queue to go on.
       else if (!closing && !fault && !active(view.task) && view.queue.length) startNext()
+      else if (!closing && !fault) maybeSummarize()
     })
   }
-  async function whenIdle() { while (pending || routingWork) await (pending ?? routingWork) }
+  async function whenIdle() { while (pending || routingWork || summarizeWork) await (pending ?? routingWork ?? summarizeWork) }
 
   // Requests that arrive while a task runs wait in line. A task that stopped (blocked, or waiting for a
   // review of an unknown result) is closed by a new request; nothing it already sent is ever resent.
@@ -1049,6 +1296,8 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       ...(review ? { scope:'review', stage:req.stage, members:req.members, chair:req.chair,
         ...(req.reviewOf ? { reviewOf:req.reviewOf, labels:req.labels } : {}), ...(req.judgedIn ? { judgedIn:req.judgedIn } : {}) } : {}),
       ...(order ? {order} : {}), ...(fromMessage ? {fromMessage} : {}),
+      ...(req.attachments?.length ? {attachments:req.attachments} : {}), ...(req.plan ? {plan:true} : {}),
+      ...(req.fromPlan ? {fromPlan:req.fromPlan} : {}), ...(req.revises ? {revises:req.revises} : {}),
       ...(req.type === 'ask' ? {scope:'single'} : req.type === 'round' ? {scope:'round', members:req.members, ...(req.scene ? {chat:true} : {})}
         : req.type === 'chat' ? {scope:'chat', members:req.members} : {}),
       ...(hop ? {hop} : {}), ...(mentionedBy ? {mentionedBy} : {}), ...(fromQueue ? {fromQueue} : {}),
@@ -1160,7 +1409,8 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       text:'自动分派（' + by + '）：' + target + (reason ? '。' + reason : '') })
     if (decision.action === 'none') return
     if (decision.action === 'chat' && !chatMembers.length) return
-    const req = decision.action === 'single' ? { type:'ask', seat:decision.seat, text:message.text } : { type:'chat', text:message.text, members:chatMembers }
+    const carried = { ...(message.attachments?.length ? { attachments:message.attachments } : {}), ...(message.plan ? { plan:true } : {}), ...(message.revises ? { revises:message.revises } : {}) }
+    const req = decision.action === 'single' ? { type:'ask', seat:decision.seat, text:message.text, ...carried } : { type:'chat', text:message.text, members:chatMembers, ...carried }
     if (view.task && ['ready','running'].includes(view.task.state)) {
       commit({ kind:'queued', taskId:null, seat:null, opId:null, request:req, hop:0, text:req.text })
       return
@@ -1169,23 +1419,14 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
     begin(req, { fromMessage:message.event_id })
   }
 
-  function checkWorkspace(path) {
-    if (typeof path !== 'string' || !path.trim()) throw error('请提供工作文件夹路径。', 400)
-    let real
-    try { real = realpathSync(resolve(path.trim().replace(/^~(?=$|\/)/, homedir()))) } catch { throw error('找不到这个文件夹。', 400) }
-    if (!statSync(real).isDirectory()) throw error('这不是一个文件夹。', 400)
-    const home = realpathSync(homedir())
-    if (!real.startsWith(home + sep) || real.startsWith(join(home, 'Library') + sep) || real === join(home, 'Library')) {
-      throw error('工作文件夹必须在你的用户目录里（不能是用户目录本身或“资源库”）。', 400)
-    }
-    return real
-  }
-
   async function dispatch(cmd) {
     if (closing || fault) throw error('房间已停止写入。',503)
     // Reading a model list changes nothing in the ledger, so it does not depend on the revision.
     if (cmd?.type === 'catalog') return catalog(cmd.seat, cmd.refresh === true)
     if (!cmd || !Number.isSafeInteger(cmd.revision) || cmd.revision !== revision()) throw error('房间已更新，请刷新读取最新记录。')
+    // Files attached to what Yan sends, and whether Yan wants a plan first.
+    const attached = Array.isArray(cmd.attachments) && cmd.attachments.length ? attachments.describe(cmd.attachments, roomFolders()) : []
+    const extra = { ...(attached.length ? { attachments: attached } : {}), ...(cmd.plan === true ? { plan: true } : {}) }
     switch (cmd.type) {
       case 'note':
       {
@@ -1193,8 +1434,8 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
         // With seats set to take part on their own, a message opens a discussion round among them.
         // While a task runs, the round waits in line; a stopped task is never closed by a plain message.
         const members = seats.filter(seat => view.auto[seat])
-        if (members.length && (!active(view.task) || ['ready','running'].includes(view.task.state))) request({ type:'round', members, text:cmd.text })
-        else commit({kind:'message',taskId:null,seat:null,opId:null,text:cmd.text})
+        if (members.length && (!active(view.task) || ['ready','running'].includes(view.task.state))) request({ type:'round', members, text:cmd.text, ...extra })
+        else commit({kind:'message',taskId:null,seat:null,opId:null,text:cmd.text,...(attached.length ? {attachments:attached} : {})})
         break
       }
       case 'pause':
@@ -1235,9 +1476,9 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
         const separateAsk = single && canAskAnotherSeat(view.task,cmd.seat)
         if (separateAsk) {
           // The relay waits before a seat that could not send; asking another seat runs now and returns to it.
-          commit({kind:'original',seat:cmd.seat,opId:null,taskId:randomUUID(),text:cmd.text,scope:'single',afterBlockedTask:view.task.id})
+          commit({kind:'original',seat:cmd.seat,opId:null,taskId:randomUUID(),text:cmd.text,scope:'single',afterBlockedTask:view.task.id,...extra})
           schedule()
-        } else request(single ? { type:'ask', seat:cmd.seat, text:cmd.text } : { type:'start', text:cmd.text })
+        } else request(single ? { type:'ask', seat:cmd.seat, text:cmd.text, ...extra } : { type:'start', text:cmd.text, ...extra })
         break
       }
       case 'continue':
@@ -1271,11 +1512,14 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
           lastChecks.delete(cmd.seat)
         }
         break
-      case 'workspace': {
-        const path = cmd.path === '' ? null : checkWorkspace(cmd.path)
-        if ((path ?? null) !== view.workspace) {
-          commit({ kind:'workspace', taskId:null, seat:null, opId:null, path:path ?? defaultWorkspace, ...(path ? {} : {byDefault:true}),
-            text:'工作文件夹：' + (path ?? defaultWorkspace) })
+      case 'workspace':
+        return dispatch({ type:'folders', list: cmd.path === '' ? [] : [cmd.path], revision:cmd.revision })
+      case 'folders': {
+        if (view.task && ['ready','running'].includes(view.task.state)) throw error('有任务在进行，等它结束再改文件夹。')
+        const list = checkFolders(cmd.list ?? [])
+        if (list.join('\n') !== view.folders.join('\n')) {
+          commit({ kind:'folders', taskId:null, seat:null, opId:null, list,
+            text: list.length ? '房间的文件夹：' + list.map((path, i) => (i ? '' : '（主）') + path).join('、') : '房间的文件夹：用默认的 ' + defaultWorkspace })
         }
         break
       }
@@ -1297,7 +1541,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
         // The message is kept first; the small model then decides who, if anyone, takes it.
         if (!textValue(cmd.text)) throw error('请输入内容。',400)
         if (routing) throw error('上一条消息还在自动分派，请稍候。')
-        commit({ kind:'message', taskId:null, seat:null, opId:null, text:cmd.text })
+        commit({ kind:'message', taskId:null, seat:null, opId:null, text:cmd.text, ...extra, ...(cmd.revises ? { revises:cmd.revises } : {}) })
         routeMessage(view.events.at(-1))
         break
       }
@@ -1306,7 +1550,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
         const members = seats.filter(seat => view.selections[seat])
         const chair = view.chair && view.selections[view.chair] ? view.chair : [...view.roles.order].reverse().find(seat => view.selections[seat])
         if (members.length < 2 || !chair) throw error('评审至少要两席选好了型号。',400)
-        request({ type:'review', stage:'answer', text:cmd.text, members, chair })
+        request({ type:'review', stage:'answer', text:cmd.text, members, chair, ...extra })
         break
       }
       case 'chair':
@@ -1333,15 +1577,15 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
         // is answered the way the current scene says.
         if (!textValue(cmd.text)) throw error('请输入内容。',400)
         const seat = addressedSeat(cmd.text, aliases())
-        if (seat) { request({ type:'ask', seat, text:cmd.text }); break }
+        if (seat) { request({ type:'ask', seat, text:cmd.text, ...extra }); break }
         const scene = view.scene ?? defaultScene
         const members = scene.members.filter(name => view.selections[name])
         if (scene.mode === 'chat' || scene.mode === 'round') {
           if (!members.length) throw error('这个情景里还没有选好型号的席位。',400)
-          request(scene.mode === 'chat' ? { type:'chat', text:cmd.text, members } : { type:'round', text:cmd.text, members, scene:true })
-        } else if (scene.mode === 'relay') request({ type:'start', text:cmd.text })
-        else if (scene.mode === 'review') return dispatch({ type:'review', text:cmd.text, revision:cmd.revision })
-        else return dispatch({ type:'route', text:cmd.text, revision:cmd.revision })
+          request(scene.mode === 'chat' ? { type:'chat', text:cmd.text, members, ...extra } : { type:'round', text:cmd.text, members, scene:true, ...extra })
+        } else if (scene.mode === 'relay') request({ type:'start', text:cmd.text, ...extra })
+        else if (scene.mode === 'review') return dispatch({ type:'review', text:cmd.text, revision:cmd.revision, attachments:cmd.attachments, plan:cmd.plan })
+        else return dispatch({ type:'route', text:cmd.text, revision:cmd.revision, attachments:cmd.attachments, plan:cmd.plan })
         break
       }
       case 'fallback':
@@ -1378,16 +1622,150 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
         const source = view.events.find(e => e.event_id === cmd.ref && e.files?.changed?.length)
         if (!source) throw error('这条记录没有可撤销的改动。',404)
         if (view.undone.includes(source.event_id)) throw error('这一轮的改动已经撤销过了。')
-        const { workspace, before, after, changed } = source.files
+        // Files already put back one by one are left as they are.
+        const sets = fileSets(source.files).map(set => ({ ...set, changed: set.changed.filter(file => !view.reverted.includes(revertKey(source.event_id, set.workspace, file.path))) }))
+          .filter(set => set.changed.length)
+        if (!sets.length) throw error('这一轮改过的文件都已经单独撤销了。')
         if (!cmd.force) {
-          const later = await snapshots.edited(workspace, after, changed)
+          const later = (await Promise.all(sets.map(set => snapshots.edited(set.workspace, set.after, set.changed)))).flat()
           if (later.length) throw error('这些文件在那之后又改过：' + later.slice(0, 10).join('、') + (later.length > 10 ? ' 等 ' + later.length + ' 个' : '') + '。要覆盖这些改动，请选“仍然撤销”。')
         }
-        await snapshots.restore(workspace, before, changed)
-        commit({ kind:'undone', taskId:null, seat:null, opId:null, ref:source.event_id, files:changed,
-          text:'已撤销 #' + source.seq + ' 的改动（' + changed.length + ' 个文件）。' })
+        for (const set of sets) await snapshots.restore(set.workspace, set.before, set.changed)
+        const count = sets.reduce((sum, set) => sum + set.changed.length, 0)
+        commit({ kind:'undone', taskId:null, seat:null, opId:null, ref:source.event_id, files:sets.flatMap(set => set.changed.map(file => ({ ...file, folder:set.workspace }))),
+          text:'已撤销 #' + source.seq + ' 的改动（' + count + ' 个文件）。' })
         break
       }
+      case 'revert': {
+        // One file of one turn, put back as it was before that turn.
+        if (view.task && ['ready','running'].includes(view.task.state)) throw error('有任务在进行，等它结束再撤销。')
+        const source = view.events.find(e => e.event_id === cmd.ref && e.files?.changed?.length)
+        const set = fileSets(source?.files).find(item => item.workspace === cmd.folder)
+        const file = set?.changed.find(item => item.path === cmd.path)
+        if (!file) throw error('这一轮没有改过这个文件。',404)
+        if (view.undone.includes(source.event_id) || view.reverted.includes(revertKey(source.event_id, set.workspace, file.path))) throw error('这个文件已经撤销过了。')
+        if (!cmd.force && (await snapshots.edited(set.workspace, set.after, [file])).length) throw error('这个文件在那之后又改过：' + file.path + '。要覆盖，请选“仍然撤销”。')
+        await snapshots.restore(set.workspace, set.before, [file])
+        commit({ kind:'reverted', taskId:null, seat:null, opId:null, ref:source.event_id, folder:set.workspace, path:file.path,
+          text:'已撤销 #' + source.seq + ' 对 ' + file.path + ' 的' + ({ A:'新建', M:'修改', D:'删除' }[file.status] ?? '改动') + '。' })
+        break
+      }
+      case 'revise': {
+        // Yan rewrites their latest message: whatever it started stops, and the new version goes out the same way.
+        if (!textValue(cmd.text)) throw error('请输入改写后的内容。',400)
+        const source = view.events.find(e => e.event_id === cmd.ref)
+        const own = e => (e.kind === 'message' || (e.kind === 'original' && !e.fromQueue && !e.fromMessage && !e.mentionedBy && !(e.scope === 'review' && e.stage !== 'answer'))) && e.actor === 'yan'
+        if (!source || !own(source) || view.revised.includes(source.event_id)) throw error('只能改写你自己发的消息。',404)
+        if (view.events.some(e => e.seq > source.seq && own(e))) throw error('只能改写你最近发的一条。')
+        const routed = source.kind === 'message' ? view.events.find(e => e.kind === 'routed' && e.about === source.event_id) : null
+        const started = source.kind === 'original' ? source.taskId : routed ? view.events.find(e => e.kind === 'original' && e.fromMessage === source.event_id)?.taskId : null
+        if (started && active(view.task) && view.task.id === started) {
+          if (['ready','running'].includes(view.task.state)) interrupt('Yan 改写了这条消息，这一轮已停止。已经发出的消息不会重发。')
+          commit({ kind:'abort', text:'已由改写后的消息取代。' })
+          controller?.abort()
+        }
+        commit({ kind:'revised', taskId:null, seat:null, opId:null, ref:source.event_id, text:'Yan 改写了 #' + source.seq + '，新的版本照原来的方式发出。' })
+        const attachedAgain = attached.length ? attached : source.attachments ?? []
+        const carried = { ...(attachedAgain.length ? { attachments:attachedAgain } : {}), ...(source.plan ? { plan:true } : {}), revises:source.event_id }
+        if (source.kind === 'original') request({ ...requestLike(source, cmd.text), ...carried })
+        else if (routed) {
+          if (routing) throw error('上一条消息还在自动分派，请稍候。')
+          commit({ kind:'message', taskId:null, seat:null, opId:null, text:cmd.text, ...carried })
+          routeMessage(view.events.at(-1))
+        } else commit({ kind:'message', taskId:null, seat:null, opId:null, text:cmd.text, ...carried })
+        break
+      }
+      case 'stopseat': {
+        const entry = [...lives.values()].find(item => item.taskId === view.task?.id && item.seat === cmd.seat)
+        if (!entry) throw error(nameOf(cmd.seat) + ' 现在没有在回复。')
+        entry.stop()
+        break
+      }
+      case 'approveplan': {
+        const plan = pendingPlan()
+        if (!plan || plan.ref !== cmd.ref) throw error('这份计划已经处理过了。',404)
+        const source = view.events.find(e => e.event_id === plan.ref)
+        const written = view.events.filter(e => e.kind === 'artifact' && e.taskId === source.taskId && !e.passed)
+        const note = textValue(cmd.note) ? '\nYan 补充：' + cmd.note.trim() : ''
+        const text = 'Yan 批准了计划，现在按计划动手。' + note + '\n\n【原来的请求】\n' + source.text + '\n\n' +
+          written.map(e => '【' + nameOf(e.seat) + ' 的计划】\n' + e.text).join('\n\n')
+        request({ ...requestLike(source, text), fromPlan:source.event_id })
+        break
+      }
+      case 'dropplan': {
+        const plan = pendingPlan()
+        if (!plan || plan.ref !== cmd.ref) throw error('这份计划已经处理过了。',404)
+        commit({ kind:'plan_dropped', taskId:null, seat:null, opId:null, ref:plan.ref, text:'#' + plan.seq + ' 的计划先放着，不执行。' })
+        break
+      }
+      case 'context': {
+        const config = normalizeContext(cmd)
+        if (!config || !seats.includes(cmd.seat) || !textValue(cmd.model) || !textValue(cmd.effort)) throw error('请提供有效的上下文设置：新会话附 5 到 200 条、2000 到 200000 字。',400)
+        commit({ kind:'context', taskId:null, seat:null, opId:null, ...config, by:{ seat:cmd.seat, model:cmd.model, effort:cmd.effort },
+          text:'新会话附最近 ' + config.lines + ' 条、最多 ' + config.chars + ' 字的房间记录；房间摘要' + (config.summary ? '自动整理' : '只在手动时整理') +
+            '，用 ' + nameOf(cmd.seat) + ' 的 ' + cmd.model + ' / ' + cmd.effort + '。' })
+        break
+      }
+      case 'summarize':
+        if (summarizing) throw error('房间摘要正在整理。')
+        summarizeWork = summarize(true).catch(() => {}).finally(() => { summarizeWork = null })
+        break
+      case 'schedulesave': {
+        const item = normalizeSchedule(cmd.schedule)
+        if (!item) throw error('定时任务设置不完整：要有内容和时间（每天几点、每隔多少分钟（至少 10）或某个时刻）。',400)
+        const existing = view.schedules.find(other => other.id === item.id)
+        if (!existing && view.schedules.length >= scheduleLimit) throw error('一个房间最多 ' + scheduleLimit + ' 个定时任务。')
+        const saved = { ...item, created: existing?.created ?? new Date().toISOString() }
+        const list = existing ? view.schedules.map(other => other.id === item.id ? saved : other) : [...view.schedules, saved]
+        commit({ kind:'schedules', taskId:null, seat:null, opId:null, list, text:(existing ? '改了' : '加了') + '定时任务：' + (item.name || item.text.slice(0, 30)) })
+        break
+      }
+      case 'scheduledelete': {
+        const item = view.schedules.find(other => other.id === cmd.id)
+        if (!item) throw error('找不到这个定时任务。',404)
+        commit({ kind:'schedules', taskId:null, seat:null, opId:null, list:view.schedules.filter(other => other.id !== cmd.id), text:'删掉了定时任务：' + (item.name || item.text.slice(0, 30)) })
+        break
+      }
+      case 'schedulerun': {
+        const item = view.schedules.find(other => other.id === cmd.id)
+        if (!item) throw error('找不到这个定时任务。',404)
+        await fire(item)
+        break
+      }
+      case 'isolation':
+        if (!['none', 'worktree'].includes(cmd.mode)) throw error('请选择隔离方式。',400)
+        if (view.isolation !== cmd.mode) {
+          commit({ kind:'isolation', taskId:null, seat:null, opId:null, mode:cmd.mode,
+            text:cmd.mode === 'worktree' ? '之后每个要改文件的任务都在主文件夹仓库的一个新 worktree 里做，做完由你决定合并、保留还是丢弃。' : '席位直接在房间的文件夹里改文件。' })
+        }
+        break
+      case 'worktree': {
+        const tree = view.worktrees[cmd.task]
+        if (!tree || tree.state !== 'created') throw error('这个 worktree 已经处理过了。',404)
+        if (active(view.task) && view.task.id === cmd.task) throw error('这个任务还在进行。')
+        if (!['merge', 'discard', 'keep'].includes(cmd.action)) throw error('请选择合并、保留还是丢弃。',400)
+        if (cmd.action === 'merge') {
+          const original = view.events.find(e => e.kind === 'original' && e.taskId === cmd.task)
+          await commitWorktree(tree.path, 'AI Room：' + String(original?.text ?? '任务').split('\n')[0].slice(0, 60))
+          const { commits } = await worktreeChanges(tree.path, tree.base)
+          if (commits) await mergeBranch(tree.folder, tree.branch)
+          await removeWorktree(tree.folder, tree.path, tree.branch, { dropBranch: true })
+          commit({ kind:'worktree', taskId:null, seat:null, opId:null, task:cmd.task, action:'merged',
+            text:commits ? '已把 ' + tree.branch + ' 合并进主文件夹当前的分支，并删掉了这个 worktree 和分支。' : tree.branch + ' 没有任何改动，已删掉。' })
+        } else {
+          if (cmd.action === 'keep') await commitWorktree(tree.path, 'AI Room：保留的任务改动')
+          await removeWorktree(tree.folder, tree.path, tree.branch, { dropBranch: cmd.action === 'discard' })
+          commit({ kind:'worktree', taskId:null, seat:null, opId:null, task:cmd.task, action:cmd.action === 'discard' ? 'discarded' : 'kept',
+            text:cmd.action === 'discard' ? '已丢弃 ' + tree.branch + ' 的改动（worktree 和分支都删了）。' : '已保留分支 ' + tree.branch + '（改动已提交在这个分支上），worktree 文件夹删了。' })
+        }
+        break
+      }
+      case 'preview':
+        if (typeof cmd.command !== 'string' || typeof cmd.url !== 'string') throw error('请填写预览命令和地址。',400)
+        if (cmd.command.trim() !== view.preview.command || cmd.url.trim() !== view.preview.url) {
+          commit({ kind:'preview', taskId:null, seat:null, opId:null, command:cmd.command.trim(), url:cmd.url.trim(), text:'预览：' + (cmd.command.trim() || '（没有命令）') + (cmd.url.trim() ? ' → ' + cmd.url.trim() : '') })
+        }
+        break
       case 'remember':
         if (!validNote(cmd.text)) throw error('记忆需要 1 到 ' + memoryLimit + ' 个字的一行。',400)
         remember([cmd.text.trim()], 'yan')
@@ -1431,7 +1809,17 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
     async close() {
       if (closing) return
       closing = true
+      clearInterval(clock)
+      summaryController?.abort()
       try { interrupt(); await whenIdle() } finally { db.close() }
+    },
+    // For the host: the room's own folder for files it serves, the folders it works in, and a turn's diff.
+    directory, attachments, folders: roomFolders, runSchedules,
+    async diff(ref, folder, path) {
+      const source = view.events.find(e => e.event_id === ref)
+      const set = fileSets(source?.files).find(item => item.workspace === folder)
+      if (!set || !set.changed.some(file => file.path === path)) throw error('这一轮没有改过这个文件。', 404)
+      return snapshots.diff(set.workspace, set.before, set.after, path)
     },
   }
 }

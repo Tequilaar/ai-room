@@ -42,9 +42,10 @@ const seatNotes = {
 // (can_use_tool) for anything its rules do not already allow, and the room shows that as an approval card.
 const writeTools = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash']
 export const toolsFor = level => ({ read: ['Read', 'Glob', 'Grep'], write: writeTools, ask: writeTools })[level] ?? []
+export const foldersOf = access => access?.folders?.length ? access.folders : access?.workspace ? [access.workspace] : []
 export function permissionSettings(access, pacer = null) {
-  const scope = '/' + access.workspace.replace(/\/+$/, '') + '/**'
-  const allow = ['Read(' + scope + ')', ...(access.level === 'write' ? ['Edit(' + scope + ')'] : []), ...(pacer ? [pacerTool] : [])]
+  const scopes = foldersOf(access).map(folder => '/' + folder.replace(/\/+$/, '') + '/**')
+  const allow = [...scopes.map(scope => 'Read(' + scope + ')'), ...(access.level === 'write' ? scopes.map(scope => 'Edit(' + scope + ')') : []), ...(pacer ? [pacerTool] : [])]
   const commands = access.level === 'write' || access.level === 'ask'
   return JSON.stringify({ permissions: { defaultMode: access.level === 'ask' ? 'default' : 'dontAsk', allow },
     ...(commands ? { sandbox: { enabled: true, autoAllowBashIfSandboxed: access.level === 'write', allowUnsandboxedCommands: false } } : {}),
@@ -72,7 +73,7 @@ export function turnArguments({ selection, sessionId, resume = false, access = {
     '--tools', files ? toolsFor(access.level).join(',') : '', '--strict-mcp-config',
     '--mcp-config', JSON.stringify({ mcpServers: ring ? { pacer: ring.mcp } : {} }),
     ...(ring ? ['--allowedTools', pacerTool] : []),
-    ...(files ? ['--add-dir', access.workspace, '--permission-mode', access.level === 'ask' ? 'default' : 'dontAsk', '--settings', permissionSettings(access, ring)] : []),
+    ...(files ? [...foldersOf(access).flatMap(folder => ['--add-dir', folder]), '--permission-mode', access.level === 'ask' ? 'default' : 'dontAsk', '--settings', permissionSettings(access, ring)] : []),
     // The host answers permission prompts over this same stdio channel (as the official SDK does for canUseTool).
     ...(files && access.level === 'ask' ? ['--permission-prompt-tool', 'stdio'] : []),
     '--append-system-prompt', seatNotes[files ? access.level : 'text'] + (ring ? pacerNote : ''),
@@ -175,6 +176,11 @@ export function createTurnReader({ sessionId, model, allowOverage = false, onTex
         return stop('回复里出现了这一席不允许的工具调用或未知内容')
       }
       for (const block of message.content) if (block.type === 'tool_use') activity.push(describe(block.name, block.input))
+      // How much of the context window the latest model call used: its input (with cache) and output.
+      const usage = message.usage
+      if (usage && Number.isFinite(usage.input_tokens)) {
+        route.contextUsed = usage.input_tokens + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0) + (usage.output_tokens ?? 0)
+      }
       replied = true
     } else if (frame.type === 'result') {
       if (result) return stop('收到多个终态')
@@ -192,6 +198,8 @@ export function createTurnReader({ sessionId, model, allowOverage = false, onTex
       const used = Object.entries(frame.modelUsage ?? {})
       if (!used.length || used.some(([name]) => name !== model)) return stop('用量记录里出现了手选之外的型号')
       route.provider = used.every(([, usage]) => usage?.provider === 'firstParty') ? 'firstParty' : 'other'
+      const window = used[0]?.[1]?.contextWindow
+      if (Number.isFinite(window)) route.contextWindow = window
       if (route.provider !== 'firstParty') return stop('用量记录显示走的不是 Anthropic 直连渠道')
       route.fastMode = typeof frame.fast_mode_state === 'string' ? frame.fast_mode_state : null
       if (route.fastMode !== null && route.fastMode !== 'off') return stop('本轮不是标准速度')
@@ -354,8 +362,12 @@ export async function preflight(session, { selection, access = { level: 'text' }
 }
 
 // Writes the message and reads the turn. Resolves with { ok, text | reason, route, activity }; never retries.
+// Images and PDFs Yan attached go with the message as the CLI's own image and document blocks.
+export const mediaBlocks = media => (media ?? []).map(item => item.image
+  ? { type: 'image', source: { type: 'base64', media_type: item.image.type, data: item.image.data } }
+  : { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: item.pdf.data }, title: String(item.name ?? '').slice(0, 200) })
 export function sendTurn(session, { selection, sessionId, prompt, signal, allowOverage = false, onText, onStopped,
-  access = { level: 'text' }, timeoutMs = 10 * 60 * 1000, approve, onSteerReady, pacer = null }) {
+  access = { level: 'text' }, timeoutMs = 10 * 60 * 1000, approve, onSteerReady, pacer = null, media = [] }) {
   return new Promise(resolve => {
     const files = access.level !== 'text' && access.workspace
     const ring = files && pacer
@@ -369,7 +381,7 @@ export function sendTurn(session, { selection, sessionId, prompt, signal, allowO
       if (request?.subtype !== 'can_use_tool') return null
       const summary = describe(request.tool_name, request.input)
       const path = request.input?.file_path ?? request.input?.notebook_path ?? request.input?.path ?? request.blocked_path
-      const outside = path !== undefined && path !== null && !insideFolder(path, access.workspace)
+      const outside = path !== undefined && path !== null && !foldersOf(access).some(folder => insideFolder(path, folder))
       if (access.level !== 'ask' || outside || typeof approve !== 'function' || !tools.includes(request.tool_name)) {
         reader.note('自动拒绝：' + summary)
         return { behavior: 'deny', message: outside ? '只能在房间的工作文件夹里操作。' : '这一席没有这项权限。' }
@@ -437,7 +449,7 @@ export function sendTurn(session, { selection, sessionId, prompt, signal, allowO
     })
     if (signal?.aborted) return cancel()
     signal?.addEventListener('abort', cancel, { once: true })
-    session.write({ type: 'user', session_id: sessionId, parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'text', text: prompt }] } })
+    session.write({ type: 'user', session_id: sessionId, parent_tool_use_id: null, message: { role: 'user', content: [...mediaBlocks(media), { type: 'text', text: prompt }] } })
   })
 }
 

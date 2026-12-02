@@ -86,14 +86,17 @@ export function quotaFrom(usageReport, creditsReport, model) {
 export const launchArguments = ({ selection, useCredits = false, conversationId, access = { level: 'text' } }) => ['--input-format', 'stream-json', '--output-format', 'stream-json',
   '--model', selection.model, '--effort', selection.effort, '--sandbox', '--disable-slash-commands',
   ...(conversationId ? ['--conversation', conversationId] : []),
-  ...(access.level !== 'text' && access.workspace ? ['--add-dir', access.workspace, ...(['write', 'ask'].includes(access.level) ? ['--mode', 'accept-edits'] : [])] : []),
+  ...(access.level !== 'text' && access.workspace ? [...(access.folders?.length ? access.folders : [access.workspace]).flatMap(folder => ['--add-dir', folder]),
+    ...(['write', 'ask'].includes(access.level) ? ['--mode', 'accept-edits'] : [])] : []),
   '--settings', JSON.stringify({ useG1Credits: useCredits === true,
     // At the ask level agy's own check would refuse every command; the PreToolUse hook (Yan's approval) is the gate.
     permissions: { allow: access.level === 'ask' && access.workspace ? [...pacerAllow, 'command(*)'] : pacerAllow } })]
 // Headless agy denies, before running it, any tool that needs a permission not allowed here; the private
 // home has no allow-rules of its own. Only Pacer's progress report is allowed.
 const pacerAllow = Object.freeze(['mcp(codex-pacer_pacer_progress/report_progress)'])
-export const userMessage = text => JSON.stringify({ event: 'user', message: { role: 'user', content: [{ type: 'text', text }] } }) + '\n'
+// Images Yan attached go in the same message as base64 image blocks, before the text.
+export const userMessage = (text, images = []) => JSON.stringify({ event: 'user', message: { role: 'user', content: [
+  ...images.map(image => ({ type: 'image', source: { type: 'base64', media_type: image.type, data: image.data } })), { type: 'text', text }] } }) + '\n'
 
 const blocked = (code, reason, facts = {}) => ({ provider: 'neon', state: 'blocked', code, reason, facts })
 // system_message is the zero-length note agy inserts after the user's message when it continues a conversation.
@@ -219,7 +222,8 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
     const report = await inspect({ selection })
     if (report.state !== 'ready') return report
     const credits = allowCredits === true
-    const files = access.level !== 'text' && access.workspace ? { level: access.level, workspace: access.workspace } : { level: 'text' }
+    const files = access.level !== 'text' && access.workspace
+      ? { level: access.level, workspace: access.workspace, folders: access.folders?.length ? [...access.folders] : [access.workspace] } : { level: 'text' }
     let link, home, hooks = null, reading = { quota: null }
     const stopAll = () => { link?.close(); hooks?.close() }
     // Starts agy and waits for its start-up report. Nothing has been written to it at this point.
@@ -284,11 +288,15 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
     return {
       provider: 'neon', taskId, opId, model: selection.model, effort: selection.effort, nativeSessionId: conversationId,
       selectionEvidence: { model: 'session', effort: 'session' }, resumed: facts.resumed,
-      execute: ({ text, handoffs, context, onText, onStopped, mentions, askedBy, roles, memory, review, persona, names, approve, onSteerReady, signal }) => {
+      execute: ({ text, handoffs, context, onText, onStopped, mentions, askedBy, roles, memory, review, persona, names, approve, onSteerReady, signal,
+        attachments = [], plan = false, revised }) => {
         const reply = { taskId, opId, nativeSessionId: conversationId }
         if (used) return { ...reply, stopped: '同一许可不能发送两次' }
         used = true
-        return runTurn({ link, conversationId, prompt: compose({ seat: 'neon', scope, text, handoffs, context, fresh: !facts.resumed, access: files, mentions, askedBy, roles, memory, review, persona, names }), signal, facts, onText, files,
+        const images = attachments.filter(item => item.image).map(item => item.image)
+        const listed = attachments.map(item => item.image ? { ...item, sent: true, image: true } : item.pdf ? { ...item, pdf: undefined } : item)
+        return runTurn({ link, conversationId, prompt: compose({ seat: 'neon', scope, text, handoffs, context, fresh: !facts.resumed, access: files, mentions, askedBy, roles, memory, review, persona, names,
+          attachments: listed, plan, revised }), images, signal, facts, onText, files,
           approve, onSteerReady, onStopped, ...extra }).then(turn => turn.ok
           ? { ...reply, model: selection.model, effort: selection.effort, text: turn.text, route: turn.route, activity: turn.activity,
             selectionEvidence: { model: 'session', effort: 'session' }, ...(turn.steerMissed?.length ? { steerMissed: turn.steerMissed } : {}) }
@@ -297,8 +305,9 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
     }
   }
 
-  function runTurn({ link, conversationId, prompt, signal, facts, onText, files = { level: 'text' }, approve, onSteerReady, onStopped,
+  function runTurn({ link, conversationId, prompt, images = [], signal, facts, onText, files = { level: 'text' }, approve, onSteerReady, onStopped,
     gate, home, reading, model }) {
+    const withinRoom = path => (files.folders?.length ? files.folders : files.workspace ? [files.workspace] : []).some(folder => within(path, folder))
     return new Promise(resolve => {
       let settled = false, liveStep = null, liveText = '', timer
       const activity = []
@@ -325,8 +334,8 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
         }
         if (files.level === 'text') return deny(name, '这一席只回文字')
         const paths = toolPaths({ parameters: args }) ?? []
-        const inside = Boolean(files.workspace) && paths.every(path => within(path, files.workspace)) &&
-          (name !== 'run_command' || !args.Cwd || within(String(args.Cwd), files.workspace))
+        const inside = Boolean(files.workspace) && paths.every(path => withinRoom(path)) &&
+          (name !== 'run_command' || !args.Cwd || withinRoom(String(args.Cwd)))
         if (!inside || (paths.length === 0 && name !== 'run_command')) return deny(name, '只能在工作文件夹里操作')
         if (readTools.includes(name)) return { decision: 'allow' }
         if (writeTools.includes(name) && files.level === 'write') return { decision: 'allow' }
@@ -370,6 +379,8 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
           route.tokensOutput = count(usage.output_tokens)
           route.tokensThinking = count(usage.thinking_tokens)
           route.tokensCacheRead = count(usage.cache_read_tokens)
+          // The conversation's size as agy counted it for this reply (its context window is not reported).
+          if (count(usage.input_tokens) !== null) route.contextUsed = usage.input_tokens + (count(usage.cache_read_tokens) ?? 0) + (count(usage.output_tokens) ?? 0)
           route.tokensText = ('输入 ' + (usage.input_tokens ?? '?') + ' · 输出 ' + (usage.output_tokens ?? '?') + ' · 思考 ' + (usage.thinking_tokens ?? 0) +
             ' · 缓存 ' + (usage.cache_read_tokens ?? 0)).slice(0, 80)
         }
@@ -424,7 +435,7 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
           }
           if (body.step_type === 'tool' && tools.includes(body.tool_name) && !refused.get(body.tool_name)) {
             const paths = toolPaths(body.tool_info)
-            if (!paths || paths.some(path => !within(path, files.workspace))) return finish('基米氖试图访问工作文件夹以外的位置（' + body.tool_name + '）')
+            if (!paths || paths.some(path => !withinRoom(path))) return finish('基米氖试图访问工作文件夹以外的位置（' + body.tool_name + '）')
             const what = body.tool_name === 'run_command' ? '运行 ' + String(toolInfo(body.tool_info)?.parameters?.CommandLine ?? '') : verbFor(body.tool_name) + ' ' + paths.join('、')
             // At the ask level an edit or command that ran must have been approved in this turn.
             if (files.level === 'ask' && body.state === 'DONE' && (writeTools.includes(body.tool_name) || body.tool_name === 'run_command')) {
@@ -464,7 +475,7 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
       if (signal?.aborted) return cancel()
       signal?.addEventListener('abort', cancel, { once: true })
       if (link.closed) return finish('官方 agy 进程中断，远端结果未知')
-      link.write(userMessage(prompt))
+      link.write(userMessage(prompt, images))
     })
   }
   // The models this Google login offers, as listed by `agy models`. Only IDs that carry their reasoning

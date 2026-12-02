@@ -34,7 +34,8 @@ export function createClaudeSeat({ binary = defaultBinary(), spawnFn, cwd = seat
     const login = await readLogin({ binary, spawnFn, signal })
     if (!login) return blocked('claude_login_unreadable', '官方 CLI 没有返回登录状态，未发送。')
     if (!subscriptionLogin(login)) return blocked('claude_not_subscription_login', '官方 CLI 当前不是订阅登录，未发送。', login)
-    const files = access.level !== 'text' && access.workspace ? { level: access.level, workspace: access.workspace } : { level: 'text' }
+    const files = access.level !== 'text' && access.workspace
+      ? { level: access.level, workspace: access.workspace, folders: access.folders?.length ? [...access.folders] : [access.workspace] } : { level: 'text' }
     await mkdir(cwd, { recursive: true, mode: 0o700 })
     const start = async resume => {
       const sessionId = resume ?? randomUUID()
@@ -62,13 +63,18 @@ export function createClaudeSeat({ binary = defaultBinary(), spawnFn, cwd = seat
         return {
           provider: 'claude', taskId, opId, model: chosen.model, effort: chosen.effort,
           nativeSessionId: sessionId, selectionEvidence: { model: 'request', effort: 'session' }, resumed,
-          async execute({ text, handoffs, context, onText, onStopped, mentions, askedBy, roles, memory, review, persona, names, approve, onSteerReady, signal: turnSignal }) {
+          async execute({ text, handoffs, context, onText, onStopped, mentions, askedBy, roles, memory, review, persona, names, approve, onSteerReady, signal: turnSignal,
+            attachments = [], plan = false, revised }) {
             const reply = { taskId, opId, nativeSessionId: sessionId }
             if (used) return { ...reply, stopped: '同一许可不能发送两次' }
             used = true
+            // Images and PDFs go as the CLI's own blocks; the rest is described in the text.
+            const media = attachments.filter(item => item.image || item.pdf)
+            const listed = attachments.map(item => item.image || item.pdf ? { ...item, sent: true, image: Boolean(item.image), pdf: undefined } : item)
             const turn = await sendTurn(session, { selection: chosen, sessionId, signal: turnSignal, onText, onStopped,
-              prompt: compose({ seat: 'claude', scope, text, handoffs, context, fresh: !resumed, access: files, mentions, askedBy, roles, memory, review, persona, names }),
-              allowOverage: allowCredits === true, access: files, approve, onSteerReady, pacer })
+              prompt: compose({ seat: 'claude', scope, text, handoffs, context, fresh: !resumed, access: files, mentions, askedBy, roles, memory, review, persona, names,
+                attachments: listed, plan, revised }),
+              allowOverage: allowCredits === true, access: files, approve, onSteerReady, pacer, media })
             if (!turn.ok) return { ...reply, stopped: turn.reason, route: turn.route, activity: turn.activity }
             // The model comes from the reply; the effort was read from the CLI's applied settings before sending.
             return { ...reply, model: chosen.model, effort: facts.effort, text: turn.text, activity: turn.activity,

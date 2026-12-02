@@ -13,9 +13,11 @@ const nameOf = id => id === 'yan' ? 'Yan' : given?.[id] ?? seats[id]?.name ?? id
 const label = line => nameOf(line.author) + (line.to ? ' → ' + (line.to === 'relay' ? '三席接力' : '@' + nameOf(line.to)) : '')
 
 function unread(context, fresh) {
-  if (!context?.lines?.length) return null
+  const summary = context?.summary?.text ? '房间摘要（由房间的记录员整理，覆盖到第 ' + context.summary.upTo + ' 条记录；更早的事都在这里面）：\n' + context.summary.text : null
+  if (!context?.lines?.length) return summary
   return [
-    (fresh ? '以下是房间里最近的记录' : '以下是房间里在你上次发言之后的记录') + '（按时间顺序），供你了解上下文，不需要逐条回应：',
+    ...(summary ? [summary] : []),
+    (summary ? '以下是摘要之后的记录' : fresh ? '以下是房间里最近的记录' : '以下是房间里在你上次发言之后的记录') + '（按时间顺序），供你了解上下文，不需要逐条回应：',
     ...(context.omitted > 0 ? ['（更早的 ' + context.omitted + ' 条已省略）'] : []),
     context.lines.map(line => '[' + label(line) + ']: ' + line.text).join('\n'),
   ].join('\n\n')
@@ -24,10 +26,13 @@ function unread(context, fresh) {
 // What a seat is told about its file access and about handing work to another seat.
 export function accessNote(access) {
   if (!access || access.level === 'text' || !access.workspace) return null
-  if (access.level === 'ask') return '你可以读取工作文件夹 ' + access.workspace + ' 里的文件，也可以修改文件和运行命令，但每次改文件或运行命令前，房间会先请 Yan 批准；被拒绝时换个做法或说明原因。不要读取或改动这个文件夹以外的任何文件，不要访问网络。'
+  const folders = access.folders?.length ? access.folders : [access.workspace]
+  const where = folders.length === 1 ? '工作文件夹 ' + folders[0]
+    : '这几个工作文件夹（第一个是主文件夹）：' + folders.join('、')
+  if (access.level === 'ask') return '你可以读取' + where + ' 里的文件，也可以修改文件和运行命令，但每次改文件或运行命令前，房间会先请 Yan 批准；被拒绝时换个做法或说明原因。不要读取或改动这些文件夹以外的任何文件，不要访问网络。'
   return access.level === 'read'
-    ? '你可以读取工作文件夹 ' + access.workspace + ' 里的文件（只读），不要读取这个文件夹以外的文件，也不要修改任何文件。'
-    : '你可以读取和修改工作文件夹 ' + access.workspace + ' 里的文件。不要读取或改动这个文件夹以外的任何文件，不要访问网络。完成后简要说明你改了哪些文件。'
+    ? '你可以读取' + where + ' 里的文件（只读），不要读取这些文件夹以外的文件，也不要修改任何文件。'
+    : '你可以读取和修改' + where + ' 里的文件。不要读取或改动这些文件夹以外的任何文件，不要访问网络。完成后简要说明你改了哪些文件。'
 }
 export const mentionNote = '如果需要别的席位接手，可以在单独一行的开头写 @基米氖、@Claude 或 @Codex，后面写清楚请对方做什么，房间会把这一行转给对方。不需要时不要点名，也不要点名自己。'
 
@@ -39,6 +44,21 @@ export function memorySection(memory) {
     memory.notes.map(item => '- ' + item.note + '（' + nameOf(item.by) + '）').join('\n')
 }
 
+// Files Yan attached: text files are given here in full (up to a limit); images and PDFs the seat's client
+// takes natively are marked as sent with the message; anything else is named with where it is.
+export function attachmentSection(attachments) {
+  if (!attachments?.length) return null
+  const parts = attachments.map(item => {
+    if (item.missing) return '- ' + item.name + '（文件已不在了）'
+    if (item.sent) return '- ' + item.name + '（' + (item.image ? '图片' : 'PDF') + '，已随这条消息一起发给你）'
+    if (typeof item.text === 'string') return '【附件：' + (item.ref ?? item.name) + '】\n```\n' + item.text + '\n```' + (item.truncated ? '\n（文件较长，只附了开头部分）' : '')
+    return '- ' + item.name + '（' + (item.image ? '图片' : '文件') + '，你这里看不到内容；保存在 ' + item.path + '）'
+  })
+  return 'Yan 附上了这些文件：\n' + parts.join('\n')
+}
+export const planInstruction = 'Yan 要先看计划：这一轮只写计划，不要动手改文件或运行命令。写清楚要做哪些步骤、会改哪些文件、有什么风险或需要 Yan 决定的地方。Yan 批准后才会让你执行。'
+export const revisedNote = original => '（这是 Yan 改写后的版本，以它为准；之前对旧版本的回复作废。旧版本是：' + original + '）'
+
 export const chatInstruction = '这是群聊，其他席位也在同时回答，你看不到他们的回答。像群聊一样自然、简短地回应，不要套用任务或报告的格式，也不要替别人回答。' +
   'Yan 打招呼或问大家时，你也回应一句；只有确实没什么可说时，才只回复 PASS（四个大写字母）。'
 
@@ -48,7 +68,11 @@ export const passInstruction = '你没有被单独点名。只在你能补充新
 export function compose(input) {
   given = input?.names && typeof input.names === 'object' ? input.names : null
   try {
-    const body = composeBody(input)
+    const extra = [input?.revised?.text ? revisedNote(input.revised.text) : null].filter(Boolean)
+    const files = attachmentSection(input?.attachments)
+    const plan = input?.plan ? planInstruction : null
+    let body = composeBody({ ...input, text: [input?.text ?? '', ...extra].join('\n\n') })
+    body = [body, files, plan].filter(Boolean).join('\n\n')
     // A persona Yan set for this seat in the current scene; a new session hears it first.
     const persona = typeof input?.persona === 'string' ? input.persona.trim() : ''
     return persona && input.fresh !== false ? '你在这个房间里的人设：\n' + persona + '\n\n' + body : body

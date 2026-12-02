@@ -73,6 +73,8 @@ export function activityFrom(state, { now = new Date(), stateDirectory = null, h
         // What the reply cost, as the seat reported it (Neon: agy's token counts and the plan windows used, in
         // percentage points). Numbers for programs; the *Text fields are the same as one sentence for people.
         ...usageOf(receipt?.route),
+        // How full the seat's session was after this reply (tokens), and the model's window when the client reports it.
+        contextUsed: number(receipt?.route?.contextUsed), contextWindow: number(receipt?.route?.contextWindow),
       } : null,
       quota: state.quotas?.[seat]?.quota ?? null,
       quotaAt: state.quotas?.[seat]?.at ?? null,
@@ -83,6 +85,13 @@ export function activityFrom(state, { now = new Date(), stateDirectory = null, h
     room: { id: state.roomId ?? null, name: here?.name ?? null },
     task: state.task ? { id: state.task.id, state: state.task.state, scope: state.task.scope ?? 'relay', seat: state.task.seat ?? null } : null,
     routing: state.routing ? { seat: state.routing.seat, model: state.router?.model ?? null, effort: state.router?.effort ?? null } : null,
+    // For a notification when something ends: the last task that finished, stopped or was cancelled.
+    finished: (() => {
+      const end = state.events.findLast(event => ['complete', 'abort', 'interrupted'].includes(event.kind) && event.taskId)
+      return end ? { taskId: end.taskId, state: { complete: 'completed', abort: 'aborted', interrupted: 'interrupted' }[end.kind], at: end.at ?? null } : null
+    })(),
+    // What is waiting for Yan: approvals, a plan to approve, task worktrees to merge or drop.
+    waiting: { approvals: state.approvals?.length ?? 0, plan: Boolean(state.pendingPlan), worktrees: state.pendingWorktrees?.length ?? 0 },
     seats: report,
   }
 }
