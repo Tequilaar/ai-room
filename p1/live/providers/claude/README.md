@@ -14,6 +14,8 @@
 
 **先问我的一档**（`ask`）：同样的工具，但 `--permission-mode default` 加 `--permission-prompt-tool stdio`。CLI 规则没放行的步骤会发 `can_use_tool` 控制请求，房间转成批准卡片，等 Yan 允许或拒绝；路径在工作文件夹以外的直接拒绝；等待期间不算回复超时。不加 `--permission-prompt-tool stdio` 时 CLI 会自己拒绝（真实记录 #257）。
 
+**Pacer**：有文件权限、且这台 Mac 上有 Pacer 的文件时，以 `pacer` 的名字加载 `~/.claude/pacer/plugin/pacer/progress_mcp.py`，`--settings` 里只带 Pacer 的 `PreToolUse` 钩子（匹配 `mcp__pacer__report_progress`），`--allowedTools` 放行这一个工具，并在说明里请它做多步任务时报告进度。`--safe-mode` 会关掉所有 MCP 和钩子（离线验证过），所以这时不加它；`--setting-sources ''` 仍然挡住用户和项目设置。只回文字时照旧 `--safe-mode`。
+
 **中途补充**：发 `interrupt`，收到这一轮的终态后在同一个进程、同一个会话里写入补充的话，读下一次终态作为回复。
 
 档位在发送前从生效设置读到，账本里记为“会话”来源；回复本身不带档位。超额用量只能在 Claude 账号里开关。

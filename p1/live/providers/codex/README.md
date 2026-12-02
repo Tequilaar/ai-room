@@ -15,6 +15,8 @@
 
 **先问我的一档**（`ask`）：`workspace-write` 沙箱加审批策略 `untrusted`。`item/commandExecution/requestApproval` 和 `item/fileChange/requestApproval` 由房间转成批准卡片；工作目录或改动路径在文件夹以外、要联网的请求直接回 `decline`。其他档位收到任何审批请求都照旧停下这一轮。真实验证 #235–#246。
 
+**固定项目**：每个会话的工作目录都是 `~/Library/Application Support/AI Room/AI Room 席位`（不在任何 git 仓库里），所以在 Codex 应用里都归在“AI Room 席位”这一个项目下，不和你自己的项目混在一起。房间的工作文件夹作为可写目录（`writableRoots`），并写进这一席的说明；命令在固定文件夹或工作文件夹里运行都可以，改动只能在工作文件夹里。
+
 **只回文字**也用审批策略 `untrusted`：命令或改文件都要先请求，这一席自己回 `decline`，什么都不执行，回复照常采用；真执行了的话这一条作废（#311–315）。
 
 **中途补充**用 `turn/steer`（带 `expectedTurnId`），补充的话加进正在进行的这一轮（#248–#253）。

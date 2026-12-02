@@ -20,7 +20,7 @@ AI Room 是本机应用（`p1/live/`，Node 24），每席直接调用官方客�
 |---|---|---|
 | Codex | ✅ `pacer_progress` MCP（来自 `~/.codex/config.toml`，`CodexPacerIsland --codex-progress-mcp ~/.codex`，环境变量 `PACER_CODEX_PROGRESS_OWNER`） | AI Room 用 `-c mcp_servers.<名>.enabled=false` 逐个关掉其他 MCP，只留它；发送前用 `mcpServerStatus/list` 核实 |
 | 基米氖 | ✅ `codex-pacer` 插件（`CodexPacerIsland --task-progress-mcp --pacer-progress-flag ~/.gemini/config/pacer-progress/enabled`，绝对路径） | 插件链接进私有 HOME；会话设置里放行 `mcp(codex-pacer_pacer_progress/report_progress)` 这一个调用 |
-| Claude | ❌ 没有 | `--strict-mcp-config` 不加载任何 MCP；这一席默认只回文字，不开工具 |
+| Claude | ✅ 有文件权限时（可读、可读写、先问我） | Pacer 的进度服务以 `pacer` 的名字加进 `--mcp-config`（`python3 -S ~/.claude/pacer/plugin/pacer/progress_mcp.py --home ~/.claude`），`--settings` 里只带 Pacer 的 `PreToolUse` 钩子（匹配 `mcp__pacer__report_progress`），并放行这一个工具；这时不加 `--safe-mode`（它会关掉所有 MCP 和钩子，已离线验证），`--setting-sources ''` 仍挡住用户和项目设置。只回文字时不加载，因为一段回复用不上进度环 |
 
 ## 3. 读写失败的记录
 
@@ -63,12 +63,24 @@ AI Room 是本机应用（`p1/live/`，Node 24），每席直接调用官方客�
     "opId": "…", "taskId": "task-…", "startedAt": "…", "finishedAt": null,
     "model": "gpt-6.2-astra", "effort": "high",
     "sessionId": "01a2342d-…",
-    "runFile": "/Users/<你>/.codex/sessions/2026/12/02/rollout-…-01a2342d-….jsonl"
+    "runFile": "/Users/<你>/.codex/sessions/2026/12/02/rollout-…-01a2342d-….jsonl",
+    "tokens": null, "tokensText": null, "quotaUsed": null, "quotaUsedText": null
    },
    "quota": "5 小时窗口已用 12% · 本周已用 30%", "quotaAt": "…"
   },
   "claude": { "client": "claude-code-cli", "…": "同上" },
-  "neon": { "client": "antigravity-agy", "…": "同上" }
+  "neon": {
+   "client": "antigravity-agy", "model": "gemini-4-neon-high", "effort": "high", "state": "done", "access": "text",
+   "lastRun": {
+    "opId": "…", "taskId": "…", "startedAt": "…", "finishedAt": "…", "model": "gemini-4-neon-high", "effort": "high",
+    "sessionId": "…", "runFile": "/Users/<你>/…/state/seats/neon/home/.gemini/antigravity-cli/conversations/….db",
+    "tokens": { "input": 16401, "output": 2184, "thinking": 1607, "cacheRead": 64510 },
+    "tokensText": "输入 16401 · 输出 2184 · 思考 1607 · 缓存 64510",
+    "quotaUsed": { "fiveHour": 1, "weekly": 0 },
+    "quotaUsedText": "这一条用了 5 小时窗口 1%、每周 0%"
+   },
+   "quota": "5 小时窗口剩余 93%，每周剩余 95%，AI Credits 0", "quotaAt": "…"
+  }
  }
 }
 ```
@@ -78,6 +90,7 @@ AI Room 是本机应用（`p1/live/`，Node 24），每席直接调用官方客�
 - `model` / `effort`：房间里这一席当前选定的型号和档位。`lastRun.model` / `effort`：最近一次运行回执里记录的型号和档位（三席都核对过应答型号，不符的回复不会采用）。
 - `state`：`idle` 还没跑过；`replying` 正在回复；`done` 最近一次已收到回执；`blocked` 发送前被拦下（额度、登录、型号不符等）；`interrupted` 中断待核对；`skipped` 讨论轮里没参与。
 - `routing`：自动分派进行中时，判断用的席位、型号、档位（默认 Claude Haiku 5.5，low）。分派这一步不单独记派发，所以不会出现在 `lastRun`。
+- `tokens`：这一条回复的 token 数，`{ input, output, thinking, cacheRead }`，都是数字（目前只有基米氖报告，其余席为 `null`）。`quotaUsed`：这一条用掉的订阅额度百分点，`{ fiveHour, weekly }`（发送前后各读一次额度相减，按 1% 取整，很短的回复可能是 0）。`tokensText`、`quotaUsedText` 是同样内容的一句话，给人看。
 - `runFile`：官方客户端自己写的这次会话记录的绝对路径。Claude 和 Codex 的已用真实记录核对过存在；Codex 按日期目录查找，找不到时为 `null`。
 
 ## 4.1 Pacer Plus 回复后的更正（2026-12-02）
@@ -87,10 +100,10 @@ Pacer Plus 那边核对后指出：
 - **B 比原来写的大**：Pacer Plus 只经由自己的本机服务读桌面版的 `~/.gemini/antigravity`，完全没有读 `antigravity-cli` 的代码（全局的那份也不读）。所以 B 是新写一个读取器，不是加一个目录；`conversations/<id>.db` 的格式还没看。
 - **私有目录里有一个登录令牌文件**（agy 自己写的）。任何读取器都不能碰它；AI Room 也从不读它。
 - **D 目前不支持**：Pacer 的进度服务只认 `PACER_CODEX_PROGRESS_OWNER` 一个环境变量。
-- **E 缺启动参数**：现在查到了，Claude Code 里的 Pacer 进度服务是 `python -S ~/.claude/pacer/plugin/pacer/progress_mcp.py --home ~/.claude`（插件登记的安装目录在磁盘上不存在，实际脚本在 `~/.claude/pacer/plugin/pacer/`）。
+- **E**：已经接上（见第 2 节 Claude 一行）。原来缺的启动参数是：Claude Code 里的 Pacer 进度服务是 `python -S ~/.claude/pacer/plugin/pacer/progress_mcp.py --home ~/.claude`（插件登记的安装目录在磁盘上不存在，实际脚本在 `~/.claude/pacer/plugin/pacer/`）。
 - Pacer Plus 建议先做 A 和 C，不动 AI Room，也不碰私有目录。
 
-AI Room 这边因此做了一件事：**活动文件里每席的 `lastRun` 多了 `tokens` 和 `quotaUsed`**。基米氖的回执现在带上 agy 报告的本条 token 数（输入、输出、思考、缓存）和发送前后两次读额度算出的“这一条用了 5 小时窗口 x%、每周 y%”。这样 Pacer Plus 做 A 时就能拿到基米氖每条回复的用量，B 可以缓一缓甚至不做。
+AI Room 这边因此做了：**活动文件里每席的 `lastRun` 多了 `tokens` 和 `quotaUsed`**（按 Pacer Plus 的要求是数字，句子放在 `tokensText`、`quotaUsedText`）。基米氖的回执现在带上 agy 报告的本条 token 数（输入、输出、思考、缓存）和发送前后两次读额度算出的“这一条用了 5 小时窗口 x%、每周 y%”。这样 Pacer Plus 做 A 时就能拿到基米氖每条回复的用量，B 可以缓一缓甚至不做。
 
 ## 5. 建议 Pacer Plus 这边做的（按推荐顺序）
 
@@ -102,7 +115,7 @@ C. **识别 Codex 和 Claude 的 AI Room 会话**：Codex rollout 里的工作�
 
 D. **给进度上报带上来源**（需要两边都改）：Pacer 的 MCP 进程读取环境变量 `AIROOM_SEAT`、`AIROOM_ROOM`、`AIROOM_OP`。AI Room 这边 Codex 席可以用 `-c mcp_servers.pacer_progress.env.AIROOM_SEAT="codex"` 传入；基米氖席可以把私有 HOME 里的插件从链接改成带环境变量的副本。Pacer 这边先支持，AI Room 再接。
 
-E. **Claude 席的进度环**（可选）：AI Room 可以给 Claude 席单独放行 Pacer 的 MCP（`--mcp-config` 只写这一个服务器，`--allowedTools` 只放行 `report_progress`）。启动参数照 Claude Code 现在用的：`python -S ~/.claude/pacer/plugin/pacer/progress_mcp.py --home ~/.claude`（见 4.1）。代价是只回文字的席位也要多一次工具调用；需要 Pacer Plus 确认这个脚本能被 Claude 席单独启动。
+E. **Claude 席的进度环**：已接上（第 2 节）。还没在真实回复里看过进度环是否亮起，请 Pacer Plus 那边确认。
 
 不建议：直接读 `room.sqlite`（被独占锁住，而且是 AI Room 的内部格式）；让 AI Room 放弃私有 HOME（会把全局插件和其他 MCP 一起放进来）。
 
