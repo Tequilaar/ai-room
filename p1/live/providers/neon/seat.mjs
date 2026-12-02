@@ -364,8 +364,13 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
         signal?.removeEventListener('abort', cancel)
         if (gate) { gate.tool = async () => ({ decision: 'deny', reason: '这一轮已经结束。' }); gate.invocation = async () => ({}) }
         // What this reply cost: agy's token counts, and the plan windows read again after the reply (no model call).
+        const count = value => Number.isFinite(value) && value >= 0 ? value : null
         if (!reason && usage && typeof usage === 'object') {
-          route.tokens = ('输入 ' + (usage.input_tokens ?? '?') + ' · 输出 ' + (usage.output_tokens ?? '?') + ' · 思考 ' + (usage.thinking_tokens ?? 0) +
+          route.tokensInput = count(usage.input_tokens)
+          route.tokensOutput = count(usage.output_tokens)
+          route.tokensThinking = count(usage.thinking_tokens)
+          route.tokensCacheRead = count(usage.cache_read_tokens)
+          route.tokensText = ('输入 ' + (usage.input_tokens ?? '?') + ' · 输出 ' + (usage.output_tokens ?? '?') + ' · 思考 ' + (usage.thinking_tokens ?? 0) +
             ' · 缓存 ' + (usage.cache_read_tokens ?? 0)).slice(0, 80)
         }
         if (!reason && home && reading) {
@@ -373,7 +378,11 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
             const after = await readQuota(home, model)
             const spent = ['fiveHour', 'weekly'].map(key => Number.isFinite(reading[key]) && Number.isFinite(after[key]) ? reading[key] - after[key] : null)
             if (after.quota) route.quota = after.quota
-            if (spent.some(value => value !== null)) route.quotaUsed = ('这一条用了 5 小时窗口 ' + (spent[0] ?? '?') + '%、每周 ' + (spent[1] ?? '?') + '%').slice(0, 80)
+            if (spent.some(value => value !== null)) {
+              route.quotaUsedFiveHour = spent[0]
+              route.quotaUsedWeekly = spent[1]
+              route.quotaUsedText = ('这一条用了 5 小时窗口 ' + (spent[0] ?? '?') + '%、每周 ' + (spent[1] ?? '?') + '%').slice(0, 80)
+            }
           } catch {}
         }
         const missed = steers.splice(0)

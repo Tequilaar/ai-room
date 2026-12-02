@@ -87,7 +87,7 @@ function fakeServer(changes = {}) {
 async function seatWith(t, server, options = {}) {
   const cwd = await mkdtemp(join(tmpdir(), 'airoom-codex-seat-'))
   t.after(() => rm(cwd, { force: true, recursive: true }))
-  return createCodexSeat({ binary: process.execPath, spawnFn: server.spawnFn, cwd, rpcTimeoutMs: 500, offline: () => false, ...options })
+  return createCodexSeat({ binary: process.execPath, spawnFn: server.spawnFn, cwd, project: join(cwd, 'AI Room 席位'), rpcTimeoutMs: 500, offline: () => false, ...options })
 }
 async function turn(t, changes, signal) {
   const server = fakeServer(changes)
@@ -368,4 +368,19 @@ test('a text-only seat declines every command or file change before it runs, and
   assert.deepEqual(result.activity, ['已拒绝（只回文字）：修改 /tmp/x.txt'])
   const ran = await turn(t, { items: [{ type: 'commandExecution', id: 'c-1', status: 'completed', command: 'ls' }] })
   assert.match(ran.result.stopped, /只回文字的席位执行了工具/)
+})
+
+test('every thread starts in the one fixed project folder; the room folder is the writable root and named in the instructions', async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'airoom-codex-project-'))
+  t.after(() => rm(folder, { recursive: true, force: true }))
+  const server = fakeServer()
+  const seat = await seatWith(t, server)
+  const report = await seat.probe({ selection, access: { level: 'ask', workspace: folder } })
+  const permit = await report.authorize({ taskId: 'T', opId: 'T/codex', selection })
+  const project = server.log.threadStart.cwd
+  assert.match(project, /AI Room 席位$/)
+  assert.match(server.log.threadStart.developerInstructions, new RegExp('房间的工作文件夹是 ' + folder.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  await permit.execute({ text: '看看', handoffs: [], approve: async () => true })
+  await report.dispose()
+  assert.deepEqual(server.log.turnInput.sandboxPolicy.writableRoots, [folder])
 })

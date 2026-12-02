@@ -824,8 +824,17 @@ byId('recipient').addEventListener('change', () => {
   const saved = store.get('ai-room:recipient')
   if (saved && byId('recipient').querySelector('option[value="' + saved + '"]')) byId('recipient').value = saved
 }
+// Enter sends; Option+Enter (or Shift+Enter) starts a new line; Shift+Cmd+Enter only posts to the room.
+// While an input method is composing (Chinese input), Enter belongs to it and sends nothing.
 byId('task-text').addEventListener('keydown', event => {
-  if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey) || event.isComposing) return
+  if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return
+  const draft = event.target
+  if (event.altKey || (event.shiftKey && !(event.metaKey || event.ctrlKey))) {
+    event.preventDefault()
+    draft.setRangeText('\n', draft.selectionStart, draft.selectionEnd, 'end')
+    draft.dispatchEvent(new Event('input', { bubbles: true }))
+    return
+  }
   event.preventDefault()
   postText(event.shiftKey ? 'note' : 'start')
 })

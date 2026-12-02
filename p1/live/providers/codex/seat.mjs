@@ -13,6 +13,10 @@ import { compose } from '../prompt.mjs'
 
 export const defaultBinary = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'
 const seatDirectory = fileURLToPath(new URL('../../state/seats/codex/', import.meta.url))
+// Every thread of this seat starts in one fixed folder outside any repository, so the Codex app lists them
+// together under one project ("AI Room 席位") instead of mixing them with your own work. The room's working
+// folder is added as the writable root; the fixed folder itself stays empty.
+export const codexProject = join(userInfo().homedir, 'Library', 'Application Support', 'AI Room', 'AI Room 席位')
 const seatNotes = {
   text: '你在 AI Room 群聊里担任 Codex 席位。只用文字回复，不要运行命令、读写文件或调用任何工具。',
   read: '你在 AI Room 群聊里担任 Codex 席位。你只能在当前工作文件夹里读取文件和运行只读的查看命令，不要修改任何文件，不要访问网络。',
@@ -168,7 +172,7 @@ const routeOf = (plan, before, after, extra = {}) => ({
   ...extra,
 })
 
-export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd = seatDirectory, rpcTimeoutMs = 20000,
+export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd = seatDirectory, project = codexProject, rpcTimeoutMs = 20000,
   turnTimeoutMs = 10 * 60 * 1000, offline = () => process.env.AIROOM_OFFLINE === '1' } = {}) {
 
   async function inspect({ selection } = {}) {
@@ -238,9 +242,11 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
   async function authorize(link, plan, before, credits, files, { taskId, opId, selection, scope, resumeSessionId } = {}, stopping = {}) {
     if (offline() || !validSelection(selection) || link.closed) return null
     // The sandbox is Codex's own: read-only, or writable only inside the room's working folder.
-    const session = { model: selection.model, cwd: files.workspace ?? cwd, approvalPolicy: policyFor(files.level),
+    await mkdir(project, { recursive: true, mode: 0o700 })
+    const where = files.workspace ? '房间的工作文件夹是 ' + files.workspace + '（不是当前目录）：读写文件和运行命令都用这个绝对路径，不要在当前目录里建文件。' : ''
+    const session = { model: selection.model, cwd: project, approvalPolicy: policyFor(files.level),
       sandbox: writable(files.level) ? 'workspace-write' : 'read-only',
-      developerInstructions: seatNotes[files.level], config: { model_reasoning_effort: selection.effort } }
+      developerInstructions: seatNotes[files.level] + where, config: { model_reasoning_effort: selection.effort } }
     let start = null, resumed = false
     if (typeof resumeSessionId === 'string' && resumeSessionId) {
       // Continue the seat's previous thread when the CLI still has it and echoes the same choice; otherwise start anew.
@@ -309,7 +315,7 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
       const answerRequest = async (method, params) => {
         if (method === 'item/commandExecution/requestApproval') {
           const summary = ('运行 ' + String(params.command ?? '')).slice(0, 300)
-          if (params.networkApprovalContext || (params.cwd && !inside(params.cwd, files.workspace))) { activity.push('自动拒绝：' + summary); return { decision: 'decline' } }
+          if (params.networkApprovalContext || (params.cwd && !inside(params.cwd, files.workspace) && !inside(params.cwd, project))) { activity.push('自动拒绝：' + summary); return { decision: 'decline' } }
           return { decision: await decide(summary, 'command') }
         }
         if (method === 'item/fileChange/requestApproval') {

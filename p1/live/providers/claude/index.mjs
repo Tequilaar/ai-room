@@ -6,14 +6,15 @@ import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { access as reachable, mkdir } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
-import { defaultBinary, openSession, preflight, readCatalog, readLogin, sendTurn, subscriptionLogin, validSelection } from './send.mjs'
+import { defaultBinary, openSession, pacerSetup, preflight, readCatalog, readLogin, sendTurn, subscriptionLogin, validSelection } from './send.mjs'
 import { compose } from '../prompt.mjs'
 
 const seatDirectory = fileURLToPath(new URL('../../state/seats/claude/', import.meta.url))
 const blocked = (code, reason, facts = {}) => ({ provider: 'claude', state: 'blocked', code, reason, facts })
 const ready = facts => ({ provider: 'claude', state: 'ready', code: 'ready', reason: '官方 CLI · 本机订阅登录', facts })
 
-export function createClaudeSeat({ binary = defaultBinary(), spawnFn, cwd = seatDirectory, offline = () => process.env.AIROOM_OFFLINE === '1' } = {}) {
+export function createClaudeSeat({ binary = defaultBinary(), spawnFn, cwd = seatDirectory, offline = () => process.env.AIROOM_OFFLINE === '1',
+  pacer = pacerSetup() } = {}) {
   const sending = () => offline() ? blocked('offline', '本次运行关闭了真实发送。') : null
 
   async function inspect({ selection } = {}) {
@@ -38,7 +39,7 @@ export function createClaudeSeat({ binary = defaultBinary(), spawnFn, cwd = seat
     const start = async resume => {
       const sessionId = resume ?? randomUUID()
       let session
-      try { session = openSession({ binary, spawnFn, cwd, selection, sessionId, resume: Boolean(resume), access: files }) }
+      try { session = openSession({ binary, spawnFn, cwd, selection, sessionId, resume: Boolean(resume), access: files, pacer }) }
       catch { return { check: { ok: false, reason: '无法启动官方 Claude CLI' } } }
       signal?.addEventListener('abort', () => session.close(), { once: true })
       const check = await preflight(session, { selection, access: files, allowOverage: allowCredits === true })
@@ -67,7 +68,7 @@ export function createClaudeSeat({ binary = defaultBinary(), spawnFn, cwd = seat
             used = true
             const turn = await sendTurn(session, { selection: chosen, sessionId, signal: turnSignal, onText, onStopped,
               prompt: compose({ seat: 'claude', scope, text, handoffs, context, fresh: !resumed, access: files, mentions, askedBy, roles, memory, review }),
-              allowOverage: allowCredits === true, access: files, approve, onSteerReady })
+              allowOverage: allowCredits === true, access: files, approve, onSteerReady, pacer })
             if (!turn.ok) return { ...reply, stopped: turn.reason, route: turn.route, activity: turn.activity }
             // The model comes from the reply; the effort was read from the CLI's applied settings before sending.
             return { ...reply, model: chosen.model, effort: facts.effort, text: turn.text, activity: turn.activity,

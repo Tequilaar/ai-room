@@ -34,6 +34,17 @@ export function runFileFor(seat, sessionId, { home = homedir(), folders = seatFo
   return null
 }
 
+const number = value => typeof value === 'number' && Number.isFinite(value) ? value : null
+function usageOf(route) {
+  const tokens = route && ['tokensInput', 'tokensOutput', 'tokensThinking', 'tokensCacheRead'].some(key => number(route[key]) !== null)
+    ? { input: number(route.tokensInput), output: number(route.tokensOutput), thinking: number(route.tokensThinking), cacheRead: number(route.tokensCacheRead) } : null
+  const quotaUsed = route && [route.quotaUsedFiveHour, route.quotaUsedWeekly].some(value => number(value) !== null)
+    ? { fiveHour: number(route.quotaUsedFiveHour), weekly: number(route.quotaUsedWeekly) } : null
+  // Receipts from before the numbers were recorded carry only the sentence (in tokens / quotaUsed).
+  const text = value => typeof value === 'string' ? value : null
+  return { tokens, tokensText: text(route?.tokensText) ?? text(route?.tokens), quotaUsed, quotaUsedText: text(route?.quotaUsedText) ?? text(route?.quotaUsed) }
+}
+
 const ended = { receipt: 'done', blocked: 'blocked', interrupted: 'interrupted', skipped: 'skipped' }
 
 export function activityFrom(state, { now = new Date(), stateDirectory = null, home, folders } = {}) {
@@ -59,8 +70,9 @@ export function activityFrom(state, { now = new Date(), stateDirectory = null, h
         model: receipt?.selection?.model ?? dispatch.selection?.model ?? null,
         effort: receipt?.selection?.effort ?? dispatch.selection?.effort ?? null,
         sessionId, runFile: runFileFor(seat, sessionId, { home, folders, startedAt: dispatch.at }),
-        // What the reply cost, as the seat reported it (Neon: agy's token counts and the plan windows used).
-        tokens: receipt?.route?.tokens ?? null, quotaUsed: receipt?.route?.quotaUsed ?? null,
+        // What the reply cost, as the seat reported it (Neon: agy's token counts and the plan windows used, in
+        // percentage points). Numbers for programs; the *Text fields are the same as one sentence for people.
+        ...usageOf(receipt?.route),
       } : null,
       quota: state.quotas?.[seat]?.quota ?? null,
       quotaAt: state.quotas?.[seat]?.at ?? null,

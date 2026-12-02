@@ -3,6 +3,7 @@
 // and no MCP servers. The model and effort are stated on the command line; the reply is accepted
 // only when the CLI itself reports the same model for the same session.
 import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { userInfo } from 'node:os'
 import { isAbsolute, join, normalize } from 'node:path'
 
@@ -13,6 +14,21 @@ export const validSelection = selection => fullModelId(selection?.model) && effo
 
 export const defaultBinary = () => join(userInfo().homedir, '.local', 'bin', 'claude')
 const isolation = Object.freeze(['--safe-mode', '--setting-sources', ''])
+// Pacer's progress ring for this seat: Pacer's own MCP server (named pacer, so the tool is mcp__pacer__report_progress)
+// and only its PreToolUse hook, which is what reads the progress. --safe-mode turns every MCP server and hook off,
+// so a seat with Pacer runs without it; --setting-sources '' still keeps user and project settings out. Used only
+// when the seat works with files and Pacer's files are on this Mac.
+export const pacerTool = 'mcp__pacer__report_progress'
+export function pacerSetup(home = userInfo().homedir, exists = existsSync) {
+  const server = join(home, '.claude', 'pacer', 'plugin', 'pacer', 'progress_mcp.py')
+  const hook = join(home, '.claude', 'pacer', 'hook.py')
+  if (!exists(server) || !exists(hook)) return null
+  const python = exists('/opt/homebrew/bin/python3') ? '/opt/homebrew/bin/python3' : '/usr/bin/python3'
+  const quote = value => "'" + value.replace(/'/g, "'\\''") + "'"
+  return { mcp: { command: python, args: ['-S', server, '--home', join(home, '.claude')] },
+    hook: quote(python) + ' -S ' + quote(hook) + ' hook ' + quote(join(home, '.claude')) }
+}
+const pacerNote = '做多步任务时，可以调用 mcp__pacer__report_progress（参数 percent，0 到 100 的整数）报告大概完成了多少；只回一段文字时不用调用。'
 const seatNotes = {
   text: '你在 AI Room 群聊里担任 Claude 席位。这里没有工具，只用文字回复。',
   read: '你在 AI Room 群聊里担任 Claude 席位。你只能读取房间工作文件夹里的文件，回复用文字。',
@@ -26,12 +42,13 @@ const seatNotes = {
 // (can_use_tool) for anything its rules do not already allow, and the room shows that as an approval card.
 const writeTools = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash']
 export const toolsFor = level => ({ read: ['Read', 'Glob', 'Grep'], write: writeTools, ask: writeTools })[level] ?? []
-export function permissionSettings(access) {
+export function permissionSettings(access, pacer = null) {
   const scope = '/' + access.workspace.replace(/\/+$/, '') + '/**'
-  const allow = ['Read(' + scope + ')', ...(access.level === 'write' ? ['Edit(' + scope + ')'] : [])]
+  const allow = ['Read(' + scope + ')', ...(access.level === 'write' ? ['Edit(' + scope + ')'] : []), ...(pacer ? [pacerTool] : [])]
   const commands = access.level === 'write' || access.level === 'ask'
   return JSON.stringify({ permissions: { defaultMode: access.level === 'ask' ? 'default' : 'dontAsk', allow },
-    ...(commands ? { sandbox: { enabled: true, autoAllowBashIfSandboxed: access.level === 'write', allowUnsandboxedCommands: false } } : {}) })
+    ...(commands ? { sandbox: { enabled: true, autoAllowBashIfSandboxed: access.level === 'write', allowUnsandboxedCommands: false } } : {}),
+    ...(pacer ? { hooks: { PreToolUse: [{ matcher: pacerTool, hooks: [{ type: 'command', command: pacer.hook }] }] } } : {}) })
 }
 // True when a path given by the CLI stays inside the room's working folder.
 export function insideFolder(path, folder) {
@@ -47,14 +64,18 @@ export function cleanEnvironment() {
     PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8', DISABLE_AUTOUPDATER: '1' }
 }
 
-export function turnArguments({ selection, sessionId, resume = false, access = { level: 'text' } }) {
+export function turnArguments({ selection, sessionId, resume = false, access = { level: 'text' }, pacer = null }) {
   const files = access.level !== 'text' && access.workspace
-  return ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', '--include-partial-messages', ...isolation,
-    '--tools', files ? toolsFor(access.level).join(',') : '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
-    ...(files ? ['--add-dir', access.workspace, '--permission-mode', access.level === 'ask' ? 'default' : 'dontAsk', '--settings', permissionSettings(access)] : []),
+  const ring = files && pacer ? pacer : null
+  return ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', '--include-partial-messages',
+    ...(ring ? isolation.filter(flag => flag !== '--safe-mode') : isolation),
+    '--tools', files ? toolsFor(access.level).join(',') : '', '--strict-mcp-config',
+    '--mcp-config', JSON.stringify({ mcpServers: ring ? { pacer: ring.mcp } : {} }),
+    ...(ring ? ['--allowedTools', pacerTool] : []),
+    ...(files ? ['--add-dir', access.workspace, '--permission-mode', access.level === 'ask' ? 'default' : 'dontAsk', '--settings', permissionSettings(access, ring)] : []),
     // The host answers permission prompts over this same stdio channel (as the official SDK does for canUseTool).
     ...(files && access.level === 'ask' ? ['--permission-prompt-tool', 'stdio'] : []),
-    '--append-system-prompt', seatNotes[files ? access.level : 'text'],
+    '--append-system-prompt', seatNotes[files ? access.level : 'text'] + (ring ? pacerNote : ''),
     '--model', selection.model, '--effort', selection.effort, resume ? '--resume' : '--session-id', sessionId]
 }
 export const statusArguments = Object.freeze([...isolation, 'auth', 'status', '--json'])
@@ -95,11 +116,12 @@ export function quotaLine(windows) {
 const describe = (name, input) => {
   const target = input?.file_path ?? input?.notebook_path ?? input?.path ?? input?.pattern ?? ''
   if (name === 'Bash') return ('运行 ' + String(input?.command ?? '')).slice(0, 300)
+  if (name === pacerTool) return '报告进度（Pacer）' + (Number.isFinite(input?.percent) ? ' ' + input.percent + '%' : '')
   const verb = { Read: '读取', Glob: '查找', Grep: '搜索', Edit: '修改', Write: '写入' }[name] ?? name
   return (verb + ' ' + String(target)).trim().slice(0, 300)
 }
 
-export function createTurnReader({ sessionId, model, allowOverage = false, onText, tools = [] }) {
+export function createTurnReader({ sessionId, model, allowOverage = false, onText, tools = [], servers = [] }) {
   let partial = ''
   const activity = []
   let stopped = null
@@ -120,7 +142,8 @@ export function createTurnReader({ sessionId, model, allowOverage = false, onTex
       if (frame.model !== model) return stop('发送进程启动时的型号与手选不符（' + String(frame.model) + '）')
       if (route.apiKeySource !== 'none') return stop('发送进程报告了 API key 来源，不是订阅登录')
       const offered = Array.isArray(frame.tools) ? [...frame.tools].sort().join(',') : null
-      if (offered !== [...tools].sort().join(',') || !Array.isArray(frame.mcp_servers) || frame.mcp_servers.length) {
+      const named = Array.isArray(frame.mcp_servers) ? frame.mcp_servers.map(server => String(server?.name)).sort().join(',') : null
+      if (offered !== [...tools].sort().join(',') || named !== [...servers].sort().join(',')) {
         return stop('发送进程的工具或 MCP 服务器与这一席的权限不符')
       }
       initialised = true
@@ -227,8 +250,8 @@ export function readLogin({ binary = defaultBinary(), spawnFn = spawn, signal, t
 // One CLI process per turn, driven over stream-json: the room first asks the CLI for its effective
 // settings and usage (control requests, no model call), and only then writes the message.
 export function openSession({ binary = defaultBinary(), spawnFn = spawn, cwd, selection, sessionId, resume = false,
-  access = { level: 'text' }, controlTimeoutMs = 20000 }) {
-  const child = spawnFn(binary, turnArguments({ selection, sessionId, resume, access }),
+  access = { level: 'text' }, controlTimeoutMs = 20000, pacer = null }) {
+  const child = spawnFn(binary, turnArguments({ selection, sessionId, resume, access, pacer }),
     { cwd, shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnvironment() })
   const waiters = new Map()
   const listeners = new Set()
@@ -332,10 +355,12 @@ export async function preflight(session, { selection, access = { level: 'text' }
 
 // Writes the message and reads the turn. Resolves with { ok, text | reason, route, activity }; never retries.
 export function sendTurn(session, { selection, sessionId, prompt, signal, allowOverage = false, onText, onStopped,
-  access = { level: 'text' }, timeoutMs = 10 * 60 * 1000, approve, onSteerReady }) {
+  access = { level: 'text' }, timeoutMs = 10 * 60 * 1000, approve, onSteerReady, pacer = null }) {
   return new Promise(resolve => {
-    const tools = access.level !== 'text' && access.workspace ? toolsFor(access.level) : []
-    const reader = createTurnReader({ sessionId, model: selection.model, allowOverage, onText, tools })
+    const files = access.level !== 'text' && access.workspace
+    const ring = files && pacer
+    const tools = files ? [...toolsFor(access.level), ...(ring ? [pacerTool] : [])] : []
+    const reader = createTurnReader({ sessionId, model: selection.model, allowOverage, onText, tools, servers: ring ? ['pacer'] : [] })
     let settled = false, ended = null, steering = null, timer
     const arm = () => { clearTimeout(timer); timer = setTimeout(() => { ended = '等待回复超时，远端结果未知'; done() }, timeoutMs) }
     // Permission prompts: outside the folder, or for a seat that may not ask, the answer is no.

@@ -112,7 +112,7 @@ const modelConfirmed = sources => verifiedSource(sources?.model) && statedSource
 const routeFacts = route => {
   if (!route || typeof route !== 'object' || Array.isArray(route)) return null
   const entries = Object.entries(route).filter(([key, value]) => key.length <= 40 &&
-    (value === null || typeof value === 'boolean' || (typeof value === 'string' && value.length <= 80)))
+    (value === null || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)) || (typeof value === 'string' && value.length <= 80)))
   return entries.length && entries.length <= 16 ? Object.fromEntries(entries) : null
 }
 const refsEqual = (a,b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v,i) => v === b[i])

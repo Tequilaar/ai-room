@@ -6,7 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createClaudeSeat } from './index.mjs'
-import { cleanEnvironment, createTurnReader, insideFolder, permissionSettings, statusArguments, turnArguments, validSelection } from './send.mjs'
+import { cleanEnvironment, createTurnReader, insideFolder, pacerSetup, pacerTool, permissionSettings, statusArguments, turnArguments, validSelection } from './send.mjs'
 
 // A stand-in for the official CLI 2.1.317 in stream-json mode: control requests first, then one user message.
 // The frames follow what the real CLI printed in AI Room's runs. No real IDs.
@@ -34,6 +34,7 @@ function fakeCli(changes = {}) {
       setImmediate(() => { send({ type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0, session_id: sessionId }); exit(1) })
       return child
     }
+    const servers = Object.keys(JSON.parse(argOf(args, '--mcp-config') ?? '{}').mcpServers ?? {})
     let buffer = ''
     child.stdin.on('end', () => exit(0))
     child.stdin.on('data', chunk => {
@@ -85,7 +86,8 @@ function fakeCli(changes = {}) {
     const reply = () => {
         const frames = [
           { type: 'system', subtype: 'init', session_id: sessionId, model: changes.initModel ?? model, apiKeySource: changes.apiKeySource ?? 'none',
-            tools: changes.tools ?? (argOf(args, '--tools') ? argOf(args, '--tools').split(',') : []), mcp_servers: [], fast_mode_state: 'off' },
+            tools: changes.tools ?? [...(argOf(args, '--tools') ? argOf(args, '--tools').split(',') : []), ...servers.map(name => 'mcp__' + name + '__report_progress')],
+            mcp_servers: servers.map(name => ({ name, status: 'connected' })), fast_mode_state: 'off' },
           { type: 'stream_event', session_id: sessionId, parent_tool_use_id: null, event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '收' } } },
           { type: 'stream_event', session_id: sessionId, parent_tool_use_id: null, event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '到' } } },
           { type: 'assistant', session_id: sessionId, parent_tool_use_id: null,
@@ -107,7 +109,7 @@ function fakeCli(changes = {}) {
 async function seat(t, double, options = {}) {
   const cwd = await mkdtemp(join(tmpdir(), 'airoom-claude-seat-'))
   t.after(() => rm(cwd, { force: true, recursive: true }))
-  return createClaudeSeat({ binary: process.execPath, spawnFn: double.spawnFn, cwd, offline: () => false, ...options })
+  return createClaudeSeat({ binary: process.execPath, spawnFn: double.spawnFn, cwd, offline: () => false, pacer: null, ...options })
 }
 async function turn(t, changes = {}, { probe = {}, execute = {} } = {}) {
   const double = fakeCli(changes)
@@ -330,4 +332,33 @@ test('steering interrupts the reply and continues the same session with what Yan
   assert.match(double.log.messages[1].message.content[0].text, /途中补充[\s\S]*改成五言/)
   assert.ok(result.activity.includes('Yan 中途补充：改成五言'))
   assert.equal(await steer('再改'), false)
+})
+
+test('with file access and Pacer on this Mac, the seat gets Pacer\'s server and its PreToolUse hook, without --safe-mode', async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'airoom-claude-pacer-'))
+  t.after(() => rm(folder, { force: true, recursive: true }))
+  const pacer = pacerSetup('/Users/someone', path => !path.startsWith('/opt/'))
+  assert.deepEqual(pacer.mcp.args, ['-S', '/Users/someone/.claude/pacer/plugin/pacer/progress_mcp.py', '--home', '/Users/someone/.claude'])
+  assert.equal(pacer.mcp.command, '/usr/bin/python3')
+  assert.equal(pacerSetup('/Users/someone', () => false), null)
+  const text = turnArguments({ selection, sessionId: 'S', pacer })
+  assert.ok(text.includes('--safe-mode') && argOf(text, '--mcp-config') === '{"mcpServers":{}}')
+  // Without Pacer set up, a progress call is a tool this seat does not have, and the reply is refused.
+  const { result } = await turn(t, { content: [{ type: 'tool_use', id: 'p1', name: pacerTool, input: { percent: 40 } }, { type: 'text', text: '收到' }] },
+    { probe: { access: { level: 'write', workspace: folder } } })
+  assert.match(result.stopped, /不允许的工具调用/)
+  const double2 = fakeCli({ content: [{ type: 'tool_use', id: 'p1', name: pacerTool, input: { percent: 40 } }, { type: 'text', text: '收到' }] })
+  const claude = await seat(t, double2, { pacer })
+  const report = await claude.probe({ selection, access: { level: 'write', workspace: folder } })
+  const permit = await report.authorize({ taskId: 'T', opId: 'T/claude', selection, scope: 'single' })
+  const done = await permit.execute({ text: '测试', handoffs: [] })
+  const args = double2.log.spawns.at(-1).args
+  assert.ok(!args.includes('--safe-mode') && args.includes('--setting-sources'))
+  assert.deepEqual(Object.keys(JSON.parse(argOf(args, '--mcp-config')).mcpServers), ['pacer'])
+  assert.equal(argOf(args, '--allowedTools'), pacerTool)
+  const settings = JSON.parse(argOf(args, '--settings'))
+  assert.deepEqual(settings.hooks.PreToolUse.map(group => group.matcher), [pacerTool])
+  assert.match(argOf(args, '--append-system-prompt'), /mcp__pacer__report_progress/)
+  assert.equal(done.text, '收到')
+  assert.ok(done.activity.includes('报告进度（Pacer） 40%'))
 })
