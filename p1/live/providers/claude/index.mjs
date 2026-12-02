@@ -8,13 +8,15 @@ import { access as reachable, mkdir } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { defaultBinary, openSession, pacerSetup, preflight, readCatalog, readLogin, sendTurn, subscriptionLogin, validSelection } from './send.mjs'
 import { compose } from '../prompt.mjs'
+import { memoryPrompt, memorySummary, readDesktopMemory } from './memory.mjs'
 
 const seatDirectory = fileURLToPath(new URL('../../state/seats/claude/', import.meta.url))
 const blocked = (code, reason, facts = {}) => ({ provider: 'claude', state: 'blocked', code, reason, facts })
 const ready = facts => ({ provider: 'claude', state: 'ready', code: 'ready', reason: '官方 CLI · 本机订阅登录', facts })
 
 export function createClaudeSeat({ binary = defaultBinary(), spawnFn, cwd = seatDirectory, offline = () => process.env.AIROOM_OFFLINE === '1',
-  pacer = pacerSetup() } = {}) {
+  pacer = pacerSetup(), home } = {}) {
+  const desktopMemoryOf = folders => readDesktopMemory(folders, home ? { home } : {})
   const sending = () => offline() ? blocked('offline', '本次运行关闭了真实发送。') : null
 
   async function inspect({ selection } = {}) {
@@ -37,11 +39,14 @@ export function createClaudeSeat({ binary = defaultBinary(), spawnFn, cwd = seat
     const files = { ...(access.level !== 'text' && access.workspace
       ? { level: access.level, workspace: access.workspace, folders: access.folders?.length ? [...access.folders] : [access.workspace] } : { level: 'text' }),
       ...(access.web === true ? { web: true } : {}), ...(access.suggest === true ? { suggest: true } : {}) }
+    // Yan's Claude Code memory for the room's folders, read now and added to this process's system prompt.
+    const memory = access.desktopMemory === true ? desktopMemoryOf(Array.isArray(access.memoryFolders) ? access.memoryFolders : []) : null
+    const memoryRoute = memory ? { desktopMemory: true, memoryChars: memory.chars, memorySources: memory.sources.length } : {}
     await mkdir(cwd, { recursive: true, mode: 0o700 })
     const start = async resume => {
       const sessionId = resume ?? randomUUID()
       let session
-      try { session = openSession({ binary, spawnFn, cwd, selection, sessionId, resume: Boolean(resume), access: files, pacer }) }
+      try { session = openSession({ binary, spawnFn, cwd, selection, sessionId, resume: Boolean(resume), access: files, pacer, memory: memoryPrompt(memory) }) }
       catch { return { check: { ok: false, reason: '无法启动官方 Claude CLI' } } }
       signal?.addEventListener('abort', () => session.close(), { once: true })
       const check = await preflight(session, { selection, access: files, allowOverage: allowCredits === true })
@@ -53,7 +58,7 @@ export function createClaudeSeat({ binary = defaultBinary(), spawnFn, cwd = seat
     const resumed = Boolean(opened?.check.ok)
     if (!opened || opened.check.sessionLost) opened = await start(null)
     const { session, sessionId, check } = opened
-    const facts = { loginChecked: true, ...login, ...(check.facts ?? {}), resumed, access: files.level, ...(files.web ? { web: true } : {}) }
+    const facts = { loginChecked: true, ...login, ...(check.facts ?? {}), resumed, access: files.level, ...(files.web ? { web: true } : {}), ...memoryRoute }
     if (!check.ok) return blocked(check.quotaFull ? 'claude_quota_full' : 'claude_preflight', check.reason + '，未发送。', facts)
     let used = false
     return {
@@ -76,10 +81,10 @@ export function createClaudeSeat({ binary = defaultBinary(), spawnFn, cwd = seat
               prompt: compose({ seat: 'claude', scope, text, handoffs, context, fresh: !resumed, access: files, mentions, askedBy, roles, memory, review, persona, names,
                 attachments: listed, plan, revised }),
               allowOverage: allowCredits === true, access: files, approve, onSteerReady, pacer, media })
-            if (!turn.ok) return { ...reply, stopped: turn.reason, route: turn.route, activity: turn.activity }
+            if (!turn.ok) return { ...reply, stopped: turn.reason, route: { ...turn.route, ...memoryRoute }, activity: turn.activity }
             // The model comes from the reply; the effort was read from the CLI's applied settings before sending.
             return { ...reply, model: chosen.model, effort: facts.effort, text: turn.text, activity: turn.activity,
-              route: { ...turn.route, ...(facts.quota && !turn.route.quota ? { quota: facts.quota } : {}), extraUsage: facts.extraUsage },
+              route: { ...turn.route, ...(facts.quota && !turn.route.quota ? { quota: facts.quota } : {}), extraUsage: facts.extraUsage, ...memoryRoute },
               selectionEvidence: { model: 'response', effort: 'session' } }
           },
         }
@@ -94,7 +99,9 @@ export function createClaudeSeat({ binary = defaultBinary(), spawnFn, cwd = seat
     if (!items) throw new Error('catalog_unavailable')
     return items
   }
-  return { inspect, probe, catalog }
+  // What the desktop-memory switch would bring for these folders, as one line for the room's record.
+  const desktopMemory = folders => memorySummary(desktopMemoryOf(folders), folders)
+  return { inspect, probe, catalog, desktopMemory }
 }
 
-export const { inspect, probe, catalog } = createClaudeSeat()
+export const { inspect, probe, catalog, desktopMemory } = createClaudeSeat()

@@ -164,7 +164,7 @@ test('the phone entry: paired phones only, from the same Tailscale account; it m
   assert.ok(state.events.filter(e => e.kind !== 'original' && e.kind !== 'selection').every(e => !e.via))
   assert.ok(!state.events.some(e => e.kind === 'selection' && e.via))
   // Not allowed from the phone: settings, files, the terminal, git, attachments, uploads, the phone settings themselves.
-  for (const cmd of [{ type: 'access', seat: 'claude', level: 'write' }, { type: 'web', seat: 'claude', enabled: true }, { type: 'folders', list: [] },
+  for (const cmd of [{ type: 'access', seat: 'claude', level: 'write' }, { type: 'web', seat: 'claude', enabled: true }, { type: 'desktopmemory', seat: 'codex', enabled: true }, { type: 'folders', list: [] },
     { type: 'newroom', name: 'x' }, { type: 'export', since: 'all' }, { type: 'remember', text: 'x' }, { type: 'worktree', task: 'x', action: 'merge' }]) {
     assert.equal((await post({ ...cmd, revision: state.revision })).status, 403, cmd.type)
   }

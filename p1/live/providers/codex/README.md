@@ -6,6 +6,7 @@
 - **被点名时**读取账号类型和订阅计划（必须是 ChatGPT 个人订阅）、额度窗口、型号目录和 `mcpServerStatus/list`（还开着带工具的其他 MCP 就不发），都不产生模型请求。
 - **建会话**用只读沙箱、`approvalPolicy: never`；会话回报的型号和档位必须与手选一致才发送。接续用 `thread/resume`，失败就开新线程。
 - **核对**：被改派型号、出现工具调用或审批请求、本轮出错，回复都不采用；房间收到的审批请求一律拒绝。
+- **桌面端记忆**（房间里的开关，默认关）：关着时启动参数关掉记忆功能，发送前用 `config/read` 核对 `features.memories` 为关。打开时不关记忆功能，另加 `memories.generate_memories=false`、`memories.use_memories=true`，核对这三项；连接时申请实验接口，建会话后用 `thread/memory/read` 读这个会话用的记忆摘要，读不到就不发，回执记 `desktopMemory` 和摘要字数 `memoryChars`。回复带 `memoryCitation` 时动手记录只写引用了几处。
 - **credits**：关闭时额度窗口用到 95% 就在发送前停下，本轮前后 credits 余额有变化的回复不采用；开启后两项都放行，余额变化记进回执。
 - **回执里的读数**：登录方式、计划、额度窗口前后用量、是否持有 credits、余额是否变化。
 
@@ -15,7 +16,7 @@
 
 **先问我的一档**（`ask`）：`workspace-write` 沙箱加审批策略 `untrusted`。`item/commandExecution/requestApproval` 和 `item/fileChange/requestApproval` 由房间转成批准卡片；工作目录或改动路径在文件夹以外、要联网的请求直接回 `decline`。其他档位收到任何审批请求都照旧停下这一轮。真实验证 #235–#246。
 
-**固定项目**：每个会话的工作目录都是 `~/Library/Application Support/AI Room/AI Room 席位`（不在任何 git 仓库里），所以在 Codex 应用里都归在“AI Room 席位”这一个项目下，不和你自己的项目混在一起。房间的工作文件夹作为可写目录（`writableRoots`），并写进这一席的说明；命令在固定文件夹或工作文件夹里运行都可以，改动只能在工作文件夹里。
+**固定项目**：每个会话的工作目录都是 `~/Library/Application Support/AI Room/AI Room 席位`（不在任何 git 仓库里）。ChatGPT 里的 Codex 是按项目登记来归类对话的，不看工作目录，所以这一席还会把会话登记到“AI Room 席位”项目：按这个文件夹找到这个项目（改过名字也找得到），没有就建一次；新会话用 `thread/start` 的 `projectId` 直接建在里面，接续的旧会话不在里面就用 `thread/metadata/update` 挪进去。项目找不到或已被删掉时会话照常建、照常发，只是不归类。项目接口属于 app-server 的实验接口，所以这一席的连接一律申请实验接口。房间的工作文件夹作为可写目录（`writableRoots`），并写进这一席的说明；命令在固定文件夹或工作文件夹里运行都可以，改动只能在工作文件夹里。
 
 **只回文字**也用审批策略 `untrusted`：命令或改文件都要先请求，这一席自己回 `decline`，什么都不执行，回复照常采用；真执行了的话这一条作废（#311–315）。
 

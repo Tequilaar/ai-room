@@ -3,6 +3,7 @@
 // sandbox, no plugins, apps, MCP servers or shell tool. Model and effort are stated when the thread
 // is created and must be echoed back by the CLI before any message is sent.
 import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { access, mkdir } from 'node:fs/promises'
 import { userInfo } from 'node:os'
@@ -17,6 +18,10 @@ const seatDirectory = fileURLToPath(new URL('../../state/seats/codex/', import.m
 // together under one project ("AI Room 席位") instead of mixing them with your own work. The room's working
 // folder is added as the writable root; the fixed folder itself stays empty.
 export const codexProject = join(userInfo().homedir, 'Library', 'Application Support', 'AI Room', 'AI Room 席位')
+// The Codex app (inside ChatGPT) groups threads by the project they are assigned to, not by their folder, so the
+// seat's threads also go into a project of their own with that folder as its root: found by the folder, or made
+// once under this name. Yan may rename it; it is still found by its folder.
+export const codexProjectName = 'AI Room 席位'
 const seatNotes = {
   text: '你在 AI Room 群聊里担任 Codex 席位。只用文字回复，不要运行命令、读写文件或调用任何工具。',
   read: '你在 AI Room 群聊里担任 Codex 席位。你只能在当前工作文件夹里读取文件和运行只读的查看命令，不要修改任何文件，不要访问网络。',
@@ -37,11 +42,15 @@ export function configuredMcpServers(file = join(userInfo().homedir, '.codex', '
 }
 // Web search is Codex's own tool and asks no approval, so it is switched off in the configuration itself unless
 // the seat's web switch is on; commands stay offline either way (the sandbox has no network access).
-export const argumentsFor = (level = 'text', servers = configuredMcpServers(), web = false) => Object.freeze([
+// Desktop memory: with the seat's switch on, Codex's memories feature is left on so a thread uses the memory
+// summary Yan's Codex desktop app already made (~/.codex/memories), and making new memories is switched off
+// for this process, so it starts no memory jobs (those are model calls of their own). Off, the feature is off.
+export const argumentsFor = (level = 'text', servers = configuredMcpServers(), web = false, memory = false) => Object.freeze([
   '-c', 'forced_login_method="chatgpt"', '-c', 'model_provider="openai"', '-c', 'notify=[]',
   '-c', 'check_for_update_on_startup=false', '-c', 'web_search="' + (web ? 'live' : 'disabled') + '"',
+  ...(memory ? ['-c', 'memories.generate_memories=false', '-c', 'memories.use_memories=true'] : []),
   ...servers.filter(name => !allowedMcp.includes(name)).flatMap(name => ['-c', 'mcp_servers.' + name + '.enabled=false']),
-  ...[...(level === 'text' ? ['shell_tool', 'unified_exec'] : []), ...alwaysOff].flatMap(name => ['--disable', name]),
+  ...[...(level === 'text' ? ['shell_tool', 'unified_exec'] : []), ...alwaysOff.filter(name => !(memory && name === 'memories'))].flatMap(name => ['--disable', name]),
   'app-server', '--listen', 'stdio://'])
 export const launchArguments = argumentsFor('text', [])
 // Paths are normalised first, so "folder/../elsewhere" does not count as inside.
@@ -70,6 +79,7 @@ export const predictionPrompt = '（这不是 Yan 发来的消息，是 AI Room 
   '用 Yan 自己的口吻和语言，写成可以直接发出去的一句话，不超过 60 个字；不要解释。实在猜不出时 next 留空。只输出 JSON：{"next":"……"}'
 const predictionShape = { type: 'object', properties: { next: { type: 'string' } }, required: ['next'], additionalProperties: false }
 const webNote = '这一席开了联网：需要查最新资料时可以用你自带的网页搜索，并在回复里注明来源；命令仍然不能联网。'
+const memoryNote = '这一席带着 Yan 在 Codex 桌面端的记忆，用得上时可以参考。群聊里另外两席也会看到你的回复，没有必要时不要复述记忆里的私人细节。'
 // At the ask level Codex asks before commands and file changes (approval policy "untrusted"); Yan answers in the room.
 // A text-only seat also runs with "untrusted", so any command or file change must be asked for first; the
 // seat declines every such request itself, nothing runs, and Codex goes on answering in text.
@@ -200,6 +210,29 @@ const routeOf = (plan, before, after, extra = {}) => ({
 export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd = seatDirectory, project = codexProject, rpcTimeoutMs = 20000,
   turnTimeoutMs = 10 * 60 * 1000, offline = () => process.env.AIROOM_OFFLINE === '1', predictTimeoutMs = 30000 } = {}) {
 
+  // The project the seat's threads are put in (see codexProjectName). Looked up once per run of AI Room; a failure
+  // only means the thread is not filed under the project, never that the turn stops.
+  let projectId = null, lookingUp = null
+  async function findOrMakeProject(link) {
+    let cursor
+    for (let page = 0; page < 20; page++) {
+      const list = await link.call('project/list', { limit: 100, ...(cursor ? { cursor } : {}) })
+      const hit = (Array.isArray(list?.data) ? list.data : []).find(item => (item?.roots ?? []).some(root => typeof root?.path === 'string' && normalize(root.path) === normalize(project)))
+      if (hit?.id) return hit.id
+      cursor = list?.nextCursor
+      if (typeof cursor !== 'string' || !cursor) break
+    }
+    const made = await link.call('project/create', { idempotencyKey: 'ai-room-seats-' + randomUUID(), name: codexProjectName, roots: [{ path: project }] })
+    return typeof made?.project?.id === 'string' ? made.project.id : null
+  }
+  const seatProject = link => projectId ? Promise.resolve(projectId)
+    : (lookingUp ??= findOrMakeProject(link).then(id => (projectId = id), () => null).finally(() => { lookingUp = null }))
+  // Files a thread under the project when it is not there yet (a thread from before, or one started without it).
+  async function fileUnderProject(link, thread, id) {
+    if (!id || !thread?.id || thread.projectId === id) return
+    try { await link.call('thread/metadata/update', { threadId: thread.id, projectId: id }) } catch {}
+  }
+
   async function inspect({ selection } = {}) {
     if (!validSelection(selection)) return blocked('selection_required', '请先为 Codex 选择具体型号和推理档位。')
     try { await access(binary, constants.X_OK) } catch {
@@ -217,17 +250,17 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
     const credits = allowCredits === true
     const files = { ...(access.level !== 'text' && access.workspace
       ? { level: access.level, workspace: access.workspace, folders: access.folders?.length ? [...access.folders] : [access.workspace] } : { level: 'text' }),
-      ...(access.web === true ? { web: true } : {}), ...(access.suggest === true ? { suggest: true } : {}) }
+      ...(access.web === true ? { web: true } : {}), ...(access.desktopMemory === true ? { desktopMemory: true } : {}), ...(access.suggest === true ? { suggest: true } : {}) }
     let link
     const stop = (code, reason, facts) => { link?.close(); return blocked(code, reason, facts) }
     try {
       await mkdir(cwd, { recursive: true, mode: 0o700 })
       if (signal?.aborted) return blocked('probe_cancelled', '已中止本机 Codex 检查。')
-      const child = spawnFn(binary, argumentsFor(files.level, configuredMcpServers(), files.web === true), { cwd, shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnvironment() })
+      const child = spawnFn(binary, argumentsFor(files.level, configuredMcpServers(), files.web === true, files.desktopMemory === true), { cwd, shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnvironment() })
       link = connect(child, rpcTimeoutMs)
       signal?.addEventListener('abort', () => link.close(), { once: true })
-      // Prediction mode is part of the app-server's experimental interface; it is asked for only when the room wants this seat to predict.
-      await link.call('initialize', { clientInfo: { name: 'ai_room', title: 'AI Room', version: '1' }, capabilities: { experimentalApi: files.suggest === true } })
+      // Projects, prediction mode and reading a thread's memory are part of the app-server's experimental interface.
+      await link.call('initialize', { clientInfo: { name: 'ai_room', title: 'AI Room', version: '1' }, capabilities: { experimentalApi: true } })
       link.notify('initialized')
       const { account } = await link.call('account/read', { refreshToken: false })
       if (account?.type !== 'chatgpt') return stop('codex_not_chatgpt_login', '官方 CLI 当前不是 ChatGPT 登录，未发送。', { accountKind: typeof account?.type === 'string' ? account.type : null })
@@ -240,10 +273,17 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
       if (stray.length) return stop('codex_mcp_not_off', 'Codex 会话里还有没关掉的 MCP 服务器（' + stray.join('、') + '），未发送。', { mcp: live })
       // Web search asks no approval, so the CLI itself must report it in the state this seat wants: off, or live
       // for a seat whose web switch is on.
-      const webSearch = (await link.call('config/read', { includeLayers: false }))?.config?.web_search ?? null
+      const config = (await link.call('config/read', { includeLayers: false }))?.config ?? {}
+      const webSearch = config.web_search ?? null
       if (webSearch !== (files.web ? 'live' : 'disabled')) {
         return stop('codex_web_not_set', 'Codex 的网页搜索设置是 ' + String(webSearch) + '，应为 ' + (files.web ? 'live' : 'disabled') + '，未发送。', { webSearch })
       }
+      // Memory the same way: off, the feature is off; on, it is on, used, and not generating anything.
+      const memoryOn = files.desktopMemory === true
+      const memorySet = memoryOn
+        ? config.features?.memories === true && config.memories?.use_memories === true && config.memories?.generate_memories === false
+        : config.features?.memories !== true
+      if (!memorySet) return stop('codex_memory_not_set', memoryOn ? 'Codex 的记忆设置不是“只读、不生成”，未发送。' : 'Codex 的记忆功能没有关掉，未发送。')
       const before = limitsOf(await link.call('account/rateLimits/read', {}))
       const { creditsBalance, ...readings } = before
       const facts = { loginChecked: true, login: 'chatgpt', plan, ...readings, useCredits: credits, quota: quotaOf(before), mcp: live, webSearch }
@@ -283,9 +323,10 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
       : '房间的工作文件夹是 ' + files.workspace + '（不是当前目录）：读写文件和运行命令都用这个绝对路径，不要在当前目录里建文件。'
     const session = { model: selection.model, cwd: project, approvalPolicy: policyFor(files.level),
       sandbox: writable(files.level) ? 'workspace-write' : 'read-only',
-      developerInstructions: seatNotes[files.level] + where + (files.web ? webNote : ''),
+      developerInstructions: seatNotes[files.level] + where + (files.web ? webNote : '') + (files.desktopMemory ? memoryNote : ''),
       config: { model_reasoning_effort: selection.effort, web_search: files.web ? 'live' : 'disabled' } }
     let start = null, resumed = false
+    const filedUnder = await seatProject(link)
     if (typeof resumeSessionId === 'string' && resumeSessionId) {
       // Continue the seat's previous thread when the CLI still has it and echoes the same choice; otherwise start anew.
       try {
@@ -299,14 +340,28 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
         }
       } catch {}
     }
+    if (!start && filedUnder) {
+      // A project that is gone (Yan deleted it) must not stop the turn: the thread then starts without one.
+      try { start = await link.call('thread/start', { ...session, ephemeral: false, projectId: filedUnder }) } catch { projectId = null }
+    }
     try {
       start ??= await link.call('thread/start', { ...session, ephemeral: false })
     } catch { return blocked('codex_thread_unavailable', '官方 Codex CLI 没有建立会话，未发送。') }
+    await fileUnderProject(link, start?.thread, projectId && filedUnder)
     const threadId = start?.thread?.id
     if (typeof threadId !== 'string' || !threadId) return blocked('codex_thread_unavailable', '官方 Codex CLI 没有返回会话编号，未发送。')
     if (start.model !== selection.model || start.reasoningEffort !== selection.effort) {
       return blocked('codex_selection_mismatch', '官方 CLI 建立的会话是 ' + String(start.model) + ' / ' + String(start.reasoningEffort) + '，与手选不符，未发送。')
     }
+    // What memory this thread will use, as Codex reports it (no model request; experimental, so only answered when
+    // the connection asked for that). On, it must be readable. Off, the feature itself was checked off above, and
+    // a summary that is readable anyway stops the seat.
+    let summary = null
+    try { summary = (await link.call('thread/memory/read', { threadId }))?.summary ?? null } catch {
+      if (files.desktopMemory) return blocked('codex_memory_unreadable', '没有从官方 Codex CLI 读到这次会话用的记忆，未发送。')
+    }
+    if (!files.desktopMemory && summary !== null) return blocked('codex_memory_not_set', '这一席没开桌面端记忆，但 Codex 会话里有记忆，未发送。')
+    const memoryRoute = files.desktopMemory ? { desktopMemory: true, memoryChars: typeof summary === 'string' ? summary.length : 0 } : {}
     let used = false
     return {
       provider: 'codex', taskId, opId, model: selection.model, effort: selection.effort, nativeSessionId: threadId,
@@ -326,9 +381,9 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
               stopping.predicting = predictNext(link, threadId).then(next => { if (next) { try { onSuggestion(next) } catch {} } }).catch(() => {})
             }
             return turn.ok
-              ? { ...reply, model: selection.model, effort: selection.effort, text: turn.text, route: turn.route, activity: turn.activity,
+              ? { ...reply, model: selection.model, effort: selection.effort, text: turn.text, route: { ...turn.route, ...memoryRoute }, activity: turn.activity,
                 selectionEvidence: { model: 'session', effort: 'session' } }
-              : { ...reply, stopped: turn.reason, route: turn.route, activity: turn.activity }
+              : { ...reply, stopped: turn.reason, route: { ...turn.route, ...memoryRoute }, activity: turn.activity }
           })
       },
     }
@@ -512,6 +567,9 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
         }
         if (method === 'item/completed' && params.item?.type === 'agentMessage' && typeof params.item.text === 'string') {
           if (params.item.phase === 'final_answer' || (params.item.phase == null && answer === null)) answer = params.item.text
+          // Codex marks where a reply drew on the desktop memory; only how much is noted, not what.
+          const cited = params.item.memoryCitation?.entries
+          if (Array.isArray(cited) && cited.length) activity.push('参考了桌面端记忆 ' + cited.length + ' 处')
         }
         if (method === 'turn/completed') {
           if (params.turn?.status !== 'completed' || params.turn.error) return finish('官方 CLI 报告本轮未成功')

@@ -1,5 +1,5 @@
 // One real turn through the official Claude Code CLI, using the login already on this Mac.
-// The child gets a whitelisted environment (no ANTHROPIC_* or CLAUDE_CODE_* variables), no tools
+// The child gets a whitelisted environment (no ANTHROPIC_* variables; of CLAUDE_CODE_* only the switch that keeps the CLI's own auto memory off), no tools
 // and no MCP servers. The model and effort are stated on the command line; the reply is accepted
 // only when the CLI itself reports the same model for the same session.
 import { spawn } from 'node:child_process'
@@ -69,13 +69,15 @@ export function insideFolder(path, folder) {
   return full === root || full.startsWith(root + '/')
 }
 
+// The one CLAUDE_CODE_* variable set: Claude Code's own auto memory stays off, so the seat neither loads a memory
+// of its own folder nor writes one. Yan's memory comes in read only when the seat's switch is on (memory.mjs).
 export function cleanEnvironment() {
   const account = userInfo()
   return { HOME: account.homedir, USER: account.username, LOGNAME: account.username,
-    PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8', DISABLE_AUTOUPDATER: '1' }
+    PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8', DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1' }
 }
 
-export function turnArguments({ selection, sessionId, resume = false, access = { level: 'text' }, pacer = null }) {
+export function turnArguments({ selection, sessionId, resume = false, access = { level: 'text' }, pacer = null, memory = '' }) {
   const files = access.level !== 'text' && access.workspace
   const ring = files && pacer ? pacer : null
   const web = access.web === true
@@ -90,7 +92,7 @@ export function turnArguments({ selection, sessionId, resume = false, access = {
     ...(files || web ? ['--permission-mode', files && access.level === 'ask' ? 'default' : 'dontAsk', '--settings', permissionSettings(files ? access : { level: 'text', web }, ring)] : []),
     // The host answers permission prompts over this same stdio channel (as the official SDK does for canUseTool).
     ...(files && access.level === 'ask' ? ['--permission-prompt-tool', 'stdio'] : []),
-    '--append-system-prompt', (web && !files ? seatNotes.text.replace('这里没有工具，只用文字回复。', '只用文字回复。') : seatNotes[files ? access.level : 'text']) + (ring ? pacerNote : '') + (web ? webNote : ''),
+    '--append-system-prompt', (web && !files ? seatNotes.text.replace('这里没有工具，只用文字回复。', '只用文字回复。') : seatNotes[files ? access.level : 'text']) + (ring ? pacerNote : '') + (web ? webNote : '') + (typeof memory === 'string' ? memory : ''),
     '--model', selection.model, '--effort', selection.effort, resume ? '--resume' : '--session-id', sessionId]
 }
 export const statusArguments = Object.freeze([...isolation, 'auth', 'status', '--json'])
@@ -215,14 +217,18 @@ export function createTurnReader({ sessionId, model, allowOverage = false, onTex
       for (const denial of Array.isArray(frame.permission_denials) ? frame.permission_denials : []) {
         activity.push(('被拒绝：' + describe(denial?.tool_name, denial?.tool_input)).slice(0, 300))
       }
-      const used = Object.entries(frame.modelUsage ?? {})
+      // modelUsage covers the whole session. On --resume the CLI restores the earlier totals from its session
+      // file, and those restored entries carry no provider (it is not saved there). Each model call made by
+      // this process sets the provider on its model's entry, so the entries with a provider are what this turn
+      // used; the others were checked in their own turns. A reply whose model has no provider here is refused.
+      const used = Object.entries(frame.modelUsage ?? {}).filter(([, usage]) => usage && typeof usage === 'object' && 'provider' in usage)
       // The reply's own model is checked on every assistant frame above. With the web switch on, the CLI's page
       // reader may summarise a fetched page with its small helper model; that shows here and is kept on record.
       const others = used.filter(([name]) => name !== model).map(([name]) => name)
       if (!used.some(([name]) => name === model) || (others.length && !web)) return stop('用量记录里出现了手选之外的型号')
       if (others.length) route.helperModels = others.join('、').slice(0, 80)
-      route.provider = used.every(([, usage]) => usage?.provider === 'firstParty') ? 'firstParty' : 'other'
-      const window = used[0]?.[1]?.contextWindow
+      route.provider = used.every(([, usage]) => usage.provider === 'firstParty') ? 'firstParty' : 'other'
+      const window = used.find(([name]) => name === model)?.[1]?.contextWindow
       if (Number.isFinite(window)) route.contextWindow = window
       if (route.provider !== 'firstParty') return stop('用量记录显示走的不是 Anthropic 直连渠道')
       route.fastMode = typeof frame.fast_mode_state === 'string' ? frame.fast_mode_state : null
@@ -291,8 +297,8 @@ export function readLogin({ binary = defaultBinary(), spawnFn = spawn, signal, t
 // One CLI process per turn, driven over stream-json: the room first asks the CLI for its effective
 // settings and usage (control requests, no model call), and only then writes the message.
 export function openSession({ binary = defaultBinary(), spawnFn = spawn, cwd, selection, sessionId, resume = false,
-  access = { level: 'text' }, controlTimeoutMs = 20000, pacer = null }) {
-  const child = spawnFn(binary, turnArguments({ selection, sessionId, resume, access, pacer }),
+  access = { level: 'text' }, controlTimeoutMs = 20000, pacer = null, memory = '' }) {
+  const child = spawnFn(binary, turnArguments({ selection, sessionId, resume, access, pacer, memory }),
     { cwd, shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnvironment() })
   const waiters = new Map()
   const listeners = new Set()

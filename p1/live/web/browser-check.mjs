@@ -110,7 +110,7 @@ async function withSurface(server, profile, body) {
             context: ['chars','effort','lines','model','revision','seat','summary','type'], summarize: ['revision','type'],
             schedulesave: ['revision','schedule','type'], scheduledelete: ['id','revision','type'], schedulerun: ['id','revision','type'],
             isolation: ['mode','revision','type'], worktree: ['action','revision','task','type'], preview: ['command','revision','type','url'],
-            web: ['enabled','revision','seat','type'], autoresume: ['enabled','revision','type'], queuefront: ['id','revision','type'],
+            web: ['enabled','revision','seat','type'], desktopmemory: ['enabled','revision','seat','type'], autoresume: ['enabled','revision','type'], queuefront: ['id','revision','type'],
             verifymode: ['mode','revision','type'], verify: ['revision','seat','task','type'], fixfrom: ['revision','task','type'],
             triggersave: ['revision','trigger','type'], triggerdelete: ['id','revision','type'], triggerrun: ['id','revision','type'],
             suggest: ['revision','seat','type'], consensus: ['revision','text','type'], consensusact: ['action','note','ref','revision','seat','type']
@@ -703,6 +703,11 @@ async function checkBoard(directory, profile) {
     // The web switch is one checkbox per seat, on the record.
     await page.locator('#web-claude').check()
     await expect(page.locator('#events li[data-kind=web]')).toContainText('网页搜索')
+    // Desktop memory: a switch only where the seat's client can bring it.
+    await expect(page.locator('#desktop-memory-claude')).toBeVisible()
+    await expect(page.locator('#desktop-memory-neon')).toBeHidden()
+    await page.locator('#desktop-memory-codex').check()
+    await expect(page.locator('#events li[data-kind=desktopmemory]')).toContainText('只读，不生成新记忆')
     await page.locator('#access-claude').selectOption('write')
     await tab(page,'room')
     await page.locator('#verify-mode').selectOption('auto')
@@ -789,7 +794,7 @@ async function checkBoard(directory, profile) {
     await page.locator('#file-force').click()
     await expect(page.locator('#file-edit-bar')).toBeHidden()
     assert.equal(readFileSync(join(directory, 'workspace', 'notes.md'), 'utf8'), '我的版本\n')
-    assert.deepEqual(uiPosts(calls),['select','select','select','web','access','verifymode','ask','fixfrom','triggersave','suggest','ask','autoresume'])
+    assert.deepEqual(uiPosts(calls),['select','select','select','web','desktopmemory','access','verifymode','ask','fixfrom','triggersave','suggest','ask','autoresume'])
   })
 }
 

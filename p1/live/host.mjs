@@ -97,7 +97,7 @@ const commands = {
   approveplan: ['type','revision','ref','note'], dropplan: ['type','revision','ref'], context: ['type','revision','lines','chars','summary','seat','model','effort'], summarize: ['type','revision'],
   schedulesave: ['type','revision','schedule'], scheduledelete: ['type','revision','id'], schedulerun: ['type','revision','id'], isolation: ['type','revision','mode'],
   worktree: ['type','revision','task','action'], preview: ['type','revision','command','url'],
-  web: ['type','revision','seat','enabled'], autoresume: ['type','revision','enabled'], queuefront: ['type','revision','id'],
+  web: ['type','revision','seat','enabled'], desktopmemory: ['type','revision','seat','enabled'], autoresume: ['type','revision','enabled'], queuefront: ['type','revision','id'],
   verifymode: ['type','revision','mode'], verify: ['type','revision','task','seat'], fixfrom: ['type','revision','task'],
   triggersave: ['type','revision','trigger'], triggerdelete: ['type','revision','id'], triggerrun: ['type','revision','id'],
   suggest: ['type','revision','seat'], consensus: ['type','revision','text'], consensusact: ['type','revision','ref','action','seat','note'],
@@ -115,7 +115,7 @@ export function checkCommand(cmd) {
   if (Object.hasOwn(cmd,'plan') && typeof cmd.plan !== 'boolean') return false
   if (allowed.includes('seat') && !['neon','claude','codex'].includes(cmd.seat) && !(['chair', 'verify', 'suggest', 'consensusact'].includes(cmd.type) && cmd.seat === '')) return false
   if (cmd.type === 'credits') return typeof cmd.allow === 'boolean'
-  if (cmd.type === 'auto' || cmd.type === 'web' || cmd.type === 'autoresume') return typeof cmd.enabled === 'boolean'
+  if (cmd.type === 'auto' || cmd.type === 'web' || cmd.type === 'desktopmemory' || cmd.type === 'autoresume') return typeof cmd.enabled === 'boolean'
   if (cmd.type === 'verifymode') return ['off','auto','strict'].includes(cmd.mode)
   if (cmd.type === 'consensusact') return shortText(cmd.ref, 64) && cmd.ref.length > 0 && ['execute','more','adopt','drop'].includes(cmd.action) && typeof cmd.note === 'string' && cmd.note.length <= 4000
   if (cmd.type === 'verify' || cmd.type === 'fixfrom') return shortText(cmd.task, 64) && cmd.task.length > 0

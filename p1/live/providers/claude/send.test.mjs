@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createClaudeSeat } from './index.mjs'
@@ -126,7 +126,8 @@ async function turn(t, changes = {}, { probe = {}, execute = {} } = {}) {
 }
 
 test('launch uses stream-json input, a whitelisted environment, no tools, no MCP and the stated model and effort', () => {
-  assert.deepEqual(Object.keys(cleanEnvironment()).sort(), ['DISABLE_AUTOUPDATER', 'HOME', 'LANG', 'LOGNAME', 'PATH', 'USER'])
+  assert.deepEqual(Object.keys(cleanEnvironment()).sort(), ['CLAUDE_CODE_DISABLE_AUTO_MEMORY', 'DISABLE_AUTOUPDATER', 'HOME', 'LANG', 'LOGNAME', 'PATH', 'USER'])
+  assert.equal(cleanEnvironment().CLAUDE_CODE_DISABLE_AUTO_MEMORY, '1')
   const args = turnArguments({ selection, sessionId: 'S' })
   for (const [flag, value] of [['--tools', ''], ['--model', model], ['--effort', 'high'], ['--session-id', 'S'],
     ['--setting-sources', ''], ['--mcp-config', '{"mcpServers":{}}'], ['--input-format', 'stream-json']]) assert.equal(args[args.indexOf(flag) + 1], value)
@@ -266,6 +267,26 @@ test('a turn with file tools may take several model calls; tool use, commands an
   assert.deepEqual([out.ok, out.text, out.activity], [true, '口令是 42', ['读取 /w/notes.txt', '运行 ls', '被拒绝：读取 /etc/hosts']])
 })
 
+test('on a resumed session only the models this turn called count; totals restored from earlier turns carry no provider', () => {
+  const run = (modelUsage, web = false) => {
+    const reader = createTurnReader({ sessionId: 'S', model, web })
+    reader.push({ type: 'system', subtype: 'init', session_id: 'S', model, apiKeySource: 'none', tools: [], mcp_servers: [] })
+    reader.push({ type: 'assistant', session_id: 'S', parent_tool_use_id: null, message: { model, content: [{ type: 'text', text: '好' }] } })
+    reader.push({ type: 'result', subtype: 'success', is_error: false, session_id: 'S', num_turns: 1, result: '好', modelUsage })
+    return reader.finish()
+  }
+  // As seen on 2026-12-02: an earlier web turn used the helper model; the next turn, without it, was refused.
+  const restored = { inputTokens: 24061, outputTokens: 2210, webSearchRequests: 1, costUSD: 0.0135, contextWindow: 200000 }
+  const kept = run({ [model]: { provider: 'firstParty', contextWindow: 1000000 }, 'claude-haiku-5-5': restored })
+  assert.deepEqual([kept.ok, kept.route.provider, kept.route.helperModels, kept.route.contextWindow], [true, 'firstParty', undefined, 1000000])
+  const helper = run({ [model]: { provider: 'firstParty' }, 'claude-haiku-5-5': { provider: 'firstParty' } }, true)
+  assert.deepEqual([helper.ok, helper.route.helperModels], [true, 'claude-haiku-5-5'])
+  assert.match(run({ [model]: { provider: 'firstParty' }, 'claude-haiku-5-5': { provider: 'bedrock' } }, true).reason, /直连渠道/)
+  assert.match(run({ [model]: { provider: 'firstParty' }, 'claude-haiku-5-5': { provider: 'firstParty' } }).reason, /手选之外的型号/)
+  assert.match(run({ [model]: { ...restored } }).reason, /手选之外的型号/)
+  assert.match(run({ [model]: { provider: undefined, contextWindow: 1 }, x: restored }).reason, /直连渠道/)
+})
+
 test('cancelling asks the CLI to interrupt and reports whether it confirmed; the offline switch keeps the seat closed', async t => {
   const controller = new AbortController()
   let stopped
@@ -397,4 +418,34 @@ test('asked to predict, the seat starts the CLI with prompt suggestions and pass
   const plain = await turn(t, {}, { execute: { onSuggestion: () => guesses.push('x') } })
   assert.ok(!plain.double.log.spawns.at(-1).args.some(arg => arg.startsWith('--prompt-suggestions')))
   assert.equal(guesses.length, 1)
+})
+
+test('desktop memory: the room folders\' Claude Code memory goes into the system prompt of that turn, and the receipt says how much', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'airoom-claude-home-'))
+  t.after(() => rm(home, { force: true, recursive: true }))
+  const folder = join(home, 'Projects', 'AI Room')
+  const memoryDir = join(home, '.claude', 'projects', folder.replace(/[^a-zA-Z0-9]/g, '-'), 'memory')
+  await mkdir(memoryDir, { recursive: true })
+  await writeFile(join(memoryDir, 'MEMORY.md'), '- [中文](reply.md) — 用中文回答')
+  await writeFile(join(memoryDir, 'reply.md'), '所有回复用中文。')
+  const double = fakeCli()
+  const claude = await seat(t, double, { home })
+  assert.match(claude.desktopMemory([folder]), /^找到：AI Room（2 个文件，\d+ 字）。$/)
+  assert.match(claude.desktopMemory([]), /还没附文件夹/)
+  const report = await claude.probe({ selection, access: { level: 'text', desktopMemory: true, memoryFolders: [folder] } })
+  assert.equal(report.state, 'ready')
+  assert.equal(report.facts.desktopMemory, true)
+  const args = double.log.spawns.at(-1).args
+  const prompt = args[args.indexOf('--append-system-prompt') + 1]
+  assert.match(prompt, /^你在 AI Room 群聊里担任 Claude 席位。[\s\S]*只读地带进来[\s\S]*### MEMORY\.md[\s\S]*所有回复用中文。/)
+  assert.equal(double.log.spawns.at(-1).options.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, '1')
+  const permit = await report.authorize({ taskId: 'T', opId: 'T/claude', selection, scope: 'single' })
+  const result = await permit.execute({ text: '测试', handoffs: [] })
+  assert.equal(result.text, '收到')
+  assert.deepEqual([result.route.desktopMemory, result.route.memorySources, result.route.memoryChars > 20], [true, 1, true])
+  // Switched off, nothing of it reaches the CLI.
+  const plain = await turn(t)
+  const plainPrompt = plain.double.log.spawns.at(-1).args
+  assert.ok(!plainPrompt[plainPrompt.indexOf('--append-system-prompt') + 1].includes('只读地带进来'))
+  assert.equal(plain.result.route.desktopMemory, undefined)
 })

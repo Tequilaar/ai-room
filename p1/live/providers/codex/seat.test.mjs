@@ -34,11 +34,23 @@ function fakeServer(changes = {}) {
         log.methods.push(message.method)
         const reply = result => send({ id: message.id, result })
         switch (message.method) {
-          case 'initialize': reply({}); break
+          case 'initialize': log.experimental = message.params?.capabilities?.experimentalApi === true; reply({}); break
           case 'account/read': reply({ requiresOpenaiAuth: true, account: changes.account ?? { type: 'chatgpt', planType: 'plus', email: 'not-kept@example.invalid' } }); break
           case 'mcpServerStatus/list':
             reply({ data: (changes.mcp ?? [{ name: 'pacer_progress', tools: { report_progress: {} } }, { name: 'wallet', tools: {} }]), nextCursor: null }); break
-          case 'config/read': reply({ config: { web_search: changes.webSearch ?? /web_search="(\w+)"/.exec(args.join(' '))?.[1] ?? null } }); break
+          case 'config/read': {
+            const joined = args.join(' ')
+            const memoriesOn = !/--disable memories\b/.test(joined)
+            reply({ config: { web_search: changes.webSearch ?? /web_search="(\w+)"/.exec(joined)?.[1] ?? null, features: { memories: changes.memoriesFeature ?? memoriesOn },
+              memories: changes.memoryConfig ?? { generate_memories: !/memories\.generate_memories=false/.test(joined), use_memories: true } } }); break
+          }
+          case 'thread/memory/read': {
+            log.memoryRead = message.params
+            // Like the real app-server: an experimental method, refused unless the connection asked for those.
+            if (changes.memoryReadFails || log.experimental !== true) { send({ id: message.id, error: { code: -32600, message: 'requires experimentalApi capability' } }); break }
+            const on = !/--disable memories\b/.test(args.join(' '))
+            reply({ summary: changes.memorySummary !== undefined ? changes.memorySummary : on ? '合成的记忆摘要' : null }); break
+          }
           case 'turn/steer':
             log.steer = message.params
             reply({ turnId: 'turn-1' }); break
@@ -52,16 +64,27 @@ function fakeServer(changes = {}) {
             supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }] }, { model: 'no-efforts', supportedReasoningEfforts: [] }], nextCursor: null }); break
           case 'thread/resume':
             if (changes.threadLost) { send({ id: message.id, error: { code: -32000, message: 'not found' } }); break }
-            reply({ thread: { id: message.params.threadId, cwd: message.params.cwd, ...(changes.resumePath ? { path: changes.resumePath } : {}) }, model: changes.resumeModel ?? message.params.model,
+            reply({ thread: { id: message.params.threadId, cwd: message.params.cwd, projectId: changes.resumeProject ?? null, ...(changes.resumePath ? { path: changes.resumePath } : {}) }, model: changes.resumeModel ?? message.params.model,
               reasoningEffort: message.params.config.model_reasoning_effort }); break
           case 'thread/fork':
             log.fork = message.params
             if (changes.forkFails) { send({ id: message.id, error: { code: -32000, message: 'no' } }); break }
             reply({ thread: { id: 'fork-1' } }); break
           case 'thread/unsubscribe': reply({}); break
+          case 'project/list':
+            log.projectLists = (log.projectLists ?? 0) + 1
+            reply({ data: changes.projects ?? [], nextCursor: null }); break
+          case 'project/create':
+            log.projectCreate = message.params
+            reply({ project: { id: 'proj-new', name: message.params.name, roots: message.params.roots } }); break
+          case 'thread/metadata/update':
+            log.metadata = [...(log.metadata ?? []), message.params]
+            reply({}); break
           case 'thread/start':
+            log.threadStarts = [...(log.threadStarts ?? []), message.params]
             log.threadStart = message.params
-            reply({ thread: { id: 'thread-1' }, model: changes.threadModel ?? message.params.model,
+            if (changes.projectGone && message.params.projectId) { send({ id: message.id, error: { code: -32000, message: 'project not found' } }); break }
+            reply({ thread: { id: 'thread-1', projectId: message.params.projectId ?? null }, model: changes.threadModel ?? message.params.model,
               reasoningEffort: changes.threadEffort ?? message.params.config.model_reasoning_effort }); break
           case 'turn/start': {
             // The prediction turn on the ephemeral fork: one answer in the asked shape.
@@ -87,7 +110,7 @@ function fakeServer(changes = {}) {
             note('item/completed', { ...base, item: { type: 'agentMessage', id: 'm1', phase: 'commentary', text: '思考中' } })
             note('item/agentMessage/delta', { ...base, itemId: 'm2', delta: '收' })
             note('item/agentMessage/delta', { ...base, itemId: 'm2', delta: '到' })
-            note('item/completed', { ...base, item: { type: 'agentMessage', id: 'm2', phase: 'final_answer', text: changes.answer ?? '收到' } })
+            note('item/completed', { ...base, item: { type: 'agentMessage', id: 'm2', phase: 'final_answer', text: changes.answer ?? '收到', memoryCitation: changes.citation ?? null } })
             note('turn/completed', { threadId: 'thread-1', turn: { id: 'turn-1', status: changes.turnStatus ?? 'completed', error: null } })
             break
           }
@@ -103,10 +126,10 @@ async function seatWith(t, server, options = {}) {
   t.after(() => rm(cwd, { force: true, recursive: true }))
   return createCodexSeat({ binary: process.execPath, spawnFn: server.spawnFn, cwd, project: join(cwd, 'AI Room 席位'), rpcTimeoutMs: 500, offline: () => false, ...options })
 }
-async function turn(t, changes, signal) {
+async function turn(t, changes, signal, access) {
   const server = fakeServer(changes)
   const seat = await seatWith(t, server)
-  const report = await seat.probe({ selection })
+  const report = await seat.probe({ selection, ...(access ? { access } : {}) })
   assert.equal(report.state, 'ready', report.reason)
   const permit = await report.authorize({ taskId: 'T', opId: 'T/codex', selection })
   const result = permit.execute ? await permit.execute({ text: '测试', handoffs: [], signal }) : null
@@ -452,4 +475,109 @@ test('this turn\'s tokens are its own model calls added up, cached input apart',
   const { result } = await turn(t, { during: [usage(12000, 9000, 300, 120), usage(12500, 12000, 80, 10)] })
   assert.deepEqual([result.route.tokensInput, result.route.tokensCacheRead, result.route.tokensOutput, result.route.tokensThinking, result.route.modelCalls], [3500, 21000, 380, 130, 2])
   assert.equal(result.route.contextUsed, 12580)
+})
+
+test('desktop memory: off keeps the feature off and the thread without memory; on uses it read only and says how much', async t => {
+  const off = argumentsFor('text', [])
+  assert.equal(off[off.indexOf('memories') - 1], '--disable')
+  assert.ok(!off.some(arg => arg.startsWith('memories.')))
+  const on = argumentsFor('text', [], false, true)
+  assert.ok(!on.includes('memories'))
+  assert.ok(on.includes('memories.generate_memories=false') && on.includes('memories.use_memories=true'))
+
+  const plain = await turn(t, {})
+  assert.equal(plain.result.text, '收到')
+  assert.equal(plain.result.route.desktopMemory, undefined)
+  assert.equal(plain.server.log.experimental, true)
+  assert.ok(!plain.server.log.threadStart.developerInstructions.includes('桌面端的记忆'))
+
+  const kept = await turn(t, { citation: { entries: [{ path: 'MEMORY.md', lineStart: 1, lineEnd: 2, note: '不应出现' }], threadIds: [] } }, undefined, { level: 'text', desktopMemory: true })
+  assert.equal(kept.result.text, '收到')
+  assert.deepEqual([kept.result.route.desktopMemory, kept.result.route.memoryChars], [true, '合成的记忆摘要'.length])
+  assert.equal(kept.server.log.experimental, true)
+  assert.equal(kept.server.log.memoryRead.threadId, 'thread-1')
+  assert.ok(kept.server.log.threadStart.developerInstructions.includes('桌面端的记忆'))
+  assert.deepEqual(kept.result.activity, ['参考了桌面端记忆 1 处'])
+  const empty = await turn(t, { memorySummary: null }, undefined, { level: 'text', desktopMemory: true })
+  assert.deepEqual([empty.result.text, empty.result.route.memoryChars], ['收到', 0])
+})
+
+test('desktop memory that is not set the way the switch says stops the seat before anything is sent', async t => {
+  for (const [changes, access, code] of [
+    [{ memoriesFeature: true }, undefined, 'codex_memory_not_set'],
+    [{ memoryConfig: { generate_memories: true, use_memories: true } }, { level: 'text', desktopMemory: true }, 'codex_memory_not_set'],
+    [{ memoriesFeature: false }, { level: 'text', desktopMemory: true }, 'codex_memory_not_set'],
+  ]) {
+    const server = fakeServer(changes)
+    const seat = await seatWith(t, server)
+    const report = await seat.probe({ selection, ...(access ? { access } : {}) })
+    assert.equal(report.code, code)
+    assert.ok(!server.log.methods.includes('turn/start'))
+  }
+  for (const [changes, access, code] of [
+    [{ memoryReadFails: true }, { level: 'text', desktopMemory: true }, 'codex_memory_unreadable'],
+  ]) {
+    const server = fakeServer(changes)
+    const seat = await seatWith(t, server)
+    const report = await seat.probe({ selection, ...(access ? { access } : {}) })
+    assert.equal(report.state, 'ready')
+    const permit = await report.authorize({ taskId: 'T', opId: 'T/codex', selection })
+    assert.equal(permit.code, code)
+    assert.ok(!server.log.methods.includes('turn/start'))
+    await report.dispose()
+  }
+  // Off, the memory read is not offered on the connection; the feature itself was checked off, and the turn goes ahead.
+  const older = await turn(t, { memoryReadFails: true })
+  assert.equal(older.result.text, '收到')
+})
+
+test('the seat files its threads under a project of their own: found by its folder, made once, kept on resume', async t => {
+  const server = fakeServer()
+  const seat = await seatWith(t, server)
+  const first = await seat.probe({ selection })
+  const permit = await first.authorize({ taskId: 'T', opId: 'T/codex', selection })
+  assert.equal(server.log.projectCreate.name, 'AI Room 席位')
+  assert.equal(server.log.projectCreate.roots.length, 1)
+  assert.match(server.log.projectCreate.roots[0].path, /AI Room 席位$/)
+  assert.equal(server.log.threadStart.projectId, 'proj-new')
+  assert.equal(server.log.metadata, undefined)
+  await permit.execute({ text: '测试', handoffs: [] })
+  await first.dispose()
+  // Looked up once per run: the next turn uses the same project without asking again.
+  const second = await seat.probe({ selection })
+  await second.authorize({ taskId: 'T2', opId: 'T2/codex', selection })
+  assert.equal(server.log.projectLists, 1)
+  assert.equal(server.log.threadStart.projectId, 'proj-new')
+  await second.dispose()
+})
+
+test('an existing project with the seat folder is used; a resumed thread outside it is moved in; a missing project never stops the turn', async t => {
+  const found = fakeServer({ projects: [{ id: 'proj-other', name: '别的', roots: [{ path: '/tmp/elsewhere' }] }] })
+  const seat = await seatWith(t, found)
+  const report = await seat.probe({ selection })
+  await report.authorize({ taskId: 'T', opId: 'T/codex', selection })
+  assert.equal(found.log.projectCreate.name, 'AI Room 席位')
+  await report.dispose()
+
+  const server = fakeServer()
+  const cwd = await mkdtemp(join(tmpdir(), 'airoom-codex-seat-'))
+  t.after(() => rm(cwd, { force: true, recursive: true }))
+  const project = join(cwd, 'AI Room 席位')
+  const kept = fakeServer({ projects: [{ id: 'proj-seats', name: '改过名字', roots: [{ path: project }] }], resumeProject: null })
+  const again = createCodexSeat({ binary: process.execPath, spawnFn: kept.spawnFn, cwd, project, rpcTimeoutMs: 500, offline: () => false })
+  const resumed = await again.probe({ selection })
+  const permit = await resumed.authorize({ taskId: 'T', opId: 'T/codex', selection, resumeSessionId: 'thread-old' })
+  assert.equal(permit.resumed, true)
+  assert.equal(kept.log.projectCreate, undefined)
+  assert.deepEqual(kept.log.metadata, [{ threadId: 'thread-old', projectId: 'proj-seats' }])
+  await resumed.dispose()
+
+  const gone = fakeServer({ projects: [{ id: 'proj-gone', name: 'x', roots: [{ path: project }] }], projectGone: true })
+  const third = createCodexSeat({ binary: process.execPath, spawnFn: gone.spawnFn, cwd, project, rpcTimeoutMs: 500, offline: () => false })
+  const r3 = await third.probe({ selection })
+  const p3 = await r3.authorize({ taskId: 'T', opId: 'T/codex', selection })
+  assert.equal(p3.nativeSessionId, 'thread-1')
+  assert.deepEqual(gone.log.threadStarts.map(item => item.projectId ?? null), ['proj-gone', null])
+  assert.equal((await p3.execute({ text: '测试', handoffs: [] })).text, '收到')
+  await r3.dispose()
 })

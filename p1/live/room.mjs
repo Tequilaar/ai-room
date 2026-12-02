@@ -55,7 +55,11 @@ const approvalTimeoutMs = 10 * 60 * 1000
 export const quotaCodes = Object.freeze(['claude_quota_full', 'codex_limit_reached', 'neon_quota_empty'])
 // The room's folders an access covers (a task worktree stands in for the main folder but counts as it).
 const foldersOf = access => access?.roomFolders ?? access?.folders ?? (access?.workspace ? [access.workspace] : [])
-const sameAccess = (a, b) => (a?.level ?? 'text') === (b?.level ?? 'text') && foldersOf(a).join('\n') === foldersOf(b).join('\n') && (a?.web === true) === (b?.web === true)
+const sameAccess = (a, b) => (a?.level ?? 'text') === (b?.level ?? 'text') && foldersOf(a).join('\n') === foldersOf(b).join('\n') && (a?.web === true) === (b?.web === true) &&
+  (a?.desktopMemory === true) === (b?.desktopMemory === true) && (a?.memoryFolders ?? []).join('\n') === (b?.memoryFolders ?? []).join('\n')
+// Seats that can bring Yan's memory from their own desktop app (read only; see each seat). Claude's memory is kept
+// per project folder, so a seat with the switch on is also told the room's folders (memoryFolders).
+export const desktopMemorySeats = Object.freeze(['codex', 'claude'])
 // Checking by another seat: off (only when Yan asks), auto (every task that changed files), strict (auto, and a
 // task's worktree is not merged until another seat has passed it).
 export const verifyModes = Object.freeze(['off', 'auto', 'strict'])
@@ -351,6 +355,10 @@ function apply(view, event, mode) {
     // Per seat: may it use its client's own web search and page reading?
     if (!seats.includes(seat) || typeof event.enabled !== 'boolean' || taskId !== null) throw error('联网设置记录无效。', 503)
     view.web[seat] = event.enabled
+  } else if (kind === 'desktopmemory') {
+    // Per seat: does it bring Yan's memory from its own desktop app?
+    if (!desktopMemorySeats.includes(seat) || typeof event.enabled !== 'boolean' || taskId !== null) throw error('桌面端记忆设置记录无效。', 503)
+    view.desktopMemory[seat] = event.enabled
   } else if (kind === 'autoresume') {
     if (taskId !== null || typeof event.enabled !== 'boolean') throw error('排队续跑设置记录无效。', 503)
     view.autoResume = event.enabled
@@ -594,6 +602,8 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
   // Display names come from the shared profile (Yan may rename seats); the built-in names are the fallback.
   const shown = () => { try { return { ...names, ...(profile?.names?.() ?? {}) } } catch { return { ...names } } }
   const nameOf = seat => shown()[seat] ?? seat
+  // What Claude's desktop-memory switch finds for the room's folders, as one sentence (read only, no model call).
+  const memoryFound = () => { try { return providers.claude?.desktopMemory?.([...view.folders]) ?? '' } catch { return '' } }
   const aliases = () => Object.fromEntries(seats.map(seat => [seat, [shown()[seat]]]))
   if (!['local', 'protocol-fixture'].includes(mode)) throw error('不支持的房间模式。', 400)
   const { db, lock } = openLedger(directory, mode)
@@ -601,7 +611,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
   let view = { selections: bySeat(null), credits: bySeat(false), auto: bySeat(false), access: bySeat('text'),
     folders: [], mentions: false, roles: structuredClone(defaultRoles), router: { ...defaultRouter }, memory: [], undone: [], reverted: [], revised: [],
     context: { ...defaultContext }, summarizer: { ...defaultRouter }, summary: null, schedules: [], isolation: 'none', worktrees: {}, preview: { command: '', url: '' },
-    web: bySeat(false), autoResume: false, triggers: [], verify: 'off', verdicts: {}, suggest: null, deliberations: {}, usage: Object.fromEntries(seats.map(seat => [seat, noUsage()])),
+    web: bySeat(false), desktopMemory: bySeat(false), autoResume: false, triggers: [], verify: 'off', verdicts: {}, suggest: null, deliberations: {}, usage: Object.fromEntries(seats.map(seat => [seat, noUsage()])),
     fallback: false, chair: null, scene: structuredClone(defaultScene), queue: [], events: [], task: null }
   const defaultWorkspace = join(directory, 'workspace')
   const snapshots = createSnapshots(join(directory, 'snapshots.git'))
@@ -669,7 +679,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       event.actor = ['memory','approval','approval_result','steered'].includes(event.kind) ? event.by ?? 'yan'
         : ['queued','original'].includes(event.kind) && event.mentionedBy ? event.mentionedBy.seat
         : ['message','original','selection','credits','auto','access','workspace','mentions','roles','router','resume','abort','queued','exported','fallback','chair','scene',
-          'folders','reverted','revised','context','schedules','isolation','preview','plan_dropped','web','autoresume','triggers','verifymode','requeued','suggestmode'].includes(event.kind) || (event.kind === 'worktree' && event.action !== 'created') ||
+          'folders','reverted','revised','context','schedules','isolation','preview','plan_dropped','web','desktopmemory','autoresume','triggers','verifymode','requeued','suggestmode'].includes(event.kind) || (event.kind === 'worktree' && event.action !== 'created') ||
           (event.kind === 'session' && !event.auto) || (event.kind === 'unqueued' && event.byYan) ? 'yan'
         : ['artifact','handoff'].includes(event.kind) ? event.seat : 'system'
       if (via && event.actor === 'yan') event.via = via
@@ -733,10 +743,11 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
   const personaOf = seat => view.scene?.personas?.[seat] ?? ''
   const personaKey = seat => personaOf(seat) ? createHash('sha256').update(personaOf(seat)).digest('hex').slice(0, 16) : null
   const roomFolders = () => view.folders.length ? [...view.folders] : [defaultWorkspace]
+  const memoryAccess = seat => view.desktopMemory[seat] !== true ? {} : { desktopMemory: true, ...(seat === 'claude' ? { memoryFolders: [...view.folders] } : {}) }
   // A task with its own worktree works there instead of the main folder; the other folders stay as they are.
   function accessOf(seat, task = view.task) {
     const level = view.access[seat] ?? 'text'
-    const web = view.web[seat] === true ? { web: true } : {}
+    const web = { ...(view.web[seat] === true ? { web: true } : {}), ...memoryAccess(seat) }
     if (level === 'text') return { level, ...web }
     const folders = roomFolders()
     // A seat checking another task's work looks at that task's worktree.
@@ -1076,7 +1087,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
     // So does a seat that is talking a plan through: nothing is done until the plan is settled and Yan approves it.
     const deliberating = view.task.scope === 'round' && Boolean(view.task.consensus)
     const accessFor = () => {
-      if (textOnly) return { level: 'text', ...(view.web[seat] === true ? { web: true } : {}) }
+      if (textOnly) return { level: 'text', ...(view.web[seat] === true ? { web: true } : {}), ...memoryAccess(seat) }
       const own = accessOf(seat)
       return (verifying || deliberating) && ['write', 'ask'].includes(own.level) ? { ...own, level: 'read' } : own
     }
@@ -1156,7 +1167,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
     commit({ kind:'dispatch', opId, selection, text:'已登记本次派发意图。', refs:inputs, ...(allowCredits ? {allowCredits} : {}),
       ...(member ? {seat} : {}), ...(personaKey(seat) ? {persona:personaKey(seat)} : {}),
       ...(resumed ? {resumed} : {}), ...(context?.lines.length ? {contextLines:context.lines.length} : {}),
-      ...(access.level !== 'text' || access.web ? {access} : {}),
+      ...(access.level !== 'text' || access.web || access.desktopMemory ? {access} : {}),
       ...(boundSession ? {nativeSessionId:boundSession,selectionEvidence:preflightEvidence} : {}) })
     const dispatchId = view.events.at(-1).event_id
     const startedAt = view.events.at(-1).at
@@ -1166,7 +1177,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       if (reported || !onRun) return
       reported = true
       try { onRun({ seat, opId, taskId, scope:view.task?.scope ?? 'relay', state, model:selection.model, effort:selection.effort, sessionId:boundSession, startedAt,
-        finishedAt:new Date().toISOString(), access:access.level, web:access.web === true, ...facts }) } catch {}
+        finishedAt:new Date().toISOString(), access:access.level, web:access.web === true, desktopMemory:access.desktopMemory === true, ...facts }) } catch {}
     }
     // Yan may stop this one reply without stopping the rest of the task (in a simultaneous chat) or the task.
     const own = new AbortController()
@@ -1953,6 +1964,8 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
         if (list.join('\n') !== view.folders.join('\n')) {
           commit({ kind:'folders', taskId:null, seat:null, opId:null, list,
             text: list.length ? '房间的文件夹：' + list.map((path, i) => (i ? '' : '（主）') + path).join('、') : '房间的文件夹：用默认的 ' + defaultWorkspace })
+          // Claude's desktop memory follows the folders; say what it brings now.
+          if (view.desktopMemory.claude === true) commit({ kind:'notice', taskId:null, seat:'claude', opId:null, text:nameOf('claude') + '的桌面端记忆跟着文件夹换了：' + memoryFound() })
         }
         break
       }
@@ -2233,6 +2246,16 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
         if (view.web[cmd.seat] !== cmd.enabled) {
           commit({ kind:'web', seat:cmd.seat, taskId:null, opId:null, enabled:cmd.enabled,
             text:cmd.enabled ? '这一席可以用它客户端自带的网页搜索和网页读取查资料（命令仍然不联网）。' : '这一席不联网。' })
+          lastChecks.delete(cmd.seat)
+        }
+        break
+      case 'desktopmemory':
+        if (!desktopMemorySeats.includes(cmd.seat) || typeof cmd.enabled !== 'boolean') throw error('这一席不能带桌面端记忆。',400)
+        if (view.desktopMemory[cmd.seat] !== cmd.enabled) {
+          commit({ kind:'desktopmemory', seat:cmd.seat, taskId:null, opId:null, enabled:cmd.enabled,
+            text:!cmd.enabled ? nameOf(cmd.seat) + '不带桌面端记忆，从下一条起开新会话。'
+              : cmd.seat === 'claude' ? nameOf(cmd.seat) + '带上你在 Claude Code 里为这个房间的文件夹存的记忆（只读，每轮按最新的带），从下一条起开新会话。' + memoryFound()
+              : nameOf(cmd.seat) + '带上你在它桌面端的记忆（只读，不生成新记忆），从下一条起开新会话。' })
           lastChecks.delete(cmd.seat)
         }
         break

@@ -33,7 +33,7 @@ const kinds = {
   approval: '请求批准', approval_result: '批准结果', steered: '中途补充', handover: '额度转交', substituted: '换人接替', fallback: '转交设置', chair: '评审主席',
   folders: '文件夹', reverted: '撤销单个文件', revised: '改写', context: '上下文设置', summary: '房间摘要', schedules: '定时任务', scheduled: '定时发出',
   isolation: '改动隔离', worktree: 'worktree', preview: '预览设置', plan_dropped: '计划搁置',
-  consensus: '商议', suggestmode: '预测设置', web: '联网设置', autoresume: '排队设置', triggers: '事件触发', triggered: '事件触发', verifymode: '验收设置', verified: '验收', requeued: '排队'
+  consensus: '商议', suggestmode: '预测设置', web: '联网设置', desktopmemory: '记忆设置', autoresume: '排队设置', triggers: '事件触发', triggered: '事件触发', verifymode: '验收设置', verified: '验收', requeued: '排队'
 }
 // Conversation records get a full body; the room's own bookkeeping is one line each.
 const talk = new Set(['original', 'message', 'artifact', 'queued'])
@@ -72,6 +72,12 @@ const webNotes = {
 const catalogRequested = new Set()
 const accessLabels = { text: '只回文字', read: '可读工作文件夹', ask: '可读写，改动和命令先问我', write: '可读写工作文件夹' }
 const askingSeats = ['neon', 'claude', 'codex']
+// Seats that can bring Yan's memory from their own desktop app (the room checks this too).
+const desktopMemorySeats = ['codex', 'claude']
+const memoryNotes = {
+  claude: '开：把这个房间所附文件夹在 Claude Code 里存的记忆（MEMORY.md 和同一文件夹里的记忆文件，只读）交给 Claude，每轮按最新的带上；没附文件夹或文件夹还没有记忆时没有可带的。另外两席会看到它的回复。',
+  codex: '开：用你在 Codex 桌面端已有的记忆（只读，不生成新记忆，发送前核对）。每次开新会话会多带约一万多 token 的记忆摘要；另外两席会看到它的回复。',
+}
 const seatFields = new Map()
 const rosterLines = new Map()
 let snapshot = null
@@ -292,6 +298,17 @@ function initSeats() {
     webLine.append(webBox, elt('span', '', '可以联网查资料'))
     webBox.addEventListener('change', () => mutate({ type: 'web', seat, enabled: webBox.checked }))
     const webNote = elt('small', '', webNotes[seat])
+    // Desktop memory: only for the seats whose client can bring it.
+    const memoryLine = elt('label', 'check')
+    const memoryBox = elt('input')
+    memoryBox.type = 'checkbox'
+    memoryBox.id = 'desktop-memory-' + seat
+    memoryBox.disabled = true
+    memoryBox.setAttribute('aria-label', nameOf(seat) + ' 带上桌面端记忆')
+    memoryLine.append(memoryBox, elt('span', '', '带上桌面端记忆'))
+    memoryBox.addEventListener('change', () => mutate({ type: 'desktopmemory', seat, enabled: memoryBox.checked }))
+    const memoryNote = elt('small', '', memoryNotes[seat] ?? '')
+    memoryLine.hidden = memoryNote.hidden = !desktopMemorySeats.includes(seat)
     const autoLine = elt('label', 'check')
     const autoBox = elt('input')
     autoBox.type = 'checkbox'
@@ -299,12 +316,12 @@ function initSeats() {
     autoBox.disabled = true
     autoBox.setAttribute('aria-label', nameOf(seat) + ' 群聊发言时主动参与')
     autoLine.append(autoBox, elt('span', '', '群聊发言时主动参与'))
-    form.append(heading, identity, provider, selected, quota, contextLine, meter, modelLabel, foot, catalogLine, accessLabel, webLine, webNote, sessionLine, autoLine, elt('small', '', autoNote), creditsLine, creditsNote)
+    form.append(heading, identity, provider, selected, quota, contextLine, meter, modelLabel, foot, catalogLine, accessLabel, webLine, webNote, memoryLine, memoryNote, sessionLine, autoLine, elt('small', '', autoNote), creditsLine, creditsNote)
     byId('settings').append(form)
     // Who answers is now set by the scene; the old per-seat switch stays for the terminal only.
     autoLine.hidden = true
     autoLine.nextElementSibling && (autoLine.nextElementSibling.hidden = true)
-    const fields = { model, effort, modelPick, effortPick, catalogNote, reload, quota, auto: autoBox, access: accessPick, web: webBox, useList: false,
+    const fields = { model, effort, modelPick, effortPick, catalogNote, reload, quota, auto: autoBox, access: accessPick, web: webBox, desktopMemory: memoryBox, useList: false,
       headingName, nameInput, nameSave, pick, reset, contextLine, meter, meterFill,
       selected, provider, save, credits, session, fresh, dirty: false }
     autoBox.addEventListener('change', () => mutate({ type: 'auto', seat, enabled: autoBox.checked }))
@@ -484,6 +501,7 @@ function updateButtons() {
     f.auto.disabled = locked
     f.access.disabled = locked
     f.web.disabled = locked
+    f.desktopMemory.disabled = locked || !desktopMemorySeats.includes(seat)
     f.reload.disabled = !token || !snapshot || f.catalogNote.textContent.startsWith('正在读取')
     f.credits.disabled = locked
     f.fresh.disabled = locked || snapshot?.sessions?.[seat]?.continues !== true
@@ -1144,6 +1162,7 @@ function apply(data, force = false) {
     f.auto.checked = data.auto?.[seat] === true
     f.access.value = data.access?.[seat] ?? 'text'
     f.web.checked = data.web?.[seat] === true
+    f.desktopMemory.checked = data.desktopMemory?.[seat] === true
     f.quota.textContent = quotaText(seat, data)
     const use = data.contextUse?.[seat]
     const kilo = n => n >= 1000 ? Math.round(n / 1000) + 'k' : String(n)

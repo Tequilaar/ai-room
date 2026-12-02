@@ -77,6 +77,77 @@ test('the web switch is part of a seat\'s access, in chat as well, and changing 
   assert.match(state.events.findLast(e => e.kind === 'web').text, /不联网/)
 })
 
+test('desktop memory is a per-seat switch for the seats that can bring it; it travels with access and a change starts a new session', async t => {
+  const directory = await temporary(t)
+  const { providers, seen } = seatsDouble()
+  const room = await openRoom({ directory, providers })
+  t.after(() => room.close())
+  await choose(room)
+  assert.deepEqual((await room.snapshot()).desktopMemory, { neon: false, claude: false, codex: false })
+  // Codex and Claude can bring their desktop memory; Neon cannot.
+  await assert.rejects(command(room, { type: 'desktopmemory', seat: 'neon', enabled: true }), /不能带桌面端记忆/)
+  await command(room, { type: 'ask', seat: 'codex', text: '第一条' }); await room.whenIdle()
+  assert.deepEqual(seen.at(-1).access, { level: 'text' })
+  await command(room, { type: 'desktopmemory', seat: 'codex', enabled: true })
+  let state = await room.snapshot()
+  assert.equal(state.desktopMemory.codex, true)
+  assert.equal(state.sessions.codex.continues, false)
+  assert.match(state.events.findLast(e => e.kind === 'desktopmemory').text, /只读，不生成新记忆/)
+  assert.equal(state.events.findLast(e => e.kind === 'desktopmemory').actor, 'yan')
+  await command(room, { type: 'ask', seat: 'codex', text: '第二条' }); await room.whenIdle()
+  assert.deepEqual(seen.at(-1).access, { level: 'text', desktopMemory: true })
+  state = await room.snapshot()
+  assert.deepEqual(state.events.findLast(e => e.kind === 'dispatch').access, { level: 'text', desktopMemory: true })
+  // The session opened with memory is continued while the switch stays on, in chat too.
+  assert.equal(state.sessions.codex.continues, true)
+  await command(room, { type: 'say', text: '大家好' }); await room.whenIdle()
+  assert.deepEqual(Object.fromEntries(seen.slice(-3).map(item => [item.seat, item.access])), { neon: { level: 'text' }, claude: { level: 'text' }, codex: { level: 'text', desktopMemory: true } })
+  // With file access the switch rides along with the folders.
+  await command(room, { type: 'access', seat: 'codex', level: 'read' })
+  await command(room, { type: 'ask', seat: 'codex', text: '看文件' }); await room.whenIdle()
+  assert.equal(seen.at(-1).access.level, 'read')
+  assert.equal(seen.at(-1).access.desktopMemory, true)
+  await command(room, { type: 'desktopmemory', seat: 'codex', enabled: false })
+  state = await room.snapshot()
+  assert.equal(state.sessions.codex.continues, false)
+  assert.match(state.events.findLast(e => e.kind === 'desktopmemory').text, /不带桌面端记忆/)
+  // The switch survives reopening the room (it is in the ledger).
+  await command(room, { type: 'desktopmemory', seat: 'codex', enabled: true })
+  await room.close()
+  const again = await openRoom({ directory, providers })
+  t.after(() => again.close())
+  assert.equal((await again.snapshot()).desktopMemory.codex, true)
+})
+
+test('Claude\'s desktop memory follows the room\'s folders: they ride along in its access, and a change of folders says what it brings', async t => {
+  const directory = await temporary(t)
+  const folder = await workFolder(t)
+  const { providers, seen } = seatsDouble()
+  const asked = []
+  providers.claude.desktopMemory = folders => { asked.push(folders); return folders.length ? '找到：测试（1 个文件，10 字）。' : '这个房间还没附文件夹，暂时没有可带的。' }
+  const room = await openRoom({ directory, providers })
+  t.after(() => room.close())
+  await choose(room)
+  await command(room, { type: 'desktopmemory', seat: 'claude', enabled: true })
+  let state = await room.snapshot()
+  assert.match(state.events.findLast(e => e.kind === 'desktopmemory').text, /Claude Code 里为这个房间的文件夹存的记忆[\s\S]*还没附文件夹/)
+  await command(room, { type: 'ask', seat: 'claude', text: '你记得什么' }); await room.whenIdle()
+  assert.deepEqual(seen.at(-1).access, { level: 'text', desktopMemory: true, memoryFolders: [] })
+  assert.equal((await room.snapshot()).sessions.claude.continues, true)
+  await command(room, { type: 'folders', list: [folder] })
+  state = await room.snapshot()
+  assert.match(state.events.findLast(e => e.kind === 'notice').text, /桌面端记忆跟着文件夹换了：找到：测试/)
+  assert.deepEqual(asked.at(-1), [folder])
+  // Other folders, other memory: the next turn is a new session that carries them.
+  assert.equal(state.sessions.claude.continues, false)
+  await command(room, { type: 'ask', seat: 'claude', text: '现在呢' }); await room.whenIdle()
+  assert.deepEqual(seen.at(-1).access, { level: 'text', desktopMemory: true, memoryFolders: [folder] })
+  // Codex is told no folders: its memory is not kept per folder.
+  await command(room, { type: 'desktopmemory', seat: 'codex', enabled: true })
+  await command(room, { type: 'ask', seat: 'codex', text: '你呢' }); await room.whenIdle()
+  assert.deepEqual(seen.at(-1).access, { level: 'text', desktopMemory: true })
+})
+
 test('checking by another seat: never the author, read only, the verdict is recorded, and work that failed goes back', async t => {
   const folder = await workFolder(t)
   const directory = await temporary(t)
@@ -378,11 +449,11 @@ test('every finished run is one line for other programs: what ran and what it co
 
 test('the page may only send the new commands in their exact shape', async () => {
   const { checkCommand } = await import('./host.mjs')
-  const ok = [{ type: 'web', revision: 1, seat: 'neon', enabled: true }, { type: 'autoresume', revision: 1, enabled: false }, { type: 'queuefront', revision: 1, id: 'evt-3' },
+  const ok = [{ type: 'web', revision: 1, seat: 'neon', enabled: true }, { type: 'desktopmemory', revision: 1, seat: 'codex', enabled: false }, { type: 'autoresume', revision: 1, enabled: false }, { type: 'queuefront', revision: 1, id: 'evt-3' },
     { type: 'verifymode', revision: 1, mode: 'strict' }, { type: 'verify', revision: 1, task: 'abc', seat: '' }, { type: 'verify', revision: 1, task: 'abc', seat: 'codex' },
     { type: 'fixfrom', revision: 1, task: 'abc' }, { type: 'triggersave', revision: 1, trigger: { kind: 'webhook', text: 'x' } }, { type: 'triggerdelete', revision: 1, id: 'ci' }, { type: 'triggerrun', revision: 1, id: 'ci' }]
   for (const cmd of ok) assert.equal(checkCommand(cmd), true, JSON.stringify(cmd))
-  const bad = [{ type: 'web', revision: 1, seat: 'gpt', enabled: true }, { type: 'web', revision: 1, seat: 'neon', enabled: 'yes' }, { type: 'web', revision: 1, seat: 'neon' },
+  const bad = [{ type: 'web', revision: 1, seat: 'gpt', enabled: true }, { type: 'desktopmemory', revision: 1, seat: 'codex', enabled: 'on' }, { type: 'desktopmemory', revision: 1, seat: 'codex' }, { type: 'web', revision: 1, seat: 'neon', enabled: 'yes' }, { type: 'web', revision: 1, seat: 'neon' },
     { type: 'autoresume', revision: 1, enabled: 1 }, { type: 'queuefront', revision: 1, id: '' }, { type: 'verifymode', revision: 1, mode: 'always' },
     { type: 'verify', revision: 1, task: '', seat: '' }, { type: 'verify', revision: 1, task: 'abc', seat: 'yan' }, { type: 'fixfrom', revision: 1, task: 'abc', extra: 1 },
     { type: 'triggersave', revision: 1, trigger: 'x' }, { type: 'triggerdelete', revision: 1, id: '../x' }, { type: 'triggerrun', revision: 1 }]

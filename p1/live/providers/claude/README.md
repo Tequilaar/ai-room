@@ -6,7 +6,7 @@
 - **被点名时**运行一次只读的 `claude auth status --json`。必须是 `claude.ai` 登录、Anthropic 直连、有订阅类型、没有 API key 来源。只保留枚举和布尔值，不保留邮箱或组织。
 - **发送前**：`claude --print --verbose --input-format stream-json --output-format stream-json --include-partial-messages --safe-mode --setting-sources '' --tools '' --strict-mcp-config --model <型号> --effort <档位>`，新会话用 `--session-id`，接续用 `--resume`，工作目录是 `p1/live/state/seats/claude/`。进程起来后先不发消息，用控制请求 `initialize`、`get_settings`（生效的型号和档位、沙箱）、`get_usage`（5 小时和 7 天窗口、是否开了超额）核对；生效值和手选不一致、要用命令却没开沙箱、窗口用满且不允许超额时就关掉进程，不发。
 - **发送**：核对通过后在同一个进程里写入这一条用户消息，收到结果就结束输入。取消时发 `interrupt` 控制请求，等 CLI 确认后记一条“已停止”提示。
-- **核对**：启动回执和应答的型号等于手选；API key 来源为 `none`；工具和 MCP 为空；标准速度、Anthropic 直连、单次模型调用；动用了超额时按房间的 credits 设置决定是否采用。接续的会话不存在时，CLI 在发出前就报错，房间记为“没有发出”并让这一席下次开新会话。
+- **核对**：启动回执和应答的型号等于手选；API key 来源为 `none`；工具和 MCP 为空；标准速度、Anthropic 直连、单次模型调用（用量按型号记的 `modelUsage` 是整个会话的累计：接续会话时 CLI 把之前的累计从会话文件里恢复出来，恢复的那几项不带 `provider`。所以只核对带 `provider` 的项，也就是这一轮真正调用过的型号；手选型号必须在其中）；动用了超额时按房间的 credits 设置决定是否采用。接续的会话不存在时，CLI 在发出前就报错，房间记为“没有发出”并让这一席下次开新会话。
 - **型号目录**来自 SDK 的 initialize 握手，不产生模型请求。
 - **回执里的读数**：API key 来源、渠道、速度、5 小时和 7 天窗口用量、是否动用超额。
 
@@ -23,6 +23,8 @@
 此前“发送前先取证”的调查记录在 git 基线提交 `65b3c39` 里。
 
 **联网**（这一席的开关打开时）。工具多出 CLI 自带的 `WebSearch` 和 `WebFetch`，并写进允许规则；只回文字的一档也可以开，这时 `--tools` 只有这两个。命令沙箱不变，命令仍然不联网。`WebFetch` 读网页时 CLI 会用它自己的小模型做摘要，所以这一档允许用量记录里出现手选之外的型号，记在回执的 `helperModels` 里；回复本身的每一帧仍然要来自手选的型号，否则不采用。真实验证 #450–#455。
+
+**桌面端记忆**（这一席的开关打开时）：`memory.mjs` 按 Claude Code 自己的规则找到房间所附每个文件夹的记忆文件夹（路径里非字母数字都换成 `-`；在 git 仓库里时按仓库最上层文件夹；超过 200 个字符时按前 200 个字符找唯一的那个），只读地读出 `MEMORY.md` 和同一文件夹里的其他 `.md`（不跟随链接，单个文件超过 200 KB 不读，总共最多 4 万字），加上 `~/.claude/CLAUDE.md`（有的话），附在 `--append-system-prompt` 后面。每轮都按当时的文件读，所以总是最新的；系统提示不变时走缓存。回执记 `desktopMemory`、`memoryChars`、`memorySources`。Claude Code 自己的自动记忆一直关着（环境里只多一个 `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`），这一席不会读写它自己工作目录下的记忆。
 
 **预测下一句**（房间选了由 Claude 预测时）。启动加 `--prompt-suggestions=true`，CLI 在这一轮的终态之后单独发一帧 `prompt_suggestion`。回复照常在终态时交回房间，进程多留最多 20 秒等这一帧，收到就交给房间并结束进程。真实验证 #492–#498。
 
