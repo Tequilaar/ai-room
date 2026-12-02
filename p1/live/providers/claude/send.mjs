@@ -4,7 +4,7 @@
 // only when the CLI itself reports the same model for the same session.
 import { spawn } from 'node:child_process'
 import { userInfo } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join, normalize } from 'node:path'
 
 export const efforts = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max'])
 // Full model IDs only. An alias such as "sonnet" resolves to another ID and would read as a silent change.
@@ -17,16 +17,28 @@ const seatNotes = {
   text: '你在 AI Room 群聊里担任 Claude 席位。这里没有工具，只用文字回复。',
   read: '你在 AI Room 群聊里担任 Claude 席位。你只能读取房间工作文件夹里的文件，回复用文字。',
   write: '你在 AI Room 群聊里担任 Claude 席位。你可以读取和修改房间工作文件夹里的文件，回复用文字说明你做了什么。',
+  ask: '你在 AI Room 群聊里担任 Claude 席位。你可以读取房间工作文件夹里的文件；修改文件和运行命令前会先请 Yan 批准，被拒绝时换个做法或说明原因。回复用文字说明你做了什么。',
 }
 // Tools per access level. File permissions are scoped to the room's working folder by the CLI's own rules.
 // At the write level Claude may also run commands, but only inside the CLI's own command sandbox
 // (macOS seatbelt): writes limited to its working folders, no unsandboxed fallback.
-export const toolsFor = level => ({ read: ['Read', 'Glob', 'Grep'], write: ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash'] })[level] ?? []
+// At the ask level the same tools are offered, but edits and commands go to Yan first: the CLI asks the host
+// (can_use_tool) for anything its rules do not already allow, and the room shows that as an approval card.
+const writeTools = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash']
+export const toolsFor = level => ({ read: ['Read', 'Glob', 'Grep'], write: writeTools, ask: writeTools })[level] ?? []
 export function permissionSettings(access) {
   const scope = '/' + access.workspace.replace(/\/+$/, '') + '/**'
   const allow = ['Read(' + scope + ')', ...(access.level === 'write' ? ['Edit(' + scope + ')'] : [])]
-  return JSON.stringify({ permissions: { defaultMode: 'dontAsk', allow },
-    ...(access.level === 'write' ? { sandbox: { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false } } : {}) })
+  const commands = access.level === 'write' || access.level === 'ask'
+  return JSON.stringify({ permissions: { defaultMode: access.level === 'ask' ? 'default' : 'dontAsk', allow },
+    ...(commands ? { sandbox: { enabled: true, autoAllowBashIfSandboxed: access.level === 'write', allowUnsandboxedCommands: false } } : {}) })
+}
+// True when a path given by the CLI stays inside the room's working folder.
+export function insideFolder(path, folder) {
+  if (typeof path !== 'string' || !path || typeof folder !== 'string') return false
+  const full = normalize(isAbsolute(path) ? path : join(folder, path))
+  const root = normalize(folder).replace(/\/+$/, '')
+  return full === root || full.startsWith(root + '/')
 }
 
 export function cleanEnvironment() {
@@ -39,7 +51,7 @@ export function turnArguments({ selection, sessionId, resume = false, access = {
   const files = access.level !== 'text' && access.workspace
   return ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', '--include-partial-messages', ...isolation,
     '--tools', files ? toolsFor(access.level).join(',') : '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
-    ...(files ? ['--add-dir', access.workspace, '--permission-mode', 'dontAsk', '--settings', permissionSettings(access)] : []),
+    ...(files ? ['--add-dir', access.workspace, '--permission-mode', access.level === 'ask' ? 'default' : 'dontAsk', '--settings', permissionSettings(access)] : []),
     '--append-system-prompt', seatNotes[files ? access.level : 'text'],
     '--model', selection.model, '--effort', selection.effort, resume ? '--resume' : '--session-id', sessionId]
 }
@@ -91,6 +103,7 @@ export function createTurnReader({ sessionId, model, allowOverage = false, onTex
   let stopped = null
   let sessionLost = false
   let initialised = false
+  let steered = false
   let replied = false
   let result = null
   const route = { apiKeySource: null, provider: null, speed: null, fastMode: null,
@@ -147,7 +160,7 @@ export function createTurnReader({ sessionId, model, allowOverage = false, onTex
       }
       if (frame.subtype !== 'success' || frame.is_error !== false) return stop('官方 CLI 报告本轮未成功')
       // Without tools a turn is one model call; with file tools each tool result adds one.
-      if (!tools.length && frame.num_turns !== 1) return stop('本轮不止一次模型调用')
+      if (!tools.length && !steered && frame.num_turns !== 1) return stop('本轮不止一次模型调用')
       for (const denial of Array.isArray(frame.permission_denials) ? frame.permission_denials : []) {
         activity.push(('被拒绝：' + describe(denial?.tool_name, denial?.tool_input)).slice(0, 300))
       }
@@ -169,7 +182,9 @@ export function createTurnReader({ sessionId, model, allowOverage = false, onTex
     return stopped ? { ok: false, reason: stopped, route: { ...route }, activity: [...activity], ...(sessionLost ? { sessionLost } : {}) }
       : { ok: true, text: result, route: { ...route }, activity: [...activity] }
   }
-  return { push, finish, get stopped() { return stopped } }
+  // A steered turn: the interrupted part is dropped and the reply to the added message is read instead.
+  function restart() { partial = ''; replied = false; result = null; steered = true }
+  return { push, finish, restart, note: line => activity.push(String(line).slice(0, 300)), get stopped() { return stopped } }
 }
 
 function endChild(child) {
@@ -234,13 +249,25 @@ export function openSession({ binary = defaultBinary(), spawnFn = spawn, cwd, se
       waiters.delete(id)
       return wake?.(frame.response)
     }
+    // The CLI asking the host something (a permission prompt). Unanswered kinds are refused.
+    if (frame?.type === 'control_request') {
+      const id = frame.request_id
+      Promise.resolve(session.onRequest?.(frame.request)).catch(() => null).then(answer => {
+        if (closed) return
+        child.stdin.write(JSON.stringify(answer ? { type: 'control_response', response: { subtype: 'success', request_id: id, response: answer } }
+          : { type: 'control_response', response: { subtype: 'error', request_id: id, error: 'not supported by AI Room' } }) + '\n')
+      })
+      return
+    }
+    if (frame?.type === 'control_cancel_request') return
     if (listeners.size) for (const listener of listeners) listener(frame)
     else if (early.length < 50) early.push(frame)
   }))
   child.once('close', fail)
   child.once('error', fail)
   child.stdin.on('error', () => {})
-  return {
+  const session = {
+    onRequest: null,
     control(request) {
       return new Promise(resolve => {
         if (closed) return resolve(null)
@@ -262,6 +289,7 @@ export function openSession({ binary = defaultBinary(), spawnFn = spawn, cwd, se
     close() { fail(); endChild(child) },
     get closed() { return closed },
   }
+  return session
 }
 
 const usageLine = limits => {
@@ -302,11 +330,39 @@ export async function preflight(session, { selection, access = { level: 'text' }
 
 // Writes the message and reads the turn. Resolves with { ok, text | reason, route, activity }; never retries.
 export function sendTurn(session, { selection, sessionId, prompt, signal, allowOverage = false, onText, onStopped,
-  access = { level: 'text' }, timeoutMs = 10 * 60 * 1000 }) {
+  access = { level: 'text' }, timeoutMs = 10 * 60 * 1000, approve, onSteerReady }) {
   return new Promise(resolve => {
     const tools = access.level !== 'text' && access.workspace ? toolsFor(access.level) : []
     const reader = createTurnReader({ sessionId, model: selection.model, allowOverage, onText, tools })
-    let settled = false, ended = null
+    let settled = false, ended = null, steering = null, timer
+    const arm = () => { clearTimeout(timer); timer = setTimeout(() => { ended = '等待回复超时，远端结果未知'; done() }, timeoutMs) }
+    // Permission prompts: outside the folder, or for a seat that may not ask, the answer is no.
+    // Otherwise Yan decides; waiting on Yan does not count against the reply timeout.
+    session.onRequest = async request => {
+      if (request?.subtype !== 'can_use_tool') return null
+      const summary = describe(request.tool_name, request.input)
+      const path = request.input?.file_path ?? request.input?.notebook_path ?? request.input?.path ?? request.blocked_path
+      const outside = path !== undefined && path !== null && !insideFolder(path, access.workspace)
+      if (access.level !== 'ask' || outside || typeof approve !== 'function' || !tools.includes(request.tool_name)) {
+        reader.note('自动拒绝：' + summary)
+        return { behavior: 'deny', message: outside ? '只能在房间的工作文件夹里操作。' : '这一席没有这项权限。' }
+      }
+      clearTimeout(timer)
+      let allowed = false
+      try { allowed = await approve({ tool: request.tool_name, kind: request.tool_name === 'Bash' ? 'command' : 'edit', summary }) === true } catch { allowed = false }
+      if (!settled) arm()
+      reader.note((allowed ? '已允许：' : '已拒绝：') + summary)
+      return allowed ? { behavior: 'allow', updatedInput: request.input }
+        : { behavior: 'deny', message: 'Yan 拒绝了这一步。请换个做法，或说明为什么需要它。' }
+    }
+    // Steering: stop the current reply and continue the same session with what Yan added.
+    onSteerReady?.(async text => {
+      if (settled || steering || typeof text !== 'string' || !text.trim()) return false
+      steering = text
+      const reply = await session.control({ subtype: 'interrupt' })
+      if (reply?.subtype !== 'success') { steering = null; return false }
+      return true
+    })
     const done = () => {
       if (settled) return
       settled = true
@@ -336,9 +392,18 @@ export function sendTurn(session, { selection, sessionId, prompt, signal, allowO
       const outcome = reader.finish()
       resolve({ ok: false, reason: ended, route: outcome.route, activity: outcome.activity })
     }
-    const timer = setTimeout(() => { ended = '等待回复超时，远端结果未知'; done() }, timeoutMs)
+    arm()
     const unlisten = session.listen(frame => {
       if (frame.type === 'transport/closed') return done()
+      if (steering && frame.type === 'result') {
+        const text = steering
+        steering = null
+        reader.restart()
+        reader.note('Yan 中途补充：' + text)
+        session.write({ type: 'user', session_id: sessionId, parent_tool_use_id: null,
+          message: { role: 'user', content: [{ type: 'text', text: '（Yan 在你回复途中补充，请据此继续或调整你的回答）\n' + text }] } })
+        return
+      }
       reader.push(frame)
       if (reader.stopped) return done()
       if (frame.type === 'result') session.end()

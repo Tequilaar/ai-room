@@ -61,13 +61,13 @@ export function createClaudeSeat({ binary = defaultBinary(), spawnFn, cwd = seat
         return {
           provider: 'claude', taskId, opId, model: chosen.model, effort: chosen.effort,
           nativeSessionId: sessionId, selectionEvidence: { model: 'request', effort: 'session' }, resumed,
-          async execute({ text, handoffs, context, onText, onStopped, mentions, askedBy, roles, memory, review, signal: turnSignal }) {
+          async execute({ text, handoffs, context, onText, onStopped, mentions, askedBy, roles, memory, review, approve, onSteerReady, signal: turnSignal }) {
             const reply = { taskId, opId, nativeSessionId: sessionId }
             if (used) return { ...reply, stopped: '同一许可不能发送两次' }
             used = true
             const turn = await sendTurn(session, { selection: chosen, sessionId, signal: turnSignal, onText, onStopped,
               prompt: compose({ seat: 'claude', scope, text, handoffs, context, fresh: !resumed, access: files, mentions, askedBy, roles, memory, review }),
-              allowOverage: allowCredits === true, access: files })
+              allowOverage: allowCredits === true, access: files, approve, onSteerReady })
             if (!turn.ok) return { ...reply, stopped: turn.reason, route: turn.route, activity: turn.activity }
             // The model comes from the reply; the effort was read from the CLI's applied settings before sending.
             return { ...reply, model: chosen.model, effort: facts.effort, text: turn.text, activity: turn.activity,

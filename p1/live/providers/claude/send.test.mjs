@@ -6,7 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createClaudeSeat } from './index.mjs'
-import { cleanEnvironment, createTurnReader, permissionSettings, statusArguments, turnArguments, validSelection } from './send.mjs'
+import { cleanEnvironment, createTurnReader, insideFolder, permissionSettings, statusArguments, turnArguments, validSelection } from './send.mjs'
 
 // A stand-in for the official CLI 2.1.317 in stream-json mode: control requests first, then one user message.
 // The frames follow what the real CLI printed in AI Room's runs. No real IDs.
@@ -16,7 +16,7 @@ const login = { loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstPart
 const argOf = (args, flag) => args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined
 
 function fakeCli(changes = {}) {
-  const log = { spawns: [], requests: [], messages: [], killed: 0 }
+  const log = { spawns: [], requests: [], messages: [], answers: [], killed: 0 }
   const spawnFn = (binary, args, options) => {
     const child = new EventEmitter()
     const call = { binary, args, options }
@@ -60,8 +60,29 @@ function fakeCli(changes = {}) {
           }
           continue
         }
+        if (message.type === 'control_response') { log.answers.push(message.response); answered?.(); continue }
         log.messages.push(message)
         if (changes.hang) continue
+        // Steering: the first message only gets a start and some text, then waits for an interrupt.
+        if (changes.holdFirst && log.messages.length === 1) {
+          send({ type: 'system', subtype: 'init', session_id: sessionId, model, apiKeySource: 'none', tools: [], mcp_servers: [], fast_mode_state: 'off' })
+          send({ type: 'stream_event', session_id: sessionId, parent_tool_use_id: null, event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '先这样' } } })
+          continue
+        }
+        // Permission prompts come before the reply; each waits for the host's answer.
+        const prompts = [...(changes.prompts ?? [])]
+        const ask = () => {
+          const prompt = prompts.shift()
+          if (!prompt) return reply()
+          answered = () => { answered = null; ask() }
+          send({ type: 'control_request', request_id: 'cli-' + prompts.length, request: { subtype: 'can_use_tool', ...prompt } })
+        }
+        ask()
+        continue
+      }
+    })
+    let answered = null
+    const reply = () => {
         const frames = [
           { type: 'system', subtype: 'init', session_id: sessionId, model: changes.initModel ?? model, apiKeySource: changes.apiKeySource ?? 'none',
             tools: changes.tools ?? (argOf(args, '--tools') ? argOf(args, '--tools').split(',') : []), mcp_servers: [], fast_mode_state: 'off' },
@@ -77,8 +98,7 @@ function fakeCli(changes = {}) {
             permission_denials: changes.denials ?? [] },
         ]
         for (const frame of frames) send(frame)
-      }
-    })
+    }
     return child
   }
   return { log, spawnFn }
@@ -259,4 +279,54 @@ test('cancelling asks the CLI to interrupt and reports whether it confirmed; the
   const offline = await seat(t, quiet, { offline: () => true })
   assert.equal((await offline.probe({ selection })).code, 'offline')
   assert.equal(quiet.log.spawns.length, 0)
+})
+
+test('at the ask level the CLI asks before edits and commands: inside the folder Yan decides, outside is refused', async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'airoom-claude-ask-'))
+  t.after(() => rm(folder, { force: true, recursive: true }))
+  const asked = []
+  const approve = async request => { asked.push(request); return request.kind === 'edit' }
+  const { double, result } = await turn(t, { prompts: [
+    { tool_name: 'Write', input: { file_path: join(folder, 'a.txt'), content: 'x' } },
+    { tool_name: 'Bash', input: { command: 'rm -rf build' } },
+    { tool_name: 'Edit', input: { file_path: '/etc/hosts' } }] },
+  { probe: { access: { level: 'ask', workspace: folder } }, execute: { approve } })
+  const args = double.log.spawns.at(-1).args
+  assert.equal(argOf(args, '--permission-mode'), 'default')
+  assert.deepEqual(JSON.parse(argOf(args, '--settings')).permissions.allow, ['Read(/' + folder + '/**)'])
+  assert.equal(JSON.parse(argOf(args, '--settings')).sandbox.autoAllowBashIfSandboxed, false)
+  assert.deepEqual(asked.map(item => [item.kind, item.summary]), [['edit', '写入 ' + join(folder, 'a.txt')], ['command', '运行 rm -rf build']])
+  assert.deepEqual(double.log.answers.map(answer => answer.response.behavior), ['allow', 'deny', 'deny'])
+  assert.equal(double.log.answers[0].response.updatedInput.content, 'x')
+  assert.equal(result.text, '收到')
+  assert.deepEqual(result.activity.filter(line => /允许|拒绝/.test(line)), ['已允许：写入 ' + join(folder, 'a.txt'), '已拒绝：运行 rm -rf build', '自动拒绝：修改 /etc/hosts'])
+  assert.equal(insideFolder(join(folder, '../x'), folder), false)
+})
+
+test('a seat that may only write without asking refuses any permission prompt itself', async t => {
+  const folder = await mkdtemp(join(tmpdir(), 'airoom-claude-write-'))
+  t.after(() => rm(folder, { force: true, recursive: true }))
+  let asked = 0
+  const { double } = await turn(t, { prompts: [{ tool_name: 'Bash', input: { command: 'curl example.invalid' } }] },
+    { probe: { access: { level: 'write', workspace: folder } }, execute: { approve: async () => { asked++; return true } } })
+  assert.equal(asked, 0)
+  assert.equal(double.log.answers[0].response.behavior, 'deny')
+})
+
+test('steering interrupts the reply and continues the same session with what Yan added', async t => {
+  let steer
+  const double = fakeCli({ holdFirst: true })
+  const claude = await seat(t, double)
+  const report = await claude.probe({ selection })
+  const permit = await report.authorize({ taskId: 'T', opId: 'T/claude', selection, scope: 'single' })
+  const texts = []
+  const running = permit.execute({ text: '写一首诗', handoffs: [], onText: text => texts.push(text), onSteerReady: fn => { steer = fn } })
+  while (!texts.length) await new Promise(resolve => setTimeout(resolve, 5))
+  assert.equal(await steer('改成五言'), true)
+  const result = await running
+  assert.equal(result.text, '收到')
+  assert.equal(double.log.messages.length, 2)
+  assert.match(double.log.messages[1].message.content[0].text, /途中补充[\s\S]*改成五言/)
+  assert.ok(result.activity.includes('Yan 中途补充：改成五言'))
+  assert.equal(await steer('再改'), false)
 })

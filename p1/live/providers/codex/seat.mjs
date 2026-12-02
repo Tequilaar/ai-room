@@ -17,6 +17,7 @@ const seatNotes = {
   text: '你在 AI Room 群聊里担任 Codex 席位。只用文字回复，不要运行命令、读写文件或调用任何工具。',
   read: '你在 AI Room 群聊里担任 Codex 席位。你只能在当前工作文件夹里读取文件和运行只读的查看命令，不要修改任何文件，不要访问网络。',
   write: '你在 AI Room 群聊里担任 Codex 席位。你可以在当前工作文件夹里读取和修改文件、运行必要的命令；不要改动这个文件夹以外的文件，不要访问网络。完成后简要说明你改了什么。',
+  ask: '你在 AI Room 群聊里担任 Codex 席位。你可以在当前工作文件夹里读取和修改文件、运行必要的命令，但改文件和运行命令前会先请 Yan 批准；被拒绝时换个做法或说明原因。不要改动这个文件夹以外的文件，不要访问网络。',
 }
 // Shell and exec stay off unless the seat may work with files; everything else that reaches beyond the folder stays off.
 const alwaysOff = ['apps', 'plugins', 'remote_plugin', 'hooks', 'browser_use', 'browser_use_external',
@@ -54,7 +55,10 @@ export const validSelection = selection => explicit(selection?.model) && explici
 const subscriptionPlans = ['go', 'plus', 'pro', 'prolite', 'promax']
 const toolItems = ['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'collabAgentToolCall', 'subAgentActivity',
   'webSearch', 'imageView', 'imageGeneration', 'functionCallOutput']
-const allowedItems = level => ({ read: ['commandExecution', 'fileChange'], write: ['commandExecution', 'fileChange'] })[level] ?? []
+const allowedItems = level => ({ read: ['commandExecution', 'fileChange'], write: ['commandExecution', 'fileChange'], ask: ['commandExecution', 'fileChange'] })[level] ?? []
+// At the ask level Codex asks before commands and file changes (approval policy "untrusted"); Yan answers in the room.
+const policyFor = level => level === 'ask' ? 'untrusted' : 'never'
+const writable = level => level === 'write' || level === 'ask'
 // The one MCP call let through: the user's own Pacer progress report (a percentage shown in the Pacer app).
 const pacerReport = item => item?.type === 'mcpToolCall' && /pacer/i.test(String(item.server)) && item.tool === 'report_progress'
 const changeVerb = kind => ({ add: '新建', delete: '删除', update: '修改' })[kind?.type] ?? '改动'
@@ -85,9 +89,15 @@ function connect(child, timeoutMs) {
       try { message = JSON.parse(line) } catch { return fail() }
       if (typeof message?.method === 'string') {
         if (Object.hasOwn(message, 'id')) {
-          // Approvals, tool calls and token refreshes are never answered on the user's behalf.
-          write({ id: message.id, error: { code: -32601, message: 'Client action is disabled' } })
-          for (const listener of listeners) listener('server/request', { method: message.method, ...(message.params ?? {}) })
+          // Approval requests may be answered by the turn that is running (Yan decides); tool calls,
+          // token refreshes and anything else are never answered on the user's behalf.
+          const refuse = () => {
+            write({ id: message.id, error: { code: -32601, message: 'Client action is disabled' } })
+            for (const listener of listeners) listener('server/request', { method: message.method, ...(message.params ?? {}) })
+          }
+          if (!link.onRequest) refuse()
+          else Promise.resolve(link.onRequest(message.method, message.params ?? {})).catch(() => null)
+            .then(result => result ? write({ id: message.id, result }) : refuse())
         } else for (const listener of listeners) listener(message.method, message.params ?? {})
         continue
       }
@@ -102,7 +112,8 @@ function connect(child, timeoutMs) {
   child.stdin.on('error', fail)
   child.once('error', fail)
   child.once('close', fail)
-  return {
+  const link = {
+    onRequest: null,
     call(method, params) {
       if (closed) return Promise.reject(new Error('codex_transport_closed'))
       const id = ++serial
@@ -123,6 +134,7 @@ function connect(child, timeoutMs) {
       child.kill('SIGTERM')
     },
   }
+  return link
 }
 
 // When the account holds credits, a turn that crosses the plan window would start spending them.
