@@ -490,7 +490,7 @@ async function checkApprove(directory, profile) {
   await withSurface(server,profile,async (page,calls) => {
     await visit(page,server.entry,'protocol-fixture')
     await choose(page,'claude')
-    await expect(page.locator('#access-neon option[value=ask]')).toHaveCount(0)
+    await expect(page.locator('#access-neon option[value=ask]')).toHaveCount(1)
     await page.locator('#access-claude').selectOption('ask')
     await page.locator('#recipient').selectOption('claude')
     await page.locator('#task-text').fill('看看文件夹')

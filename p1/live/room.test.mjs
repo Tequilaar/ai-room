@@ -1112,7 +1112,7 @@ test('a turn with write access is snapshotted; its changes can be undone, and la
   await assert.rejects(command(room,{type:'undo',ref:'evt-1',force:false}),/没有可撤销的改动/)
 })
 
-test('at the ask level a seat waits for Yan: the request and the answer are recorded; Neon cannot be set to ask',async t=>{
+test('at the ask level a seat waits for Yan: the request and the answer are recorded',async t=>{
   const directory=await temporary(t)
   const {providers}=liveProviders()
   const answers=[]
@@ -1124,7 +1124,8 @@ test('at the ask level a seat waits for Yan: the request and the answer are reco
   const room=await openRoom({directory,providers})
   t.after(()=>room.close())
   await choose(room)
-  await assert.rejects(command(room,{type:'access',seat:'neon',level:'ask'}),/不能选“改动前问我”/)
+  await command(room,{type:'access',seat:'neon',level:'ask'})
+  assert.equal((await room.snapshot()).access.neon,'ask')
   await command(room,{type:'access',seat:'claude',level:'ask'})
   await command(room,{type:'ask',seat:'claude',text:'整理一下'})
   const waitFor=async count=>{for(let i=0;i<200;i++){const s=await room.snapshot(); if(s.approvals.length===count) return s; await new Promise(r=>setTimeout(r,5))} throw new Error('no approval')}
@@ -1243,4 +1244,21 @@ test('a review round: blind answers, anonymous reviews of them, then the chair c
   assert.deepEqual(originals[1].labels,{A:'neon',B:'claude',C:'codex'})
   assert.equal(state.task.state,'completed')
   assert.equal(state.events.filter(e=>e.kind==='complete').at(-1).text,'评审：主席汇总完成。')
+})
+
+test('words Neon could not take mid-reply are queued as its next message',async t=>{
+  const directory=await temporary(t)
+  const {providers,seen}=liveProviders()
+  const authorize=providers.neon.authorize
+  let calls=0
+  providers.neon.authorize=async input=>{const permit=await authorize(input); return {...permit,execute:async args=>{
+    const result=await permit.execute(args); return calls++ ? result : {...result,steerMissed:['改短一点']}}}}
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  await choose(room)
+  await command(room,{type:'ask',seat:'neon',text:'写一段'})
+  await room.whenIdle()
+  const state=await room.snapshot()
+  assert.equal(state.events.find(e=>e.kind==='queued').text,'补充给 基米氖：这一轮没来得及接收，排在下一条')
+  assert.deepEqual(seen.map(s=>[s.seat,s.text]),[['neon','写一段'],['neon','（补充上一条）改短一点']])
 })

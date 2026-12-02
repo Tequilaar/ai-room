@@ -156,7 +156,7 @@ test('one turn returns the final answer with model and effort echoed by the sess
   assert.deepEqual(result.route, { quota: '额度窗口已用 41%', login: 'chatgpt', plan: 'plus', limitUsedBefore: '40%', limitUsedAfter: '41%',
     hasCredits: true, creditsBalanceChanged: false, useCredits: false })
   assert.equal(server.log.turnInput.input[0].text, '测试')
-  assert.deepEqual([server.log.turnInput.approvalPolicy, server.log.turnInput.sandboxPolicy.type], ['never', 'readOnly'])
+  assert.deepEqual([server.log.turnInput.approvalPolicy, server.log.turnInput.sandboxPolicy.type], ['untrusted', 'readOnly'])
   assert.equal((await permit.execute({ text: '再来', handoffs: [] })).stopped, '同一许可不能发送两次')
 })
 
@@ -187,8 +187,8 @@ test('a session that echoes another model or effort never receives the message',
 test('rerouting, tools, approvals, failure, spent credits and silence never yield a reply', async t => {
   for (const [changes, pattern] of [
     [{ during: [['model/rerouted', { fromModel: 'fixture-codex', toModel: 'other', reason: 'highRiskCyberActivity' }]] }, /改派到其它型号/],
-    [{ during: [['item/started', { item: { type: 'commandExecution', id: 'c1' } }]] }, /工具调用（commandExecution）/],
-    [{ during: [['server/request', { method: 'item/commandExecution/requestApproval' }]] }, /请求审批或工具调用/],
+    [{ during: [['item/started', { item: { type: 'webSearch', id: 'w1' } }]] }, /工具调用（webSearch）/],
+    [{ during: [['server/request', { method: 'item/tool/requestUserInput' }]] }, /请求审批或工具调用/],
     [{ during: [['error', { willRetry: false, error: { message: 'x' } }]] }, /本轮出错/],
     [{ turnStatus: 'failed' }, /未成功/],
     [{ answer: '  ' }, /没有正文/],
@@ -348,4 +348,24 @@ test('steering adds Yan\'s words to the running turn with turn/steer', async t =
   const result = await running
   await report.dispose()
   assert.ok(result.activity.includes('Yan 中途补充：改短一点'))
+})
+
+test('a text-only seat declines every command or file change before it runs, and the reply is kept', async t => {
+  const server = fakeServer({ during: [
+    ['item/started', { item: { type: 'fileChange', id: 'fc-1', changes: [{ path: '/tmp/x.txt', kind: { type: 'add' } }] } }],
+    ['server/request', { method: 'item/fileChange/requestApproval', params: { itemId: 'fc-1' } }],
+    ['item/completed', { item: { type: 'fileChange', id: 'fc-1', status: 'declined', changes: [{ path: '/tmp/x.txt', kind: { type: 'add' } }] } }]] })
+  const seat = await seatWith(t, server)
+  const report = await seat.probe({ selection })
+  const permit = await report.authorize({ taskId: 'T', opId: 'T/codex', selection })
+  assert.equal(server.log.threadStart.approvalPolicy, 'untrusted')
+  assert.equal(server.log.threadStart.sandbox, 'read-only')
+  const result = await permit.execute({ text: '写个文件', handoffs: [] })
+  await report.dispose()
+  assert.equal(server.log.turnInput.approvalPolicy, 'untrusted')
+  assert.deepEqual(server.log.answers, [{ decision: 'decline' }])
+  assert.equal(result.text, '收到')
+  assert.deepEqual(result.activity, ['已拒绝（只回文字）：修改 /tmp/x.txt'])
+  const ran = await turn(t, { items: [{ type: 'commandExecution', id: 'c-1', status: 'completed', command: 'ls' }] })
+  assert.match(ran.result.stopped, /只回文字的席位执行了工具/)
 })

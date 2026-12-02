@@ -39,8 +39,9 @@ export const isPass = text => typeof text === 'string' && /^[\s`*"'“”「」�
 // What a seat may do besides answering in text, inside the room's working folder.
 // 'ask': may read, write and run commands in the folder, but edits and commands wait for Yan's approval.
 export const accessLevels = Object.freeze(['text', 'read', 'ask', 'write'])
-// Seats whose official client can stop and ask the room before a step (Neon's stream mode cannot).
-export const askingSeats = Object.freeze(['claude', 'codex'])
+// Seats whose official client stops and asks the room before a step: Claude (can_use_tool), Codex (approval
+// requests) and Neon (a PreToolUse hook in its private home).
+export const askingSeats = Object.freeze(['neon', 'claude', 'codex'])
 const approvalTimeoutMs = 10 * 60 * 1000
 // Codes a seat reports when it stopped before sending because its plan quota is used up.
 export const quotaCodes = Object.freeze(['claude_quota_full', 'codex_limit_reached', 'neon_quota_empty'])
@@ -732,10 +733,10 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
         onSteerReady: fn => { if (live?.opId === opId && typeof fn === 'function') live.steer = fn },
         memory: { notes: view.memory.filter(item => !resumed || item.seq > memory.seenThrough).map(({ note, by }) => ({ note, by })), fresh: !resumed },
         // After a pause or abort, the seat reports whether its CLI confirmed that the turn stopped.
-        onStopped: confirmed => {
+        onStopped: (confirmed, note) => {
           if (closing || fault) return
           try { commit({ kind:'notice', taskId:null, seat:null, opId:null, aboutOp:opId,
-            text:names[seat] + (confirmed ? ' 的官方客户端确认已停止被取消的这一轮。' : ' 的官方客户端没有确认是否停止被取消的这一轮。') }) } catch {}
+            text:names[seat] + (typeof note === 'string' && note ? note : confirmed ? ' 的官方客户端确认已停止被取消的这一轮。' : ' 的官方客户端没有确认是否停止被取消的这一轮。') }) } catch {}
         } }), signal)
     } finally { if (live?.opId === opId) live = null }
     // What changed in the folder during the turn, whether or not the reply is adopted.
@@ -748,6 +749,12 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
       } catch { files = null }
     }
     const fail = text => interrupt(text, files ? { files } : undefined)
+    // Words Yan added that the seat could not take mid-reply go to it as its next message.
+    const missed = Array.isArray(result?.steerMissed) ? result.steerMissed.filter(textValue).slice(0, 5) : []
+    if (missed.length && !closing && !fault) {
+      for (const text of missed.reverse()) commit({ kind:'queued', taskId:null, seat:null, opId:null, front:true, hop:0,
+        request:{ type:'ask', seat, text:'（补充上一条）' + text }, text:'补充给 ' + names[seat] + '：这一轮没来得及接收，排在下一条' })
+    }
     signal.throwIfAborted()
     if (result?.taskId !== taskId || result.opId !== opId) {
       fail('回执无法关联本任务及原操作。停止交接，禁止补发。'); return

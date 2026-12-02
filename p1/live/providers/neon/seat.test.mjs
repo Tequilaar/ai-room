@@ -169,13 +169,12 @@ test('the credits switch is passed to agy only when it is turned on for the seat
 
 test('tools, errors, denied actions, another conversation, failure and silence never yield a reply', async t => {
   for (const [changes, pattern] of [
-    [{ steps: [{ step_index: 1, state: 'ACTIVE', step_type: 'tool_call', tool_name: 'run_command' }] }, /工具调用（run_command/],
+    [{ steps: [{ step_index: 1, state: 'DONE', step_type: 'tool_call', tool_name: 'run_command' }] }, /工具调用（run_command/],
     [{ steps: [{ step_index: 1, state: 'DONE', step_type: 'call_mcp_tool' }] }, /未识别的步骤（call_mcp_tool）/],
     [{ steps: [{ step_index: 1, state: 'ERROR', step_type: 'agent_response' }] }, /本轮出错/],
-    [{ steps: [{ step_index: 1, state: 'ERROR', step_type: 'tool', tool_name: 'run_command', tool_info: { parameters: {} } }] }, /不允许的工具调用（run_command/],
+    [{ steps: [{ step_index: 1, state: 'DONE', step_type: 'tool', tool_name: 'run_command', tool_info: { parameters: {} } }] }, /不允许的工具调用（run_command/],
     [{ otherConversation: 'conversation-2' }, /另一个会话/],
     [{ result: { status: 'ERROR' } }, /未成功/],
-    [{ result: { denied_actions: [{ tool: 'run_command' }], response: '' } }, /被拒绝/],
     [{ result: { response: ' \n' } }, /没有正文/],
   ]) {
     const { result } = await turn(t, changes)
@@ -225,11 +224,11 @@ test('with file access the folder is added, edits are accepted only at the write
   assert.match(ok.double.log.inputs[0].message.content[0].text, /你可以读取和修改工作文件夹 \/Users\/someone\/room folder 里的文件/)
   for (const [level, steps, pattern] of [
     ['write', [tool('read_file', '/Users/someone/other/secret.txt', 'ACTIVE')], /工作文件夹以外/],
-    ['read', [tool('write_file', ws + '/x.txt', 'ACTIVE')], /不允许的工具调用（write_file/],
-    ['write', [tool('search_web', ws, 'ACTIVE')], /不允许的工具调用（search_web/],
-    ['write', [{ step_index: 3, state: 'ACTIVE', step_type: 'tool', tool_name: 'call_mcp_tool',
+    ['read', [tool('write_file', ws + '/x.txt', 'DONE')], /不允许的工具调用（write_file/],
+    ['write', [tool('search_web', ws, 'DONE')], /不允许的工具调用（search_web/],
+    ['write', [{ step_index: 3, state: 'DONE', step_type: 'tool', tool_name: 'call_mcp_tool',
       tool_info: { name: 'call_mcp_tool', parameters: { ServerName: 'github', ToolName: 'create_issue' } } }], /不允许的工具调用（call_mcp_tool \{"ServerName":"github"/],
-    ['write', [{ step_index: 3, state: 'ACTIVE', step_type: 'tool', tool_name: 'call_mcp_tool',
+    ['write', [{ step_index: 3, state: 'DONE', step_type: 'tool', tool_name: 'call_mcp_tool',
       tool_info: { name: 'call_mcp_tool', parameters: { ServerName: 'pacer_lookalike', ToolName: 'delete_all' } } }], /不允许的工具调用（call_mcp_tool/],
     ['write', [tool('read_file', ws + '/../escape.txt', 'ACTIVE')], /工作文件夹以外/],
   ]) assert.match((await run(level, steps)).out.stopped, pattern)
@@ -258,4 +257,63 @@ test('the offline switch keeps the seat closed', async t => {
   const { seat } = await seatWith(t, double, { offline: () => true })
   assert.equal((await seat.probe({ selection })).code, 'offline')
   assert.equal(double.log.spawns.length, 0)
+})
+
+// Runs the real hook script the way agy does: the tool call as JSON on stdin, the answer as JSON on stdout.
+async function hook(env, kind, payload) {
+  const { execFile } = await import('node:child_process')
+  const { fileURLToPath } = await import('node:url')
+  const script = fileURLToPath(new URL('./hook.mjs', import.meta.url))
+  return new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, [script, kind], { env: { PATH: '/usr/bin:/bin', ...env } }, (error, out) => error ? reject(error) : resolve(JSON.parse(out)))
+    child.stdin.end(JSON.stringify(payload))
+  })
+}
+
+test('every tool step is decided before it runs through the seat\'s hook; at the ask level Yan decides edits and commands', async t => {
+  const ws = '/Users/someone/room folder'
+  const asked = []
+  const decisions = async (level, calls, approveAnswer = true) => {
+    const double = fakeAgy({ hang: true })
+    const { seat, cwd } = await seatWith(t, double)
+    const report = await seat.probe({ selection, access: level === 'text' ? { level } : { level, workspace: ws } })
+    const env = double.log.spawns.at(-1).options.env
+    assert.ok(env.AIROOM_NEON_HOOK)
+    assert.match(await readFile(join(cwd, 'home', '.gemini', 'config', 'hooks.json'), 'utf8'), /PreToolUse[\s\S]*hook\.mjs' tool[\s\S]*PreInvocation/)
+    const permit = await report.authorize({ taskId: 'T', opId: 'T/neon', selection })
+    const controller = new AbortController()
+    let steer
+    const running = permit.execute({ text: '测试', handoffs: [], signal: controller.signal, onSteerReady: fn => { steer = fn },
+      approve: async request => { asked.push(request); return approveAnswer } })
+    const out = []
+    for (const call of calls) out.push((await hook(env, 'tool', { toolCall: call })).decision)
+    assert.equal(await steer('改短一点'), true)
+    const injected = await hook(env, 'invocation', {})
+    controller.abort()
+    const result = await running
+    await report.dispose()
+    assert.deepEqual(await hook(env, 'tool', { toolCall: { name: 'read_file', args: {} } }), { decision: 'deny', reason: 'AI Room 没有在等这一步，已拒绝。' })
+    return { out, injected, result }
+  }
+  const pacer = { name: 'call_mcp_tool', args: { ServerName: 'codex-pacer_pacer_progress', ToolName: 'report_progress' } }
+  const text = await decisions('text', [{ name: 'read_file', args: { AbsolutePath: ws + '/a.txt' } }, pacer, { name: 'finish', args: {} }])
+  assert.deepEqual(text.out, ['deny', 'allow', 'allow'])
+  assert.match(text.injected.injectSteps[0].systemMessage.systemMessage, /途中补充[\s\S]*改短一点/)
+  assert.ok(text.result.activity.includes('Yan 中途补充：改短一点'))
+  assert.ok(text.result.activity.some(line => line.startsWith('已拒绝：read_file（这一席只回文字）')))
+  const read = await decisions('read', [{ name: 'view_file', args: { AbsolutePath: ws + '/a.txt' } }, { name: 'view_file', args: { AbsolutePath: '/etc/hosts' } },
+    { name: 'write_to_file', args: { TargetFile: ws + '/b.txt' } }])
+  assert.deepEqual(read.out, ['allow', 'deny', 'deny'])
+  const ask = await decisions('ask', [{ name: 'write_to_file', args: { TargetFile: ws + '/b.txt' } }, { name: 'run_command', args: { CommandLine: 'ls', Cwd: ws } },
+    { name: 'write_to_file', args: { TargetFile: '/tmp/x' } }, { name: 'search_web', args: { query: 'x' } }])
+  assert.deepEqual(ask.out, ['allow', 'allow', 'deny', 'deny'])
+  assert.deepEqual(asked.map(item => [item.kind, item.summary]), [['edit', '写入 ' + ws + '/b.txt'], ['command', '运行 ls']])
+  assert.ok(launchArguments({ selection, access: { level: 'ask', workspace: ws } }).includes('accept-edits'))
+})
+
+test('a step the hook refused does not void the reply; one that ran anyway does; refused requests are recorded', async t => {
+  const refusedThenError = await turn(t, { steps: [{ step_index: 1, state: 'ERROR', step_type: 'tool', tool_name: 'read_file', tool_info: { parameters: {} } }],
+    result: { denied_actions: ['read_file /x'] } })
+  assert.equal(refusedThenError.result.text, '收到')
+  assert.ok(refusedThenError.result.activity.includes('被拒绝：read_file /x'))
 })

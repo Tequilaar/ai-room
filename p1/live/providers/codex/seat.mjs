@@ -57,7 +57,9 @@ const toolItems = ['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicTool
   'webSearch', 'imageView', 'imageGeneration', 'functionCallOutput']
 const allowedItems = level => ({ read: ['commandExecution', 'fileChange'], write: ['commandExecution', 'fileChange'], ask: ['commandExecution', 'fileChange'] })[level] ?? []
 // At the ask level Codex asks before commands and file changes (approval policy "untrusted"); Yan answers in the room.
-const policyFor = level => level === 'ask' ? 'untrusted' : 'never'
+// A text-only seat also runs with "untrusted", so any command or file change must be asked for first; the
+// seat declines every such request itself, nothing runs, and Codex goes on answering in text.
+const policyFor = level => level === 'ask' || level === 'text' ? 'untrusted' : 'never'
 const writable = level => level === 'write' || level === 'ask'
 // The one MCP call let through: the user's own Pacer progress report (a percentage shown in the Pacer app).
 const pacerReport = item => item?.type === 'mcpToolCall' && /pacer/i.test(String(item.server)) && item.tool === 'report_progress'
@@ -294,9 +296,14 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
         return ok ? 'accept' : 'decline'
       }
       link.onRequest = (method, params) => {
-        // Below the ask level no approval should ever be asked for: the request is refused and the turn stops.
-        if (settled || params.threadId !== threadId || files.level !== 'ask') return null
+        // At the read and write levels no approval should ever be asked for: the request is refused and the turn stops.
+        if (settled || params.threadId !== threadId || !['ask', 'text'].includes(files.level)) return null
         if (!['item/commandExecution/requestApproval', 'item/fileChange/requestApproval'].includes(method)) return null
+        if (files.level === 'text') {
+          activity.push(('已拒绝（只回文字）：' + (method.includes('fileChange') ? '修改 ' + ((pending.get(params.itemId) ?? []).join('、') || '文件')
+            : '运行 ' + String(params.command ?? ''))).slice(0, 300))
+          return Promise.resolve({ decision: 'decline' })
+        }
         return answerRequest(method, params)
       }
       const answerRequest = async (method, params) => {
@@ -369,6 +376,12 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
           return
         }
         if ((method === 'item/started' || method === 'item/completed') && toolItems.includes(item?.type)) {
+          // Text only: commands and file changes go through an approval request that is declined, so they may
+          // start but must end declined; one that actually ran voids the reply.
+          if (files.level === 'text' && ['commandExecution', 'fileChange'].includes(item.type)) {
+            if (method === 'item/completed' && item.status !== 'declined') return finish('只回文字的席位执行了工具（' + item.type + '）')
+            return
+          }
           if (!allowed.includes(item.type)) return finish('回复过程中出现了这一席不允许的工具调用（' + item.type + '）')
           if (item.type === 'fileChange') {
             const changes = Array.isArray(item.changes) ? item.changes : []
