@@ -1,9 +1,9 @@
 {
- "verified": "2026-12-02T05:45:00+01:00",
+ "verified": "2026-12-02T06:40:00+01:00",
  "runtime": "v24.20.0",
  "offline_tests": {
-  "tests": 132,
-  "pass": 132,
+  "tests": 144,
+  "pass": 144,
   "fail": 0,
   "by_suite": [
    {
@@ -57,6 +57,10 @@
    {
     "suite": "p1/live/profile.test.mjs",
     "note": "see command"
+   },
+   {
+    "suite": "p1/live/desk.test.mjs",
+    "note": "folders, attachments, per-file diff and undo, rewrite, stop one seat, plans, room summary, schedules, worktrees"
    }
   ],
   "command": "node --test p1/live/*.test.mjs p1/live/providers/*.test.mjs p1/live/providers/*/*.test.mjs p1/live/wire-test/*.test.mjs p1/live/web/*.test.mjs",
@@ -76,18 +80,19 @@
    "roles",
    "undo",
    "approve",
-   "review"
+   "review",
+   "desk"
   ],
   "scope": "Real Chrome with a temporary profile; production room with sending switched off, plus the in-memory seat stand-ins."
  },
  "real_provider_messages": {
   "through_the_room": {
-   "claude": 22,
-   "codex": 20,
-   "neon": 23,
-   "total": 65,
+   "claude": 25,
+   "codex": 21,
+   "neon": 24,
+   "total": 70,
    "ledger": "p1/live/state/room.sqlite, room 测试记录 (not in git)",
-   "note": "Claude includes two routing calls on claude-haiku-5-5 (low)."
+   "note": "Claude includes two routing calls and one room-summary call on claude-haiku-5-5 (low)."
   },
   "direct_cli_diagnostics": {
    "claude": 5,
@@ -286,6 +291,21 @@
    "what": "Simultaneous chat (default scene)",
    "ledger": "#397-#408",
    "result": "three seats sent at once and answered naturally in about ten seconds"
+  },
+  {
+   "what": "Two folders attached to a room, Claude at the read level",
+   "ledger": "#409-#417",
+   "result": "listed and read one file in each folder"
+  },
+  {
+   "what": "Picture attachment to each seat",
+   "ledger": "#418-#430",
+   "result": "Claude (image block) and Codex (local image) read the words on the picture; Neon failed because agy headless input takes exactly one text block, so Neon now gets the file name only"
+  },
+  {
+   "what": "Room summary by the small model",
+   "ledger": "#431",
+   "result": "claude-haiku-5-5 folded the record up to #411 into the sectioned summary"
   }
  ],
  "evidence": "p1/live/real-evidence.json",
@@ -293,6 +313,9 @@
   "Quota hand-over was only tested with test doubles; no seat ran out of quota during real runs.",
   "Claude was never seen attempting a read outside the folder through the room; the deny rule was checked with the CLI directly.",
   "Neon's mid-reply words arrive only before its next model call; a single-call reply gets them as the next message.",
+  "Voice input has not been tried with a real voice; on-device zh-CN recognition is available on this Mac.",
+  "The preview frame in the app and creating a pull request were not tried for real.",
+  "Neon cannot see picture or PDF attachments (agy headless input takes one text block).",
   "Options for each item are in docs/OPEN-ISSUES.md."
  ]
 }

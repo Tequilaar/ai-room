@@ -2,9 +2,11 @@
 // Quitting the app stops the service the same way as closing its terminal window: a reply in progress is
 // recorded as unresolved and never resent.
 import AppKit
+import AVFoundation
+import Speech
 import WebKit
 
-final class RoomApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate {
+final class RoomApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
   private var window: NSWindow!
   private var web: WKWebView!
   private var service: Process?
@@ -14,6 +16,11 @@ final class RoomApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
   private var origin: URL?
   private var output = ""
   private var stopping = false
+  // Voice input: macOS's own recognizer, on this Mac only (never sent to a server).
+  private var recognizer: SFSpeechRecognizer?
+  private var recognition: SFSpeechAudioBufferRecognitionRequest?
+  private var recognitionTask: SFSpeechRecognitionTask?
+  private let audio = AVAudioEngine()
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     buildMenu()
@@ -24,6 +31,8 @@ final class RoomApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
     termSource = source
     let config = WKWebViewConfiguration()
     config.websiteDataStore = .nonPersistent()
+    // The page asks the app for what a browser cannot do: pick folders, and listen for voice input.
+    config.userContentController.add(self, name: "airoom")
     web = WKWebView(frame: .zero, configuration: config)
     web.navigationDelegate = self
     web.uiDelegate = self
@@ -155,10 +164,14 @@ final class RoomApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
       """, baseURL: nil)
   }
 
-  // Only the room itself opens inside the window; any other link opens in the default browser.
+  // Only the room itself opens inside the window; any other link opens in the default browser. The preview
+  // panel's frame may show a development server on this Mac.
   func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
     guard let url = action.request.url else { return decisionHandler(.cancel) }
-    if url.scheme == "about" || (url.host == origin?.host && url.port == origin?.port && url.scheme == "http") {
+    if url.scheme == "about" || url.scheme == "blob" || (url.host == origin?.host && url.port == origin?.port && url.scheme == "http") {
+      return decisionHandler(.allow)
+    }
+    if action.targetFrame?.isMainFrame == false, ["http", "https"].contains(url.scheme ?? ""), ["localhost", "127.0.0.1"].contains(url.host ?? "") {
       return decisionHandler(.allow)
     }
     if ["http", "https"].contains(url.scheme ?? "") { NSWorkspace.shared.open(url) }
@@ -169,6 +182,124 @@ final class RoomApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
                windowFeatures: WKWindowFeatures) -> WKWebView? {
     if let url = action.request.url, ["http", "https"].contains(url.scheme ?? "") { NSWorkspace.shared.open(url) }
     return nil
+  }
+
+  // <input type=file>: the page's attach button and seat pictures.
+  func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo,
+               completionHandler: @escaping ([URL]?) -> Void) {
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = parameters.allowsDirectories
+    panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+    panel.beginSheetModal(for: window) { response in completionHandler(response == .OK ? panel.urls : nil) }
+  }
+  func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo,
+               completionHandler: @escaping (Bool) -> Void) {
+    let alert = NSAlert()
+    alert.messageText = message
+    alert.addButton(withTitle: "继续")
+    alert.addButton(withTitle: "取消")
+    alert.beginSheetModal(for: window) { completionHandler($0 == .alertFirstButtonReturn) }
+  }
+  func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo,
+               completionHandler: @escaping () -> Void) {
+    let alert = NSAlert()
+    alert.messageText = message
+    alert.beginSheetModal(for: window) { _ in completionHandler() }
+  }
+
+  // Messages from the page. Only the room's own page (same origin) is listened to.
+  func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+    guard let origin, message.frameInfo.isMainFrame, message.frameInfo.securityOrigin.host == origin.host,
+          message.frameInfo.securityOrigin.port == origin.port ?? 0,
+          let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
+    switch type {
+    case "pickFolders": pickFolders()
+    case "dictation":
+      if (body["action"] as? String) == "start" { startDictation(locale: body["locale"] as? String ?? "zh-CN") } else { stopDictation(final: true) }
+    default: break
+    }
+  }
+
+  private func send(_ function: String, _ value: Any) {
+    guard let data = try? JSONSerialization.data(withJSONObject: value), let json = String(data: data, encoding: .utf8) else { return }
+    web.evaluateJavaScript("window.airoomNative && window.airoomNative.\(function) && window.airoomNative.\(function)(\(json))")
+  }
+
+  private func pickFolders() {
+    let panel = NSOpenPanel()
+    panel.message = "选择要附到这个房间的文件夹（可多选）"
+    panel.prompt = "附上"
+    panel.canChooseFiles = false
+    panel.canChooseDirectories = true
+    panel.canCreateDirectories = true
+    panel.allowsMultipleSelection = true
+    panel.beginSheetModal(for: window) { [weak self] response in
+      guard response == .OK else { return }
+      self?.send("onFolders", panel.urls.map { $0.path })
+    }
+  }
+
+  private func startDictation(locale: String) {
+    stopDictation(final: false)
+    SFSpeechRecognizer.requestAuthorization { [weak self] status in
+      DispatchQueue.main.async {
+        guard let self else { return }
+        guard status == .authorized else {
+          return self.send("onDictation", ["error": "没有语音识别权限。请在“系统设置 › 隐私与安全性 › 语音识别”里允许 AI Room。"])
+        }
+        AVCaptureDevice.requestAccess(for: .audio) { granted in
+          DispatchQueue.main.async {
+            guard granted else { return self.send("onDictation", ["error": "没有麦克风权限。请在“系统设置 › 隐私与安全性 › 麦克风”里允许 AI Room。"]) }
+            self.beginListening(locale: locale)
+          }
+        }
+      }
+    }
+  }
+
+  private func beginListening(locale: String) {
+    guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: locale)), recognizer.isAvailable else {
+      return send("onDictation", ["error": "这台 Mac 上没有可用的 \(locale) 语音识别。"])
+    }
+    // Only on-device recognition: if this Mac cannot recognize the language locally, nothing is sent anywhere.
+    guard recognizer.supportsOnDeviceRecognition else {
+      return send("onDictation", ["error": "这台 Mac 不支持在本机识别 \(locale)，为了不把声音传到服务器，语音输入没有开启。"])
+    }
+    let request = SFSpeechAudioBufferRecognitionRequest()
+    request.requiresOnDeviceRecognition = true
+    request.shouldReportPartialResults = true
+    request.addsPunctuation = true
+    let input = audio.inputNode
+    let format = input.outputFormat(forBus: 0)
+    input.removeTap(onBus: 0)
+    input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in request.append(buffer) }
+    audio.prepare()
+    do { try audio.start() } catch {
+      input.removeTap(onBus: 0)
+      return send("onDictation", ["error": "麦克风没有启动：\(error.localizedDescription)"])
+    }
+    self.recognizer = recognizer
+    recognition = request
+    recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+      DispatchQueue.main.async {
+        guard let self else { return }
+        if let result {
+          self.send("onDictation", ["text": result.bestTranscription.formattedString, "final": result.isFinal])
+          if result.isFinal { self.stopDictation(final: false); self.send("onDictation", ["state": "stopped"]) }
+        } else if error != nil {
+          self.stopDictation(final: false)
+          self.send("onDictation", ["state": "stopped"])
+        }
+      }
+    }
+  }
+
+  private func stopDictation(final: Bool) {
+    if audio.isRunning { audio.stop() }
+    audio.inputNode.removeTap(onBus: 0)
+    if final { recognition?.endAudio() } else { recognitionTask?.cancel() }
+    if !final { recognitionTask = nil; recognition = nil }
   }
 
   private func buildMenu() {

@@ -94,7 +94,7 @@ export const launchArguments = ({ selection, useCredits = false, conversationId,
 // Headless agy denies, before running it, any tool that needs a permission not allowed here; the private
 // home has no allow-rules of its own. Only Pacer's progress report is allowed.
 const pacerAllow = Object.freeze(['mcp(codex-pacer_pacer_progress/report_progress)'])
-// Images Yan attached go in the same message as base64 image blocks, before the text.
+// One text block per message (agy refuses anything else); the image list stays empty.
 export const userMessage = (text, images = []) => JSON.stringify({ event: 'user', message: { role: 'user', content: [
   ...images.map(image => ({ type: 'image', source: { type: 'base64', media_type: image.type, data: image.data } })), { type: 'text', text }] } }) + '\n'
 
@@ -293,8 +293,10 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
         const reply = { taskId, opId, nativeSessionId: conversationId }
         if (used) return { ...reply, stopped: '同一许可不能发送两次' }
         used = true
-        const images = attachments.filter(item => item.image).map(item => item.image)
-        const listed = attachments.map(item => item.image ? { ...item, sent: true, image: true } : item.pdf ? { ...item, pdf: undefined } : item)
+        // agy's headless input takes exactly one text block (its own error says so), so images and PDFs are
+        // named with where they are; text files go in the text. Verified with a real turn (#426-#430).
+        const images = []
+        const listed = attachments.map(item => item.image ? { ...item, image: true } : item.pdf ? { ...item, pdf: undefined } : item)
         return runTurn({ link, conversationId, prompt: compose({ seat: 'neon', scope, text, handoffs, context, fresh: !facts.resumed, access: files, mentions, askedBy, roles, memory, review, persona, names,
           attachments: listed, plan, revised }), images, signal, facts, onText, files,
           approve, onSteerReady, onStopped, ...extra }).then(turn => turn.ok

@@ -105,6 +105,14 @@ Pacer Plus 那边核对后指出：
 
 AI Room 这边因此做了：**活动文件里每席的 `lastRun` 多了 `tokens` 和 `quotaUsed`**（按 Pacer Plus 的要求是数字，句子放在 `tokensText`、`quotaUsedText`）。基米氖的回执现在带上 agy 报告的本条 token 数（输入、输出、思考、缓存）和发送前后两次读额度算出的“这一条用了 5 小时窗口 x%、每周 y%”。这样 Pacer Plus 做 A 时就能拿到基米氖每条回复的用量，B 可以缓一缓甚至不做。
 
+## 4.2 用来做完成通知的字段（2026-12-02）
+
+Yan 决定任务完成时的通知由 Pacer Plus 来发。活动文件为此多了：
+
+- `finished`：最近一个结束的任务，`{ "taskId": "…", "state": "completed" | "aborted" | "interrupted", "at": "…" }`。`at` 变了就是又有一个任务结束了；`state` 不是 `completed` 时值得提醒得更醒目些。
+- `waiting`：等 Yan 处理的东西，`{ "approvals": 0, "plan": false, "worktrees": 0 }`：等批准的操作数、有没有写好等批准的计划、等合并或丢弃的任务 worktree 数。任何一项大于 0（或为 true）都可以提醒。
+- 每席 `lastRun` 里的 `contextUsed`（数字，tokens）和 `contextWindow`（数字，Claude 和 Codex 有，基米氖为 null）：这一席当前会话用了多少上下文。
+
 ## 5. 建议 Pacer Plus 这边做的（按推荐顺序）
 
 A. **读活动文件**：按 `seats` 显示三席各自的型号、档位、状态和额度；需要 token、耗时等细节时打开 `lastRun.runFile`。这是最省事、也不受独占锁影响的办法。文件不存在就说明 AI Room 没开过新版本。

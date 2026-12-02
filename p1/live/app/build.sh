@@ -10,7 +10,7 @@ trap 'rm -rf "$work"' EXIT
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-xcrun swiftc -O -o "$app/Contents/MacOS/AIRoom" "$here/AIRoom.swift" -framework AppKit -framework WebKit
+xcrun swiftc -O -o "$app/Contents/MacOS/AIRoom" "$here/AIRoom.swift" -framework AppKit -framework WebKit -framework Speech -framework AVFoundation
 
 xcrun swift "$here/icon.swift" "$work/icon.png"
 mkdir "$work/AppIcon.iconset"
@@ -35,6 +35,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
+  <key>NSMicrophoneUsageDescription</key><string>语音输入：把你说的话转成文字放进输入框。</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>语音输入只用这台 Mac 本机的语音识别，声音不会传到服务器。</string>
   <key>AIRoomLiveFolder</key><string></string>
 </dict></plist>
 PLIST
@@ -47,7 +49,13 @@ identity=${AIROOM_SIGN_IDENTITY:--}
 if [[ "$identity" == "-" ]]; then
   codesign --force --sign - "$app"
 else
-  codesign --force --options runtime --timestamp --sign "$identity" "$app"
+  # The hardened runtime needs the microphone entitlement for voice input.
+  cat > "$work/entitlements.plist" <<'ENT'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>com.apple.security.device.audio-input</key><true/></dict></plist>
+ENT
+  codesign --force --options runtime --timestamp --entitlements "$work/entitlements.plist" --sign "$identity" "$app"
   if [[ -n "${AIROOM_NOTARY_PROFILE:-}" ]]; then
     ditto -c -k --keepParent "$app" "$work/AIRoom.zip"
     xcrun notarytool submit "$work/AIRoom.zip" --keychain-profile "$AIROOM_NOTARY_PROFILE" --wait
