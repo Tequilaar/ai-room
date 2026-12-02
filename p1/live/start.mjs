@@ -15,6 +15,8 @@ try {
   process.once('SIGINT',stop)
   process.once('SIGTERM',stop)
   process.once('SIGHUP',stop)
+  // Started by the app: when the app goes away, its end of this pipe closes and the room stops cleanly.
+  if (process.argv.includes('--app')) { process.stdin.on('end',stop); process.stdin.on('close',stop); process.stdin.resume() }
 } catch(e) {
   console.error(e.code==='EPERM' || e.code==='EACCES' ?
     '当前环境禁止监听本机回环地址。本次未启动房间。可使用同目录的 terminal.mjs 打开同一本地账本。' :

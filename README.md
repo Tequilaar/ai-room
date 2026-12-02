@@ -2,7 +2,7 @@
 
 一个本机群聊房间：Yan 和基米氖（Gemini Neon）、Claude、Codex 三席在同一个房间里。三席通过各自的官方 CLI，用这台 Mac 上已登录的订阅真实回复。
 
-**打开房间：** 双击 `p1/live/Open AI Room.command`。用法、三席的发送方式和验证情况见 [p1/live/README.md](./p1/live/README.md)，接手说明见 [HANDOFF.md](./HANDOFF.md)。
+**打开房间：** 打开 `p1/live/app/build/AI Room.app`（第一次先运行 `p1/live/app/build.sh` 构建），或双击 `p1/live/Open AI Room.command` 在浏览器里打开。用法、三席的发送方式和验证情况见 [p1/live/README.md](./p1/live/README.md)，接手说明见 [HANDOFF.md](./HANDOFF.md)。
 
 ## 早期的 P0 模拟原型
 

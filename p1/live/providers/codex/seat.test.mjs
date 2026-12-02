@@ -233,9 +233,10 @@ test('file access turns on shell tools and Codex\'s own sandbox for the folder; 
   }
   const command = { type: 'commandExecution', id: 'c1', command: 'cat notes.txt', exitCode: 0, status: 'completed' }
   const change = path => ({ type: 'fileChange', id: 'f1', status: 'completed', changes: [{ path, kind: { type: 'add' }, diff: '' }] })
-  const ok = await run('write', [command, change(ws + '/reply.txt')])
+  const pacer = { type: 'mcpToolCall', id: 'p1', server: 'pacer_progress', tool: 'report_progress', status: 'completed', arguments: { percent: 5 } }
+  const ok = await run('write', [pacer, command, change(ws + '/reply.txt')])
   assert.equal(ok.out.text, '收到')
-  assert.deepEqual(ok.out.activity, ['运行 cat notes.txt（退出码 0）', '新建 ' + ws + '/reply.txt'])
+  assert.deepEqual(ok.out.activity, ['报告进度（Pacer） 5%', '运行 cat notes.txt（退出码 0）', '新建 ' + ws + '/reply.txt'])
   const spawned = ok.server.log.spawns[0].args
   assert.ok(!spawned.includes('shell_tool') && spawned.includes('plugins'))
   assert.deepEqual([ok.server.log.turnInput.sandboxPolicy.type, ok.server.log.turnInput.sandboxPolicy.writableRoots], ['workspaceWrite', [ws]])
@@ -248,6 +249,7 @@ test('file access turns on shell tools and Codex\'s own sandbox for the folder; 
     ['write', [change(ws + '/../elsewhere.txt')], /工作文件夹以外/],
     ['read', [change(ws + '/reply.txt')], /只读的席位改动了文件/],
     ['write', [{ type: 'webSearch', id: 'w1', query: 'x' }], /不允许的工具调用（webSearch）/],
+    ['text', [{ type: 'mcpToolCall', id: 'p2', server: 'other', tool: 'report_progress', status: 'completed' }], /不允许的工具调用（mcpToolCall）/],
   ]) assert.match((await run(level, items)).out.stopped, pattern)
 })
 

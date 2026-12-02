@@ -1,58 +1,46 @@
 {
- "verified": "2026-12-02T00:33:04+01:00",
+ "verified": "2026-12-02T01:05:00+01:00",
  "runtime": "v24.20.0",
  "offline_tests": {
-  "tests": 84,
-  "pass": 84,
+  "tests": 95,
+  "pass": 95,
   "fail": 0,
   "by_suite": [
    {
     "suite": "p1/live/room.test.mjs",
-    "tests": 33,
-    "pass": 33,
-    "fail": 0
+    "note": "see command"
+   },
+   {
+    "suite": "p1/live/rooms.test.mjs",
+    "note": "see command"
    },
    {
     "suite": "p1/live/host.test.mjs",
-    "tests": 5,
-    "pass": 5,
-    "fail": 0
+    "note": "see command"
    },
    {
     "suite": "p1/live/providers/prompt.test.mjs",
-    "tests": 3,
-    "pass": 3,
-    "fail": 0
+    "note": "see command"
    },
    {
     "suite": "p1/live/providers/claude/send.test.mjs",
-    "tests": 12,
-    "pass": 12,
-    "fail": 0
+    "note": "see command"
    },
    {
     "suite": "p1/live/providers/codex/seat.test.mjs",
-    "tests": 10,
-    "pass": 10,
-    "fail": 0
+    "note": "see command"
    },
    {
     "suite": "p1/live/providers/neon/seat.test.mjs",
-    "tests": 11,
-    "pass": 11,
-    "fail": 0
+    "note": "see command"
    },
    {
     "suite": "p1/live/wire-test/relay.test.mjs",
-    "tests": 5,
-    "pass": 5,
-    "fail": 0
+    "note": "see command"
    },
    {
     "suite": "p1/live/web/markdown.test.mjs",
-    "tests": 5,
-    "pass": 5,
-    "fail": 0
+    "note": "see command"
    }
   ],
   "command": "node --test p1/live/*.test.mjs p1/live/providers/*.test.mjs p1/live/providers/*/*.test.mjs p1/live/wire-test/*.test.mjs p1/live/web/*.test.mjs",
@@ -66,23 +54,25 @@
    "reopen",
    "pause",
    "single-seat",
-   "round"
+   "round",
+   "rooms",
+   "queue"
   ],
   "scope": "Real Chrome with a temporary profile; production room with sending switched off, plus the in-memory seat stand-ins."
  },
  "real_provider_messages": {
   "through_the_room": {
-   "claude": 7,
-   "codex": 7,
-   "neon": 10,
-   "total": 24,
-   "ledger": "p1/live/state/room.sqlite (not in git)"
+   "claude": 10,
+   "codex": 10,
+   "neon": 13,
+   "total": 33,
+   "ledger": "p1/live/state/room.sqlite, room 测试记录 (not in git)"
   },
   "direct_cli_diagnostics": {
    "claude": 2,
-   "neon": 2,
+   "neon": 4,
    "codex": 0,
-   "note": "Format checks before wiring each seat; not in the room ledger."
+   "note": "Format checks while wiring the seats; not in the room ledger."
   }
  },
  "real_verifications": [
@@ -130,6 +120,46 @@
    "what": "Room stopped normally while Codex was replying",
    "ledger": "#114-#117",
    "result": "same as above"
+  },
+  {
+   "what": "'开新会话' button in the browser",
+   "ledger": "#137",
+   "result": "the seat opens a new session next time"
+  },
+  {
+   "what": "Claude file access, read and read-write",
+   "ledger": "#138-#149",
+   "result": "read the code word; created claude.txt; did not read outside the folder"
+  },
+  {
+   "what": "Codex file access, read-write",
+   "ledger": "#150-#153, #176-#181",
+   "result": "first stopped by the Pacer MCP call; then created codex.txt and declined to write outside the folder"
+  },
+  {
+   "what": "Neon file access, read-write",
+   "ledger": "#154-#158, #182-#185, #189-#194",
+   "result": "stopped by the Pacer MCP call twice (second time a format bug in the check); then created neon.txt"
+  },
+  {
+   "what": "A stopped task closed by a new request",
+   "ledger": "#155, #163",
+   "result": "aborted with a note that nothing is resent"
+  },
+  {
+   "what": "Seat-to-seat mention",
+   "ledger": "#162-#174",
+   "result": "Claude named Codex, the room queued and ran the hand-off"
+  },
+  {
+   "what": "macOS app",
+   "ledger": "not recorded",
+   "result": "window loads the room; normal quit closes the service within a second; a killed app also stops the service and releases the ledger"
+  },
+  {
+   "what": "Neon plugin exclusion",
+   "ledger": "not recorded (offline, synthetic HOME)",
+   "result": "not effective in agy 1.5.21: a marker plugin still loads; the exclusion file was removed from the seat"
   }
  ],
  "evidence": "p1/live/real-evidence.json",
@@ -137,6 +167,7 @@
   "Claude reports no effective effort; it is recorded as requested.",
   "Neon output carries no billing or quota reading; whether credits are used rests on the useG1Credits setting passed per session.",
   "Codex and Neon cannot have their tools switched off; a reply that uses a tool is refused instead.",
-  "Whether a cancelled turn also stopped on the provider's side is unknown."
+  "Whether a cancelled turn also stopped on the provider's side is unknown.",
+  "Claude was never seen attempting a read outside the folder, so the CLI permission rule that would deny it was not exercised for real."
  ]
 }

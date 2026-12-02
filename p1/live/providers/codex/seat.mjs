@@ -45,6 +45,8 @@ const subscriptionPlans = ['go', 'plus', 'pro', 'prolite', 'promax']
 const toolItems = ['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'collabAgentToolCall', 'subAgentActivity',
   'webSearch', 'imageView', 'imageGeneration', 'functionCallOutput']
 const allowedItems = level => ({ read: ['commandExecution', 'fileChange'], write: ['commandExecution', 'fileChange'] })[level] ?? []
+// The one MCP call let through: the user's own Pacer progress report (a percentage shown in the Pacer app).
+const pacerReport = item => item?.type === 'mcpToolCall' && /pacer/i.test(String(item.server)) && item.tool === 'report_progress'
 const changeVerb = kind => ({ add: '新建', delete: '删除', update: '修改' })[kind?.type] ?? '改动'
 const blocked = (code, reason, facts = {}) => ({ provider: 'codex', state: 'blocked', code, reason, facts })
 
@@ -277,6 +279,10 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
         }
         if (method === 'error' && !params.willRetry) return finish('官方 CLI 报告本轮出错')
         const item = params.item
+        if ((method === 'item/started' || method === 'item/completed') && pacerReport(item)) {
+          if (method === 'item/completed') activity.push('报告进度（Pacer）' + (Number.isFinite(item.arguments?.percent) ? ' ' + item.arguments.percent + '%' : ''))
+          return
+        }
         if ((method === 'item/started' || method === 'item/completed') && toolItems.includes(item?.type)) {
           if (!allowed.includes(item.type)) return finish('回复过程中出现了这一席不允许的工具调用（' + item.type + '）')
           if (item.type === 'fileChange') {

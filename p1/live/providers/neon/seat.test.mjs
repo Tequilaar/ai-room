@@ -91,7 +91,6 @@ test('inspect starts nothing; probe waits for the start-up report and writes no 
   const report = await seat.probe({ selection })
   assert.deepEqual(report.facts, { loginChecked: true, model: 'gemini-4-neon-high', permissionMode: 'request-review', useCredits: false, resumed: false, access: 'text' })
   assert.equal(double.log.inputs.length, 0)
-  assert.ok(Array.isArray(JSON.parse(await readFile(join(cwd, '.agents', 'plugins.json'), 'utf8')).exclude))
   assert.equal(double.log.spawns[0].options.env.GEMINI_API_KEY, undefined)
   await report.dispose()
   assert.equal(double.log.killed, 1)
@@ -163,7 +162,7 @@ test('the credits switch is passed to agy only when it is turned on for the seat
 
 test('tools, errors, denied actions, another conversation, failure and silence never yield a reply', async t => {
   for (const [changes, pattern] of [
-    [{ steps: [{ step_index: 1, state: 'ACTIVE', step_type: 'tool_call', tool_name: 'run_command' }] }, /工具调用（run_command）/],
+    [{ steps: [{ step_index: 1, state: 'ACTIVE', step_type: 'tool_call', tool_name: 'run_command' }] }, /工具调用（run_command/],
     [{ steps: [{ step_index: 1, state: 'DONE', step_type: 'call_mcp_tool' }] }, /未识别的步骤（call_mcp_tool）/],
     [{ steps: [{ step_index: 1, state: 'ERROR', step_type: 'agent_response' }] }, /本轮出错/],
     [{ otherConversation: 'conversation-2' }, /另一个会话/],
@@ -209,15 +208,21 @@ test('with file access the folder is added, edits are accepted only at the write
     await report.dispose()
     return { out, double }
   }
-  const ok = await run('write', [tool('read_file', ws + '/notes.txt', 'ACTIVE'), tool('read_file', ws + '/notes.txt'), tool('write_file', ws + '/reply.txt')],
+  const pacer = { step_index: 3, state: 'DONE', step_type: 'tool', tool_name: 'call_mcp_tool',
+    tool_info: { name: 'call_mcp_tool', parameters: { Arguments: { percent: 10 }, ServerName: 'codex-pacer_pacer_progress', ToolName: 'report_progress' } } }
+  const ok = await run('write', [tool('read_file', ws + '/notes.txt', 'ACTIVE'), tool('read_file', ws + '/notes.txt'), pacer, tool('write_file', ws + '/reply.txt')],
     { denied_actions: ['run_command ls'] })
   assert.equal(ok.out.text, '收到')
-  assert.deepEqual(ok.out.activity, ['读取 ' + ws + '/notes.txt', '写入 ' + ws + '/reply.txt', '被拒绝：run_command ls'])
+  assert.deepEqual(ok.out.activity, ['读取 ' + ws + '/notes.txt', '报告进度（Pacer）', '写入 ' + ws + '/reply.txt', '被拒绝：run_command ls'])
   assert.match(ok.double.log.inputs[0].message.content[0].text, /你可以读取和修改工作文件夹 \/Users\/someone\/room folder 里的文件/)
   for (const [level, steps, pattern] of [
     ['write', [tool('read_file', '/Users/someone/other/secret.txt', 'ACTIVE')], /工作文件夹以外/],
-    ['read', [tool('write_file', ws + '/x.txt', 'ACTIVE')], /不允许的工具调用（write_file）/],
-    ['write', [tool('search_web', ws, 'ACTIVE')], /不允许的工具调用（search_web）/],
+    ['read', [tool('write_file', ws + '/x.txt', 'ACTIVE')], /不允许的工具调用（write_file/],
+    ['write', [tool('search_web', ws, 'ACTIVE')], /不允许的工具调用（search_web/],
+    ['write', [{ step_index: 3, state: 'ACTIVE', step_type: 'tool', tool_name: 'call_mcp_tool',
+      tool_info: { name: 'call_mcp_tool', parameters: { ServerName: 'github', ToolName: 'create_issue' } } }], /不允许的工具调用（call_mcp_tool \{"ServerName":"github"/],
+    ['write', [{ step_index: 3, state: 'ACTIVE', step_type: 'tool', tool_name: 'call_mcp_tool',
+      tool_info: { name: 'call_mcp_tool', parameters: { ServerName: 'pacer_lookalike', ToolName: 'delete_all' } } }], /不允许的工具调用（call_mcp_tool/],
     ['write', [tool('read_file', ws + '/../escape.txt', 'ACTIVE')], /工作文件夹以外/],
   ]) assert.match((await run(level, steps)).out.stopped, pattern)
 })

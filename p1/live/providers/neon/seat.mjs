@@ -5,7 +5,7 @@
 // model before it has read any message; nothing is sent unless that model equals the manual choice.
 import { execFile, spawn } from 'node:child_process'
 import { constants } from 'node:fs'
-import { access, mkdir, readdir, writeFile } from 'node:fs/promises'
+import { access, mkdir } from 'node:fs/promises'
 import { userInfo } from 'node:os'
 import { isAbsolute, join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -37,9 +37,14 @@ const readTools = ['read_file', 'view_file', 'view_file_outline', 'list_dir', 'l
 const writeTools = ['write_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'edit_file', 'create_file']
 const toolsFor = level => level === 'read' ? readTools : level === 'write' ? [...readTools, ...writeTools] : []
 const verbFor = name => writeTools.includes(name) ? '写入' : name === 'read_file' || name === 'view_file' || name === 'view_file_outline' ? '读取' : '查看'
+// agy sends tool_info as a JSON string for file tools and as an object for MCP calls.
+function toolInfo(info) {
+  if (info && typeof info === 'object') return info
+  try { return JSON.parse(info) } catch { return null }
+}
 function toolPaths(info) {
-  let parsed
-  try { parsed = JSON.parse(info) } catch { return null }
+  const parsed = toolInfo(info)
+  if (!parsed) return null
   const paths = []
   for (const [key, value] of Object.entries(parsed?.parameters ?? {})) {
     if (typeof value === 'string' && /path|file|dir|directory|uri/i.test(key)) paths.push(value.replace(/^file:\/\//, ''))
@@ -47,23 +52,21 @@ function toolPaths(info) {
   return paths
 }
 // Paths are normalised first, so "folder/../elsewhere" does not count as inside.
+// The one MCP call let through: the user's own Pacer progress report, which agy loads from its codex-pacer plugin.
+function pacerReport(body) {
+  if (body.tool_name !== 'call_mcp_tool') return false
+  const parameters = toolInfo(body.tool_info)?.parameters ?? {}
+  return parameters.ToolName === 'report_progress' && /pacer/i.test(String(parameters.ServerName ?? ''))
+}
 const within = (path, folder) => {
   if (!isAbsolute(path)) return false
   const target = normalize(path), base = normalize(folder).replace(/\/+$/, '')
   return target === base || target.startsWith(base + '/')
 }
 
-// Global plugins can add rules and MCP tools to every agy session. Leave them out of this seat's
-// workspace by name; their contents are never read.
-async function excludeGlobalPlugins(cwd) {
-  let names = []
-  try {
-    names = (await readdir(join(userInfo().homedir, '.gemini', 'config', 'plugins'), { withFileTypes: true }))
-      .filter(entry => entry.isDirectory() && /^[a-zA-Z0-9._-]{1,128}$/.test(entry.name)).map(entry => entry.name).sort()
-  } catch {}
-  await mkdir(join(cwd, '.agents'), { recursive: true, mode: 0o700 })
-  await writeFile(join(cwd, '.agents', 'plugins.json'), JSON.stringify({ exclude: names }), { mode: 0o600 })
-}
+// Global agy plugins (for example codex-pacer, with a rule and an MCP server) still load in this seat:
+// agy 1.5.21 ignores a workspace exclusion list and has no setting to turn plugins off for one session.
+// Any plugin or MCP tool call therefore voids the reply (see runTurn).
 
 function open(child) {
   const listeners = new Set()
@@ -135,7 +138,6 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
     }
     try {
       await mkdir(cwd, { recursive: true, mode: 0o700 })
-      await excludeGlobalPlugins(cwd)
       if (signal?.aborted) return blocked('probe_cancelled', '已中止本机基米氖检查。')
       // Continue the seat's previous conversation when agy still has it; otherwise open a new one.
       const wanted = typeof resumeSessionId === 'string' && resumeSessionId ? resumeSessionId : null
@@ -209,13 +211,20 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
         if (body.conversation_id !== conversationId) return finish('回执属于另一个会话')
         if (frame.event === 'step_update') {
           if (body.state === 'ERROR') return finish('官方 agy 报告本轮出错')
+          if (body.step_type === 'tool' && pacerReport(body)) {
+            if (body.state === 'DONE') activity.push('报告进度（Pacer）')
+            return
+          }
           if (body.step_type === 'tool' && tools.includes(body.tool_name)) {
             const paths = toolPaths(body.tool_info)
             if (!paths || paths.some(path => !within(path, files.workspace))) return finish('基米氖试图访问工作文件夹以外的位置（' + body.tool_name + '）')
             if (body.state === 'DONE') activity.push((verbFor(body.tool_name) + ' ' + paths.join('、')).slice(0, 300))
             return
           }
-          if (body.tool_name !== undefined && body.tool_name !== 'finish') return finish('回复过程中出现了这一席不允许的工具调用（' + String(body.tool_name) + '）')
+          if (body.tool_name !== undefined && body.tool_name !== 'finish') {
+            const detail = JSON.stringify(toolInfo(body.tool_info)?.parameters ?? {}).slice(0, 120)
+            return finish('回复过程中出现了这一席不允许的工具调用（' + String(body.tool_name) + (detail ? ' ' + detail : '') + '）')
+          }
           if (!plainSteps.includes(body.step_type)) return finish('回复过程中出现了未识别的步骤（' + String(body.step_type) + '），可能是工具调用')
           if (body.step_type === 'agent_response' && typeof body.text_delta === 'string') {
             if (body.step_index !== liveStep) { liveStep = body.step_index; liveText = '' }
