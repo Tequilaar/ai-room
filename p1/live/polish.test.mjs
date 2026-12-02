@@ -13,7 +13,7 @@ import { isDue, normalizeSchedule } from './schedules.mjs'
 import { markOf, normalizeTrigger } from './triggers.mjs'
 import { previewFile, saveFile } from './folders.mjs'
 import { createRunLog, runRecord } from './runs.mjs'
-import { activityFrom } from './activity.mjs'
+import { activityFrom, createActivityWriter } from './activity.mjs'
 
 const seats = ['neon', 'claude', 'codex']
 const selection = seat => ({ model: 'test-' + seat, effort: 'test-high' })
@@ -40,7 +40,7 @@ function seatsDouble({ reply = () => null, act = () => {} } = {}) {
       authorize: async ({ taskId, opId, selection: chosen }) => ({ provider: seat, taskId, opId, ...chosen, nativeSessionId: 's-' + seat,
         selectionEvidence: { model: 'request', effort: 'request' },
         async execute(input) {
-          const { signal, onText, onStopped, approve, onSteerReady, ...rest } = input
+          const { signal, onText, onStopped, onProgress, onSuggestion, approve, onSteerReady, ...rest } = input
           seen.push({ seat, ...structuredClone(rest) })
           await act(seat, input)
           const text = reply(seat, input) ?? 'reply from ' + seat
@@ -371,7 +371,7 @@ test('every finished run is one line for other programs: what ran and what it co
     { id: 'r2', name: '别处', status: { open: true, busy: true, task: { id: 't', state: 'running', scope: 'single', seat: 'codex' }, queue: 2, approvals: 1, plan: false, worktrees: 0 } }] } }
   const activity = activityFrom(state, { folders: { neon: '/seat/neon', claude: '/seat/claude', codex: '/seat/codex' } })
   assert.deepEqual(activity.rooms[1], { id: 'r2', name: '别处', current: false, open: true, busy: true, task: { id: 't', state: 'running', scope: 'single', seat: 'codex' }, queue: 2,
-    waiting: { approvals: 1, plan: false, worktrees: 0 } })
+    waiting: { approvals: 1, plan: false, worktrees: 0 }, finished: null, link: 'airoom://room/r2', waitingLink: 'airoom://room/r2?show=waiting' })
   // The seat's last run here is the one that was not adopted, so it has no cost figures.
   assert.deepEqual([activity.seats.neon.web, activity.seats.claude.web, activity.seats.neon.live, activity.seats.neon.state, activity.seats.neon.lastRun.creditsUsed], [true, false, null, 'interrupted', null])
 })
@@ -387,4 +387,88 @@ test('the page may only send the new commands in their exact shape', async () =>
     { type: 'verify', revision: 1, task: '', seat: '' }, { type: 'verify', revision: 1, task: 'abc', seat: 'yan' }, { type: 'fixfrom', revision: 1, task: 'abc', extra: 1 },
     { type: 'triggersave', revision: 1, trigger: 'x' }, { type: 'triggerdelete', revision: 1, id: '../x' }, { type: 'triggerrun', revision: 1 }]
   for (const cmd of bad) assert.equal(checkCommand(cmd), false, JSON.stringify(cmd))
+})
+
+test('the activity file carries progress, totals that only grow, the process that keeps it, and where a task ended', async t => {
+  const directory = await temporary(t)
+  let release
+  const { providers } = seatsDouble({ act: async (seat, input) => {
+    if (input.text === 'long') { input.onProgress(40); await new Promise(resolve => { release = resolve }); input.onProgress(100) }
+  } })
+  const room = await openRoom({ directory, providers })
+  t.after(() => room.close())
+  await choose(room)
+  await command(room, { type: 'ask', seat: 'claude', text: 'short' }); await room.whenIdle()
+  assert.deepEqual((await room.snapshot()).progress, { neon: null, claude: null, codex: null })
+  await command(room, { type: 'ask', seat: 'claude', text: 'long' })
+  while (!release) await new Promise(resolve => setTimeout(resolve, 5))
+  // While it replies: the percentage it last reported to Pacer, in this room and in the room's own summary.
+  const during = await room.snapshot()
+  assert.equal(during.progress.claude.percent, 40)
+  const live = room.status().lives[0]
+  assert.deepEqual([live.seat, live.progress.percent, typeof live.startedAt], ['claude', 40, 'string'])
+  const rooms = () => ({ current: 'r1', list: [{ id: 'r1', name: '日常', status: { open: true, ...room.status() } },
+    { id: 'r2', name: '别处', status: { open: true, busy: false, usage: { claude: { runs: 3, input: 100, output: 10, thinking: 0, cacheRead: 5, fiveHour: 0, weekly: 0, credits: 0 } },
+      finished: { taskId: 'old', state: 'completed', at: '2020-01-01T00:00:00.000Z', scope: 'single', seats: ['codex'], answered: ['codex'] } } }] })
+  const options = { folders: { neon: '/s/neon', claude: '/s/claude', codex: '/s/codex' }, process: { pid: 4242, startedAt: '2026-12-02T00:00:00.000Z' } }
+  let activity = activityFrom({ ...during, roomId: 'r1', rooms: rooms() }, options)
+  assert.deepEqual(activity.process, { pid: 4242, startedAt: '2026-12-02T00:00:00.000Z' })
+  assert.equal(activity.closedAt, null)
+  assert.deepEqual([activity.seats.claude.state, activity.seats.claude.progress.percent, activity.seats.claude.running.room.name, activity.seats.claude.running.progress.percent], ['replying', 40, '日常', 40])
+  assert.equal(activity.seats.codex.running, null)
+  release()
+  await room.whenIdle()
+  const after = await room.snapshot()
+  // The last percentage stays until the seat's next run starts.
+  assert.equal(after.progress.claude.percent, 100)
+  activity = activityFrom({ ...after, roomId: 'r1', rooms: rooms() }, options)
+  // Totals: this room's two adopted replies plus the other room's three; they never go down.
+  assert.deepEqual(activity.seats.claude.totals, { runs: 5, tokens: { input: 1900, output: 610, thinking: 0, cacheRead: 5 }, quotaUsed: { fiveHour: 0.48, weekly: 0.1 }, creditsUsed: 0 })
+  assert.deepEqual(activity.seats.neon.totals.runs, 0)
+  // The task that ended last, in whichever room: which room, which seats, and a link the app opens.
+  const { taskId, at, seq, ...finished } = activity.finished
+  assert.deepEqual(finished, { state: 'completed', scope: 'single', seats: ['claude'], answered: ['claude'], room: { id: 'r1', name: '日常' }, link: 'airoom://room/r1' })
+  assert.equal(activity.rooms[1].finished.taskId, 'old')
+  assert.equal(activity.waiting.link, 'airoom://room/r1?show=waiting')
+  assert.ok(!JSON.stringify(activity).includes('reply from'))
+  // An orderly close marks the file: no process, nobody replying.
+  const file = join(directory, 'out', 'activity.json')
+  const writer = createActivityWriter(file, options)
+  await writer.write(async () => ({ ...during, roomId: 'r1', rooms: rooms() }))
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).seats.claude.state, 'replying')
+  writer.close(new Date('2026-12-02T12:00:00.000Z'))
+  const closed = JSON.parse(readFileSync(file, 'utf8'))
+  assert.deepEqual([closed.process, closed.closedAt, closed.seats.claude.state, closed.seats.claude.running, closed.rooms[0].busy], [null, '2026-12-02T12:00:00.000Z', 'interrupted', null, false])
+})
+
+test('a chosen seat\'s guess at Yan\'s next message is kept for the input box until Yan says something', async t => {
+  const directory = await temporary(t)
+  const { providers, seen } = seatsDouble({ act: (seat, input) => { input.onSuggestion?.('  ' + seat + ' 猜：继续  ') } })
+  const room = await openRoom({ directory, providers })
+  t.after(() => room.close())
+  await choose(room)
+  // Off by default: no seat is asked to predict.
+  await command(room, { type: 'ask', seat: 'codex', text: '你好' }); await room.whenIdle()
+  let state = await room.snapshot()
+  assert.deepEqual([state.suggest, state.suggestion, state.suggestionPending, seen.at(-1).access.suggest], [null, null, false, undefined])
+  await assert.rejects(command(room, { type: 'suggest', seat: 'neon' }), /只有 Claude 和 Codex/)
+  await command(room, { type: 'suggest', seat: 'codex' })
+  assert.match((await room.snapshot()).events.at(-1).text, /Codex 每次回复后预测你的下一句/)
+  // Only the chosen seat is asked, and only its guess is kept.
+  await command(room, { type: 'ask', seat: 'claude', text: '问 Claude' }); await room.whenIdle()
+  assert.deepEqual([seen.at(-1).access.suggest, (await room.snapshot()).suggestion], [undefined, null])
+  await command(room, { type: 'ask', seat: 'codex', text: '问 Codex' }); await room.whenIdle()
+  state = await room.snapshot()
+  assert.equal(seen.at(-1).access.suggest, true)
+  assert.deepEqual([state.suggestion.text, state.suggestion.seat, state.suggestionPending], ['codex 猜：继续', 'codex', false])
+  // It is not in the ledger and is never sent by itself.
+  assert.ok(!state.events.some(e => String(e.text).includes('猜：继续')))
+  // Whatever Yan says next clears it; a plain note too.
+  await command(room, { type: 'note', text: '我自己说一句' })
+  assert.equal((await room.snapshot()).suggestion, null)
+  // In a chat where everyone answers, the chosen seat still predicts.
+  await command(room, { type: 'say', text: '大家好' }); await room.whenIdle()
+  assert.equal((await room.snapshot()).suggestion.seat, 'codex')
+  await command(room, { type: 'suggest', seat: '' })
+  assert.deepEqual([(await room.snapshot()).suggest, (await room.snapshot()).suggestion], [null, null])
 })

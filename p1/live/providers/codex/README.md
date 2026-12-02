@@ -26,3 +26,7 @@
 每次点名的会话会出现在 Codex 自己的会话记录里。
 
 **网页搜索。** Codex 自带的网页搜索不走审批，所以不能靠拒绝请求来拦：启动时用 `-c web_search="disabled"` 在配置里关掉，建会话时再带一次，发送前用 `config/read` 读回核对，不是 `disabled` 就不发。这一席的联网开关打开时改为 `live`，搜索记进动手记录（“搜索网页：……”）。命令的沙箱始终没有网络。真实验证：开着时搜了网页（#456–#461）；关着时被要求搜索，回答“没有网页搜索工具”（#462–#467）。
+
+**预测下一句**（房间选了由 Codex 预测时）。做法照官方应用的旁路生成：回复采用后，`thread/fork` 带 `experimentalPredictionMode: true`、`ephemeral: true`、`excludeTurns: true` 分叉出一个临时副本，在副本上 `turn/start` 一次（low 档，`outputSchema` 限定只回 `{"next": "…"}`），读到回答就 `thread/unsubscribe`。副本继承原会话的上下文，原会话里没有这次请求，也不留会话文件。这是 app-server 的实验接口，所以只有在这种情况下 `initialize` 才声明 `experimentalApi: true`。副本提出的任何审批请求都没人答复，等于拒绝；30 秒没结果就不给。真实验证 #485–#491。这个版本的 `thread/prediction/request` 还没有实现（它自己的报错这么说），所以没有用它。
+
+**token 和进度。** 回执带这一轮的 token 数：每次模型调用后 `thread/tokenUsage/updated` 里 `last` 的数相加，缓存读取（`cachedInputTokens`）从输入里分出来单列。Pacer 的进度百分比同时交给房间。

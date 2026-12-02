@@ -45,7 +45,7 @@ export function openLocalRoom(directory = stateDirectory, onChange, profile, onR
 // for the real state folder in ~/Library/Application Support/AI Room/, otherwise beside the rooms.
 export async function openLocalRooms(directory = stateDirectory) {
   const file = process.env.AIROOM_ACTIVITY_FILE || (directory === stateDirectory ? defaultActivityFile : join(directory, 'activity.json'))
-  const writer = file === 'off' ? null : createActivityWriter(file, { stateDirectory: directory })
+  const writer = file === 'off' ? null : createActivityWriter(file, { stateDirectory: directory, process: { pid: process.pid, startedAt: new Date().toISOString() } })
   // Finished runs go to runs.jsonl beside the activity file, one line each (see runs.mjs).
   const runs = file === 'off' ? null : createRunLog(join(dirname(file), 'runs.jsonl'))
   let set = null
@@ -55,9 +55,11 @@ export async function openLocalRooms(directory = stateDirectory) {
   set = await openRoomSet({ directory, open: (dir, entry) => openLocalRoom(dir, changed, profile, run => runs?.append(run, { room: entry })) })
   changed()
   // Opening or creating a room changes what the file should show even before anything is recorded there.
-  const { create, switchTo } = set
+  const { create, switchTo, close } = set
   const { snapshot } = set
+  // A room in the background changes the file too; and the file says so when AI Room closes.
   return Object.assign(set, {
+    close: async () => { try { await close() } finally { writer?.close() } },
     profile, shell: createShell(),
     snapshot: async () => ({ ...(await snapshot()), profile: profile.view() }),
     create: async name => { const result = await create(name); changed(); return result },
@@ -96,6 +98,7 @@ const commands = {
   web: ['type','revision','seat','enabled'], autoresume: ['type','revision','enabled'], queuefront: ['type','revision','id'],
   verifymode: ['type','revision','mode'], verify: ['type','revision','task','seat'], fixfrom: ['type','revision','task'],
   triggersave: ['type','revision','trigger'], triggerdelete: ['type','revision','id'], triggerrun: ['type','revision','id'],
+  suggest: ['type','revision','seat'],
 }
 // Fields a command may carry or leave out: files attached to what Yan sends, and asking for a plan first.
 const optional = { say: ['attachments','plan'], ask: ['attachments','plan'], start: ['attachments','plan'], note: ['attachments'], review: ['attachments','plan'], route: ['attachments','plan'], revise: ['attachments'] }
@@ -108,7 +111,7 @@ export function checkCommand(cmd) {
   if (keys.length !== allowed.length || !allowed.every(k=>Object.hasOwn(cmd,k))) return false
   if (Object.hasOwn(cmd,'attachments') && (!Array.isArray(cmd.attachments) || cmd.attachments.length > 10 || !cmd.attachments.every(validAttachment))) return false
   if (Object.hasOwn(cmd,'plan') && typeof cmd.plan !== 'boolean') return false
-  if (allowed.includes('seat') && !['neon','claude','codex'].includes(cmd.seat) && !(['chair', 'verify'].includes(cmd.type) && cmd.seat === '')) return false
+  if (allowed.includes('seat') && !['neon','claude','codex'].includes(cmd.seat) && !(['chair', 'verify', 'suggest'].includes(cmd.type) && cmd.seat === '')) return false
   if (cmd.type === 'credits') return typeof cmd.allow === 'boolean'
   if (cmd.type === 'auto' || cmd.type === 'web' || cmd.type === 'autoresume') return typeof cmd.enabled === 'boolean'
   if (cmd.type === 'verifymode') return ['off','auto','strict'].includes(cmd.mode)

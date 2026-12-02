@@ -33,7 +33,7 @@ const kinds = {
   approval: '请求批准', approval_result: '批准结果', steered: '中途补充', handover: '额度转交', substituted: '换人接替', fallback: '转交设置', chair: '评审主席',
   folders: '文件夹', reverted: '撤销单个文件', revised: '改写', context: '上下文设置', summary: '房间摘要', schedules: '定时任务', scheduled: '定时发出',
   isolation: '改动隔离', worktree: 'worktree', preview: '预览设置', plan_dropped: '计划搁置',
-  web: '联网设置', autoresume: '排队设置', triggers: '事件触发', triggered: '事件触发', verifymode: '验收设置', verified: '验收', requeued: '排队'
+  suggestmode: '预测设置', web: '联网设置', autoresume: '排队设置', triggers: '事件触发', triggered: '事件触发', verifymode: '验收设置', verified: '验收', requeued: '排队'
 }
 // Conversation records get a full body; the room's own bookkeeping is one line each.
 const talk = new Set(['original', 'message', 'artifact', 'queued'])
@@ -74,6 +74,10 @@ const rosterLines = new Map()
 let snapshot = null
 let desk = null
 let board = null
+let announcedReady = false
+let lastBusyAt = 0
+// The prediction Yan set aside (by its time), so it does not come back on the next refresh.
+let droppedSuggestion = null
 let editing = null
 const sceneModes = { chat: '群聊 · 同时回', round: '群聊 · 依次回', relay: '接力', review: '评审', route: '自动分派' }
 let routerDirty = false
@@ -665,6 +669,30 @@ function eventBody(event) {
   return elt('div', 'event-body plain', event.text ?? '')
 }
 
+// A seat's guess at what Yan will say next: shown above an empty input box; Tab (or a click) puts it in the box.
+const currentSuggestion = () => {
+  const item = snapshot?.suggestion
+  return item && item.at !== droppedSuggestion && !byId('task-text').value && !editingRef ? item : null
+}
+function showSuggestion() {
+  const item = currentSuggestion()
+  byId('suggestion').hidden = !item
+  if (!item) return
+  byId('suggestion-by').textContent = nameOf(item.seat) + ' 猜你要说'
+  byId('suggestion-text').textContent = item.text
+}
+function takeSuggestion() {
+  const item = currentSuggestion()
+  if (!item) return false
+  const draft = byId('task-text')
+  draft.value = item.text
+  droppedSuggestion = item.at
+  draft.focus()
+  draft.setSelectionRange(draft.value.length, draft.value.length)
+  showSuggestion()
+  updateButtons()
+  return true
+}
 function showRooms(data) {
   const list = byId('room-list')
   const rooms = data.rooms?.list ?? []
@@ -1084,8 +1112,13 @@ function apply(data, force = false) {
   byId('mentions').checked = data.mentions === true
   byId('fallback').checked = data.fallback === true
   byId('review-chair').value = data.chair ?? ''
+  showSuggestion(data)
+  // The first state is in: tell the app, which may hold a link to follow; follow one that came too early.
+  if (!announcedReady) { announcedReady = true; window.webkit?.messageHandlers?.airoom?.postMessage({ type: 'ready' }) }
+  if (pendingLink) setTimeout(() => followLink(pendingLink), 0)
   clearTimeout(poll)
   if (((data.task && active.has(data.task.state)) || data.routing || data.summarizing) && !document.hidden) {
+    lastBusyAt = Date.now()
     poll = setTimeout(() => refresh(false), data.live ? 600 : 900)
   } else if (!document.hidden) {
     // Nothing runs here, but a room in the background may be busy, and a schedule or a trigger may start
@@ -1094,7 +1127,11 @@ function apply(data, force = false) {
     const elsewhere = others.some(room => room.status?.busy || room.status?.approvals)
     const watching = (data.schedules ?? []).some(item => item.enabled) || (data.triggers ?? []).some(item => item.enabled) || data.queue?.length ||
       others.some(room => room.status?.schedules || room.status?.triggers || room.status?.queue)
-    if (elsewhere || watching) poll = setTimeout(() => refresh(false), elsewhere ? 2500 : 4000)
+    // The room may still be starting what follows a finished task (a check by another seat, the next in line),
+    // and a prediction arrives a moment after its reply: keep looking for a little while.
+    if (data.working || Date.now() - lastBusyAt < 4000) poll = setTimeout(() => refresh(false), 700)
+    else if (data.suggestionPending) poll = setTimeout(() => refresh(false), 1000)
+    else if (elsewhere || watching) poll = setTimeout(() => refresh(false), elsewhere ? 2500 : 4000)
   }
 }
 
@@ -1197,7 +1234,9 @@ desk = initDesk({ byId, elt, option, button, mutate, request, notify, nameOf, st
   activeTab, onTab: fn => tabListeners.push(fn), addAttachment, addReference, appendDraft, reveal })
 board = initBoard({ byId, elt, option, button, mutate, notify, nameOf, store, get snapshot() { return snapshot }, locked: () => !snapshot || busy || needRefresh, reveal })
 byId('refresh').addEventListener('click', () => refresh(true))
-byId('task-text').addEventListener('input', updateButtons)
+byId('task-text').addEventListener('input', () => { updateButtons(); showSuggestion() })
+byId('suggestion-text').addEventListener('click', takeSuggestion)
+byId('suggestion-drop').addEventListener('click', () => { droppedSuggestion = snapshot?.suggestion?.at ?? null; showSuggestion() })
 byId('recipient').addEventListener('change', () => {
   store.set('ai-room:recipient', byId('recipient').value)
   updateButtons()
@@ -1220,6 +1259,8 @@ byId('task-text').addEventListener('keydown', event => {
     else chooseMention(mention.index)
     return
   }
+  // Tab on an empty box takes the predicted next message.
+  if (event.key === 'Tab' && !event.shiftKey && !event.metaKey && !event.altKey && !event.ctrlKey && takeSuggestion()) { event.preventDefault(); return }
   // Shift+Tab: plan first, as in the desktop agents.
   if (event.key === 'Tab' && event.shiftKey && !event.metaKey && !event.altKey) {
     event.preventDefault()
@@ -1531,6 +1572,26 @@ function watchMention() {
 const dictation = { on: false, base: '', at: 0, held: 0 }
 const nativeBridge = window.webkit?.messageHandlers?.airoom ?? null
 window.airoomNative = window.airoomNative ?? {}
+// A link another app opened (airoom://room/<id>?show=waiting|board), handed over by the macOS app: go to that
+// room, then to the board or to whatever waits for Yan there. It only moves the view.
+let pendingLink = null
+function followLink(link) {
+  if (!link || typeof link.room !== 'string') return
+  if (!snapshot || busy || needRefresh) { pendingLink = link; return }
+  pendingLink = null
+  const arrive = () => setTimeout(() => {
+    if (link.show === 'board') board?.show(true)
+    else {
+      board?.show(false)
+      byId('thread').scrollTop = byId('thread').scrollHeight
+      if (link.show === 'waiting') (byId('approvals').hidden ? byId('thread') : byId('approvals')).scrollIntoView({ block: 'nearest' })
+    }
+    window.webkit?.messageHandlers?.airoom?.postMessage({ type: 'linkOpened' })
+  }, 60)
+  if (snapshot.roomId !== link.room && snapshot.rooms?.list?.some(room => room.id === link.room)) mutate({ type: 'openroom', id: link.room }, arrive)
+  else arrive()
+}
+window.airoomNative.onOpenLink = followLink
 window.airoomNative.onDictation = update => {
   const draft = byId('task-text')
   const note = byId('dictation')

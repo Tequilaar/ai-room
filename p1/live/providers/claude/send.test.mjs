@@ -96,10 +96,14 @@ function fakeCli(changes = {}) {
             overageStatus: 'rejected', isUsingOverage: changes.overage ?? false,
             unifiedWindows: { five_hour: { utilization: 0.27, status: 'allowed' }, seven_day: { utilization: 0.22, status: 'allowed' } } } },
           { type: 'result', subtype: 'success', is_error: false, session_id: changes.otherSession ?? sessionId, num_turns: changes.turns ?? 1, result: '收到',
-            fast_mode_state: changes.fast ?? 'off', usage: { speed: 'standard' }, modelUsage: { [changes.usedModel ?? model]: { provider: changes.provider ?? 'firstParty' } },
+            fast_mode_state: changes.fast ?? 'off', usage: { speed: 'standard', ...(changes.usage ?? {}) }, modelUsage: { [changes.usedModel ?? model]: { provider: changes.provider ?? 'firstParty' } },
             permission_denials: changes.denials ?? [] },
         ]
         for (const frame of frames) send(frame)
+        // With --prompt-suggestions the CLI sends its guess at the next user message a moment after the turn.
+        if (args.includes('--prompt-suggestions=true') && changes.suggestion !== null) {
+          setTimeout(() => send({ type: 'prompt_suggestion', suggestion: changes.suggestion ?? '继续下一步', uuid: 'u-1', session_id: sessionId }), 20)
+        }
     }
     return child
   }
@@ -361,4 +365,36 @@ test('with file access and Pacer on this Mac, the seat gets Pacer\'s server and 
   assert.match(argOf(args, '--append-system-prompt'), /mcp__pacer__report_progress/)
   assert.equal(done.text, '收到')
   assert.ok(done.activity.includes('报告进度（Pacer） 40%'))
+})
+
+test('this turn\'s tokens come from the result; a Pacer percentage is passed on as it is reported', async t => {
+  const { result } = await turn(t, { usage: { input_tokens: 12, cache_creation_input_tokens: 300, cache_read_input_tokens: 9000, output_tokens: 45 } })
+  assert.deepEqual([result.route.tokensInput, result.route.tokensOutput, result.route.tokensCacheRead, result.route.tokensText], [312, 45, 9000, '输入 312 · 输出 45 · 缓存 9000'])
+  const seen = []
+  const reader = createTurnReader({ sessionId: 's', model, tools: ['Read', pacerTool], servers: ['pacer'], onProgress: percent => seen.push(percent) })
+  reader.push({ type: 'system', subtype: 'init', session_id: 's', model, apiKeySource: 'none', tools: ['Read', pacerTool], mcp_servers: [{ name: 'pacer' }] })
+  reader.push({ type: 'assistant', session_id: 's', parent_tool_use_id: null, message: { model, content: [{ type: 'tool_use', name: pacerTool, input: { percent: 40 } }] } })
+  assert.deepEqual(seen, [40])
+})
+
+test('asked to predict, the seat starts the CLI with prompt suggestions and passes on its guess after the reply', async t => {
+  assert.ok(!turnArguments({ selection, sessionId: 's' }).some(arg => arg.startsWith('--prompt-suggestions')))
+  assert.ok(turnArguments({ selection, sessionId: 's', access: { level: 'text', suggest: true } }).includes('--prompt-suggestions=true'))
+  const guesses = []
+  let resolveGuess
+  const guessed = new Promise(resolve => { resolveGuess = resolve })
+  const { double, result } = await turn(t, { suggestion: '  那就按这个方案做吧  ' },
+    { probe: { access: { level: 'text', suggest: true } }, execute: { onSuggestion: text => { guesses.push(text); resolveGuess() } } })
+  // The reply is back before the guess arrives.
+  assert.equal(result.text, '收到')
+  assert.deepEqual(guesses, [])
+  await guessed
+  assert.deepEqual(guesses, ['那就按这个方案做吧'])
+  await new Promise(resolve => setTimeout(resolve, 20))
+  // The process is let go once the guess is in.
+  assert.ok(double.log.spawns.at(-1).args.includes('--prompt-suggestions=true'))
+  // Not asked: the CLI is started without the flag and nothing is waited for.
+  const plain = await turn(t, {}, { execute: { onSuggestion: () => guesses.push('x') } })
+  assert.ok(!plain.double.log.spawns.at(-1).args.some(arg => arg.startsWith('--prompt-suggestions')))
+  assert.equal(guesses.length, 1)
 })

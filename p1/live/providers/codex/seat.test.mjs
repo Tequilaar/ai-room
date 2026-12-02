@@ -54,11 +54,24 @@ function fakeServer(changes = {}) {
             if (changes.threadLost) { send({ id: message.id, error: { code: -32000, message: 'not found' } }); break }
             reply({ thread: { id: message.params.threadId, cwd: message.params.cwd, ...(changes.resumePath ? { path: changes.resumePath } : {}) }, model: changes.resumeModel ?? message.params.model,
               reasoningEffort: message.params.config.model_reasoning_effort }); break
+          case 'thread/fork':
+            log.fork = message.params
+            if (changes.forkFails) { send({ id: message.id, error: { code: -32000, message: 'no' } }); break }
+            reply({ thread: { id: 'fork-1' } }); break
+          case 'thread/unsubscribe': reply({}); break
           case 'thread/start':
             log.threadStart = message.params
             reply({ thread: { id: 'thread-1' }, model: changes.threadModel ?? message.params.model,
               reasoningEffort: changes.threadEffort ?? message.params.config.model_reasoning_effort }); break
           case 'turn/start': {
+            // The prediction turn on the ephemeral fork: one answer in the asked shape.
+            if (message.params.threadId === 'fork-1') {
+              log.forkTurn = message.params
+              reply({ turn: { id: 'turn-f' } })
+              note('item/completed', { threadId: 'fork-1', turnId: 'turn-f', item: { type: 'agentMessage', id: 'f1', text: changes.prediction ?? '{"next":"  好，那就合并吧  "}' } })
+              note('turn/completed', { threadId: 'fork-1', turn: { id: 'turn-f', status: 'completed', error: null } })
+              break
+            }
             log.turnInput = message.params
             if (changes.hang) { reply({ turn: { id: 'turn-1' } }); break }
             const base = { threadId: 'thread-1', turnId: 'turn-1' }
@@ -399,4 +412,44 @@ test('a thread created outside the fixed project folder is not continued; a new 
   assert.equal(permit.resumed, false)
   assert.equal(permit.nativeSessionId, 'thread-1')
   assert.ok(server.log.methods.includes('thread/start'))
+})
+
+test('asked to predict, the seat forks the thread in prediction mode after the reply and passes on the guess', async t => {
+  const run = async (changes, access) => {
+    const server = fakeServer(changes)
+    const seat = await seatWith(t, server, { predictTimeoutMs: 300 })
+    const report = await seat.probe({ selection, access })
+    assert.equal(report.state, 'ready', report.reason)
+    const guesses = []
+    const permit = await report.authorize({ taskId: 'T', opId: 'T/codex', selection })
+    const result = await permit.execute({ text: '测试', handoffs: [], onSuggestion: text => guesses.push(text) })
+    await report.dispose()
+    await new Promise(resolve => setTimeout(resolve, 40))
+    return { server, result, guesses }
+  }
+  const asked = await run({}, { level: 'text', suggest: true })
+  assert.equal(asked.result.text, '收到')
+  assert.deepEqual(asked.guesses, ['好，那就合并吧'])
+  // The experimental interface is asked for only in this case; the fork is ephemeral and the turn there only predicts.
+  assert.deepEqual(asked.server.log.spawns.length, 1)
+  assert.deepEqual(asked.server.log.fork, { threadId: 'thread-1', experimentalPredictionMode: true, ephemeral: true, excludeTurns: true })
+  assert.equal(asked.server.log.forkTurn.effort, 'low')
+  assert.deepEqual(asked.server.log.forkTurn.outputSchema.required, ['next'])
+  assert.match(asked.server.log.forkTurn.input[0].text, /不是 Yan 发来的消息[\s\S]*预测 Yan 最可能发出的下一条消息/)
+  assert.ok(asked.server.log.methods.includes('thread/unsubscribe'))
+  // The connection is closed after the guess, not before.
+  assert.equal(asked.server.log.killed, 1)
+  // Not asked: no fork. An empty guess, an unreadable answer or a failed fork give nothing.
+  const plain = await run({}, { level: 'text' })
+  assert.deepEqual([plain.guesses, plain.server.log.fork], [[], undefined])
+  for (const changes of [{ prediction: '{"next":""}' }, { prediction: 'not json' }, { forkFails: true }]) {
+    assert.deepEqual((await run(changes, { level: 'text', suggest: true })).guesses, [], JSON.stringify(changes))
+  }
+})
+
+test('this turn\'s tokens are its own model calls added up, cached input apart', async t => {
+  const usage = (input, cached, output, reasoning) => ['thread/tokenUsage/updated', { tokenUsage: { total: { totalTokens: 99999 }, last: { totalTokens: input + output, inputTokens: input, cachedInputTokens: cached, outputTokens: output, reasoningOutputTokens: reasoning }, modelContextWindow: 258400 } }]
+  const { result } = await turn(t, { during: [usage(12000, 9000, 300, 120), usage(12500, 12000, 80, 10)] })
+  assert.deepEqual([result.route.tokensInput, result.route.tokensCacheRead, result.route.tokensOutput, result.route.tokensThinking, result.route.modelCalls], [3500, 21000, 380, 130, 2])
+  assert.equal(result.route.contextUsed, 12580)
 })

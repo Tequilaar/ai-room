@@ -33,7 +33,7 @@ function seatsDouble({ reply = () => null, act = () => {} } = {}) {
       authorize: async ({ taskId, opId, selection: chosen }) => ({ provider: seat, taskId, opId, ...chosen, nativeSessionId: 's-' + seat,
         selectionEvidence: { model: 'request', effort: 'request' },
         async execute(input) {
-          const { signal, onText, onStopped, approve, onSteerReady, ...rest } = input
+          const { signal, onText, onStopped, onProgress, onSuggestion, approve, onSteerReady, ...rest } = input
           seen.push({ seat, ...structuredClone(rest) })
           await act(seat, input)
           const text = reply(seat, input) ?? 'reply from ' + seat

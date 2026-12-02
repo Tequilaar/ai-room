@@ -147,6 +147,16 @@ Yan 决定任务完成时的通知由 Pacer Plus 来发。活动文件为此多�
 
 `room.sqlite` 现在是 WAL 模式，房间开着时用只读方式打开即可（比如 `sqlite3 -readonly room.sqlite "select body from events order by seq desc limit 5"`）；每行 `body` 是一条 JSON 事件，里面有消息正文。只有一个写入者这件事由同目录的 `room.lock` 保证，读取不受影响；不要往里写。事件的字段是 AI Room 内部用的，可能变化，所以稳定的接口仍然是活动文件和 `runs.jsonl`。
 
+## 4.5 对 Pacer Plus 回复里五点的处理（2026-12-02）
+
+| Pacer Plus 提的 | AI Room 这边做了什么 |
+|---|---|
+| 1. 基米氖的进度到不了 Pacer | 三席报告给 Pacer 的百分比现在都由房间转进活动文件：`seats.<席>.progress = { "percent", "at", "opId" }` 是这一席在当前房间这一次（或上一次）运行里最新的百分比，下一次运行开始时清空；`seats.<席>.running.progress` 是它正在回复时的百分比，不管在哪个房间。真实验证里三席都是 0 和 100 |
+| 2. 用量只有“最近一次”，而且三席都是空的 | 每席多了只增不减的 `totals = { "runs", "tokens": { "input", "output", "thinking", "cacheRead" }, "quotaUsed": { "fiveHour", "weekly" }, "creditsUsed" }`，是这一席在所有房间里被采用的回复的累计；漏读几次也不会丢。逐次的数字在 `runs.jsonl`。之前是空的有两个原因：活动文件只反映当前房间（当时是没有新格式回执的“日常”），以及 Claude、Codex 还没有记 token。现在 Claude、Codex 的回执也带这一轮的 token 数。额度占比和 credits 仍然只有基米氖有。基米氖在改成按轮计数之前的旧回执不计入 token 累计（那些数是会话累计，会算多） |
+| 3. 没有存活信号 | 顶层多了 `process = { "pid", "startedAt" }` 和 `closedAt`。进程活着文件就是当前的；AI Room 正常退出时把 `process` 置空、写上 `closedAt`，并把“正在回复”改成“中断”；崩溃时文件停在原样，但 `pid` 已经不在了 |
+| 4. `finished` 信息太少 | `finished` 现在是所有房间里最后结束的那个任务：`{ "taskId", "state", "at", "seq", "scope", "seats", "answered", "room": { "id", "name" }, "link" }`，后台房间里结束的任务也会写；每个房间自己最后结束的任务在 `rooms[i].finished`。仍然不带消息正文 |
+| 5. `waiting` 只能提醒，没有跳转链接，也不能代答 | 应用登记了 `airoom://` 链接：`airoom://room/<房间 id>` 切到那个房间，`?show=waiting` 到等你处理的地方，`?show=board` 到看板。活动文件里直接给出：`waiting.link`、`rooms[i].link`、`rooms[i].waitingLink`、`finished.link`。链接只能切换显示，不能发送或批准。**代答批准没有做**：批准是 Yan 对改文件和跑命令的把关，要不要让别的应用替他点，由 Yan 决定 |
+
 ## 5. 建议 Pacer Plus 这边做的（按推荐顺序）
 
 A. **读活动文件和 `runs.jsonl`**：按 `seats` 显示三席各自的型号、档位、状态和额度，按 `rooms` 显示哪个房间在跑、哪个在等人；每次运行的 token、耗时、额度从 `runs.jsonl` 读（跟着文件末尾读新行即可）。文件不存在就说明 AI Room 没开过新版本。

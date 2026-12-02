@@ -16,6 +16,8 @@ final class RoomApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
   private var origin: URL?
   private var output = ""
   private var stopping = false
+  // A link another app asked to open (airoom://room/<id>?show=waiting|board), kept until the page has taken it.
+  private var pendingLink: [String: String]?
   // Voice input: macOS's own recognizer, on this Mac only (never sent to a server).
   private var recognizer: SFSpeechRecognizer?
   private var recognition: SFSpeechAudioBufferRecognitionRequest?
@@ -50,6 +52,23 @@ final class RoomApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+  // Links from other apps on this Mac (Pacer Plus's notifications): go to a room, and to what waits there.
+  // Only the room's id and one of two fixed words are taken from the link; it cannot send or approve anything.
+  func application(_ application: NSApplication, open urls: [URL]) {
+    for url in urls {
+      guard url.scheme == "airoom", url.host == "room" else { continue }
+      let id = url.pathComponents.dropFirst().first ?? ""
+      guard id.range(of: "^[A-Za-z0-9_-]{1,64}$", options: .regularExpression) != nil else { continue }
+      var link = ["room": id]
+      if let show = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "show" })?.value,
+         ["waiting", "board"].contains(show) { link["show"] = show }
+      pendingLink = link
+      NSApp.activate(ignoringOtherApps: true)
+      window?.makeKeyAndOrderFront(nil)
+      send("onOpenLink", link)
+    }
+  }
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     guard let service, service.isRunning, !stopping else { return .terminateNow }
@@ -215,6 +234,9 @@ final class RoomApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
           let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
     switch type {
     case "pickFolders": pickFolders()
+    // The page is up: hand over a link that arrived before it was. The page says when it has followed one.
+    case "ready": if let link = pendingLink { send("onOpenLink", link) }
+    case "linkOpened": pendingLink = nil
     case "dictation":
       if (body["action"] as? String) == "start" { startDictation(locale: body["locale"] as? String ?? "zh-CN") } else { stopDictation(final: true) }
     default: break
@@ -223,7 +245,7 @@ final class RoomApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
 
   private func send(_ function: String, _ value: Any) {
     guard let data = try? JSONSerialization.data(withJSONObject: value), let json = String(data: data, encoding: .utf8) else { return }
-    web.evaluateJavaScript("window.airoomNative && window.airoomNative.\(function) && window.airoomNative.\(function)(\(json))")
+    web?.evaluateJavaScript("window.airoomNative && window.airoomNative.\(function) && window.airoomNative.\(function)(\(json))")
   }
 
   private func pickFolders() {

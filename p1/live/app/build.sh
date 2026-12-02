@@ -34,6 +34,10 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>CFBundleURLTypes</key><array><dict>
+    <key>CFBundleURLName</key><string>local.airoom.link</string>
+    <key>CFBundleURLSchemes</key><array><string>airoom</string></array>
+  </dict></array>
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
   <key>NSMicrophoneUsageDescription</key><string>语音输入：把你说的话转成文字放进输入框。</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>语音输入只用这台 Mac 本机的语音识别，声音不会传到服务器。</string>

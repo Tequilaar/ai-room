@@ -112,7 +112,8 @@ async function withSurface(server, profile, body) {
             isolation: ['mode','revision','type'], worktree: ['action','revision','task','type'], preview: ['command','revision','type','url'],
             web: ['enabled','revision','seat','type'], autoresume: ['enabled','revision','type'], queuefront: ['id','revision','type'],
             verifymode: ['mode','revision','type'], verify: ['revision','seat','task','type'], fixfrom: ['revision','task','type'],
-            triggersave: ['revision','trigger','type'], triggerdelete: ['id','revision','type'], triggerrun: ['id','revision','type']
+            triggersave: ['revision','trigger','type'], triggerdelete: ['id','revision','type'], triggerrun: ['id','revision','type'],
+            suggest: ['revision','seat','type']
           }[command.type]
           // Files attached to what Yan sends and "plan first" ride along on the sending commands.
           const optional = ['attachments','plan']
@@ -687,6 +688,8 @@ async function checkBoard(directory, profile) {
       seen.push({ seat, text: input.text, access: input.access })
       if (seat === 'claude' && input.access?.level === 'write') writeFileSync(join(input.access.workspace, 'made.txt'), 'v' + seen.length + '\n')
       const result = await original(input)
+      // The seat chosen to predict hands over its guess at Yan's next message.
+      if (input.access?.suggest) input.onSuggestion?.('那就把它合并吧')
       return input.text.startsWith('请验收') ? { ...result, text: '看了 made.txt。\n\n' + verdicts.shift() } : result
     }
   }
@@ -750,6 +753,21 @@ async function checkBoard(directory, profile) {
     await expect(page.locator('#events li[data-kind=triggered]')).toContainText('事件触发“构建完成”（本机 webhook）', { timeout: 12000 })
     await expect(page.locator('#events li[data-kind=artifact]').last()).toContainText('exit 0')
     assert.equal(seen.at(-1).seat, 'codex')
+    // Predicting Yan's next message: the chosen seat's guess shows by the input box; Tab puts it in.
+    await page.locator('#suggest-seat').selectOption('codex')
+    await expect(page.locator('#events li[data-kind=suggestmode]')).toContainText('预测你的下一句')
+    await expect(page.locator('#suggestion')).toBeHidden()
+    await page.locator('#recipient').selectOption('codex')
+    await page.locator('#task-text').fill('这个改动可以了吗')
+    await page.locator('#start').click()
+    await expect(page.locator('#suggestion-text')).toHaveText('那就把它合并吧')
+    await expect(page.locator('#suggestion-by')).toContainText('Codex')
+    await page.locator('#task-text').focus()
+    await page.locator('#task-text').press('Tab')
+    await expect(page.locator('#task-text')).toHaveValue('那就把它合并吧')
+    await expect(page.locator('#suggestion')).toBeHidden()
+    await page.locator('#task-text').fill('')
+    await expect(page.locator('#suggestion')).toBeHidden()
     // The queue setting.
     await page.locator('#autoresume').check()
     await expect(page.locator('#events li[data-kind=autoresume]')).toContainText('自动接着开始')
@@ -771,7 +789,7 @@ async function checkBoard(directory, profile) {
     await page.locator('#file-force').click()
     await expect(page.locator('#file-edit-bar')).toBeHidden()
     assert.equal(readFileSync(join(directory, 'workspace', 'notes.md'), 'utf8'), '我的版本\n')
-    assert.deepEqual(uiPosts(calls),['select','select','select','web','access','verifymode','ask','fixfrom','triggersave','autoresume'])
+    assert.deepEqual(uiPosts(calls),['select','select','select','web','access','verifymode','ask','fixfrom','triggersave','suggest','ask','autoresume'])
   })
 }
 

@@ -63,6 +63,12 @@ const toolItems = ['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicTool
   'webSearch', 'imageView', 'imageGeneration', 'functionCallOutput']
 const allowedItems = (level, web = false) => [...(({ read: ['commandExecution', 'fileChange'], write: ['commandExecution', 'fileChange'], ask: ['commandExecution', 'fileChange'] })[level] ?? []),
   ...(web ? ['webSearch'] : [])]
+// Predicting Yan's next message, the way the official app makes its side generations: an ephemeral fork of the
+// seat's thread in prediction mode (it inherits the thread's context, so little is read anew), one turn there
+// with a fixed answer shape, and the fork is dropped. The seat's own thread never sees the request.
+export const predictionPrompt = '（这不是 Yan 发来的消息，是 AI Room 的内部请求：不要执行任何操作，不要调用工具。）根据到目前为止的对话，预测 Yan 最可能发出的下一条消息。' +
+  '用 Yan 自己的口吻和语言，写成可以直接发出去的一句话，不超过 60 个字；不要解释。实在猜不出时 next 留空。只输出 JSON：{"next":"……"}'
+const predictionShape = { type: 'object', properties: { next: { type: 'string' } }, required: ['next'], additionalProperties: false }
 const webNote = '这一席开了联网：需要查最新资料时可以用你自带的网页搜索，并在回复里注明来源；命令仍然不能联网。'
 // At the ask level Codex asks before commands and file changes (approval policy "untrusted"); Yan answers in the room.
 // A text-only seat also runs with "untrusted", so any command or file change must be asked for first; the
@@ -192,7 +198,7 @@ const routeOf = (plan, before, after, extra = {}) => ({
 })
 
 export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd = seatDirectory, project = codexProject, rpcTimeoutMs = 20000,
-  turnTimeoutMs = 10 * 60 * 1000, offline = () => process.env.AIROOM_OFFLINE === '1' } = {}) {
+  turnTimeoutMs = 10 * 60 * 1000, offline = () => process.env.AIROOM_OFFLINE === '1', predictTimeoutMs = 30000 } = {}) {
 
   async function inspect({ selection } = {}) {
     if (!validSelection(selection)) return blocked('selection_required', '请先为 Codex 选择具体型号和推理档位。')
@@ -211,7 +217,7 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
     const credits = allowCredits === true
     const files = { ...(access.level !== 'text' && access.workspace
       ? { level: access.level, workspace: access.workspace, folders: access.folders?.length ? [...access.folders] : [access.workspace] } : { level: 'text' }),
-      ...(access.web === true ? { web: true } : {}) }
+      ...(access.web === true ? { web: true } : {}), ...(access.suggest === true ? { suggest: true } : {}) }
     let link
     const stop = (code, reason, facts) => { link?.close(); return blocked(code, reason, facts) }
     try {
@@ -220,7 +226,8 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
       const child = spawnFn(binary, argumentsFor(files.level, configuredMcpServers(), files.web === true), { cwd, shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnvironment() })
       link = connect(child, rpcTimeoutMs)
       signal?.addEventListener('abort', () => link.close(), { once: true })
-      await link.call('initialize', { clientInfo: { name: 'ai_room', title: 'AI Room', version: '1' }, capabilities: { experimentalApi: false } })
+      // Prediction mode is part of the app-server's experimental interface; it is asked for only when the room wants this seat to predict.
+      await link.call('initialize', { clientInfo: { name: 'ai_room', title: 'AI Room', version: '1' }, capabilities: { experimentalApi: files.suggest === true } })
       link.notify('initialized')
       const { account } = await link.call('account/read', { refreshToken: false })
       if (account?.type !== 'chatgpt') return stop('codex_not_chatgpt_login', '官方 CLI 当前不是 ChatGPT 登录，未发送。', { accountKind: typeof account?.type === 'string' ? account.type : null })
@@ -256,9 +263,10 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
         return stop('codex_effort_unavailable', selection.model + ' 不支持档位 ' + selection.effort + '（可选：' + efforts.join('、') + '），未发送。', facts)
       }
       // A cancelled turn may still be waiting for Codex to confirm the stop; the connection closes after that.
-      const stopping = { done: null }
+      const stopping = { done: null, predicting: null }
       return { ...report, facts, authorize: input => authorize(link, plan, before, credits, files, input, stopping),
-        dispose: async () => { await stopping.done; link.close() } }
+        // A prediction still being made keeps the connection; the room does not wait for it.
+        dispose: async () => { await stopping.done; if (stopping.predicting) stopping.predicting.finally(() => link.close()); else link.close() } }
     } catch {
       return stop(signal?.aborted ? 'probe_cancelled' : 'codex_status_unavailable',
         signal?.aborted ? '已中止本机 Codex 检查。' : '没有从官方 Codex CLI 读到完整的账号状态，未发送。')
@@ -303,7 +311,7 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
     return {
       provider: 'codex', taskId, opId, model: selection.model, effort: selection.effort, nativeSessionId: threadId,
       selectionEvidence: { model: 'session', effort: 'session' }, resumed,
-      execute: ({ text, handoffs, context, onText, onStopped, mentions, askedBy, roles, memory, review, persona, names, approve, onSteerReady, signal,
+      execute: ({ text, handoffs, context, onText, onStopped, onProgress, onSuggestion, mentions, askedBy, roles, memory, review, persona, names, approve, onSteerReady, signal,
         attachments = [], plan: planOnly = false, revised }) => {
         const reply = { taskId, opId, nativeSessionId: threadId }
         if (used) return { ...reply, stopped: '同一许可不能发送两次' }
@@ -312,20 +320,55 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
         const images = attachments.filter(item => item.image).map(item => item.path)
         const listed = attachments.map(item => item.image ? { ...item, sent: true, image: true } : item.pdf ? { ...item, pdf: undefined } : item)
         return runTurn({ link, threadId, selection, prompt: compose({ seat: 'codex', scope, text, handoffs, context, fresh: !resumed, access: files, mentions, askedBy, roles, memory, review, persona, names,
-          attachments: listed, plan: planOnly, revised }), images, signal, plan, before, credits, onText, onStopped, files, stopping, approve, onSteerReady })
-          .then(turn => turn.ok
-          ? { ...reply, model: selection.model, effort: selection.effort, text: turn.text, route: turn.route, activity: turn.activity,
-            selectionEvidence: { model: 'session', effort: 'session' } }
-          : { ...reply, stopped: turn.reason, route: turn.route, activity: turn.activity })
+          attachments: listed, plan: planOnly, revised }), images, signal, plan, before, credits, onText, onProgress, onStopped, files, stopping, approve, onSteerReady })
+          .then(turn => {
+            if (turn.ok && files.suggest === true && typeof onSuggestion === 'function' && !link.closed) {
+              stopping.predicting = predictNext(link, threadId).then(next => { if (next) { try { onSuggestion(next) } catch {} } }).catch(() => {})
+            }
+            return turn.ok
+              ? { ...reply, model: selection.model, effort: selection.effort, text: turn.text, route: turn.route, activity: turn.activity,
+                selectionEvidence: { model: 'session', effort: 'session' } }
+              : { ...reply, stopped: turn.reason, route: turn.route, activity: turn.activity }
+          })
       },
     }
   }
 
-  function runTurn({ link, threadId, selection, prompt, images = [], signal, plan, before, credits, onText, onStopped, files = { level: 'text' }, stopping = {},
+  // One prediction: fork, ask, read the answer, let the fork go. Any request the fork makes is refused (no handler
+  // is set), a failure or thirty seconds without an answer gives nothing.
+  async function predictNext(link, threadId) {
+    const fork = await link.call('thread/fork', { threadId, experimentalPredictionMode: true, ephemeral: true, excludeTurns: true })
+    const forkId = fork?.thread?.id
+    if (typeof forkId !== 'string' || !forkId || forkId === threadId) return null
+    let text = ''
+    const answered = new Promise(resolve => {
+      const timer = setTimeout(() => { off(); resolve(null) }, predictTimeoutMs)
+      timer.unref?.()
+      const off = link.listen((method, params) => {
+        if (method === 'transport/closed') { clearTimeout(timer); off(); return resolve(null) }
+        if (params.threadId !== forkId) return
+        if (method === 'server/request') { clearTimeout(timer); off(); return resolve(null) }
+        if (method === 'item/completed' && params.item?.type === 'agentMessage' && typeof params.item.text === 'string') text = params.item.text
+        if (method === 'turn/completed') { clearTimeout(timer); off(); resolve(params.turn?.status === 'completed' ? text : null) }
+      })
+    })
+    try { await link.call('turn/start', { threadId: forkId, effort: 'low', outputSchema: predictionShape, input: [{ type: 'text', text: predictionPrompt, text_elements: [] }] }) }
+    catch { return null }
+    const raw = await answered
+    link.call('thread/unsubscribe', { threadId: forkId }).catch(() => {})
+    if (!raw) return null
+    let next = null
+    try { next = JSON.parse(/\{[\s\S]*\}/.exec(raw)?.[0] ?? '')?.next } catch {}
+    return typeof next === 'string' && next.trim() ? next.trim().replace(/\s+/g, ' ').slice(0, 500) : null
+  }
+
+  function runTurn({ link, threadId, selection, prompt, images = [], signal, plan, before, credits, onText, onProgress, onStopped, files = { level: 'text' }, stopping = {},
     approve, onSteerReady }) {
     const folders = files.folders?.length ? files.folders : files.workspace ? [files.workspace] : []
     const insideRoom = path => folders.some(folder => inside(path, folder))
     let context = null
+    // What this turn's model calls used, added up from Codex's report after each call (cached input is counted apart).
+    const spent = { calls: 0, input: 0, cached: 0, output: 0, reasoning: 0 }
     return new Promise(resolve => {
       let turnId = null, answer = null, settled = false, liveItem = null, liveText = '', timer
       const activity = []
@@ -381,7 +424,9 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
         signal?.removeEventListener('abort', cancel)
         let after = null
         if (!reason) { try { after = limitsOf(await link.call('account/rateLimits/read', {})) } catch {} }
-        const route = { ...routeOf(plan, before, after, { useCredits: credits }), ...(context ?? {}) }
+        const route = { ...routeOf(plan, before, after, { useCredits: credits }), ...(context ?? {}),
+          ...(spent.calls ? { tokensInput: spent.input, tokensOutput: spent.output, tokensThinking: spent.reasoning, tokensCacheRead: spent.cached, modelCalls: spent.calls,
+            tokensText: ('输入 ' + spent.input + ' · 输出 ' + spent.output + ' · 思考 ' + spent.reasoning + ' · 缓存 ' + spent.cached).slice(0, 80) } : {}) }
         if (!reason && route.creditsBalanceChanged === true && !credits) reason = 'credits 余额在本轮前后发生了变化'
         resolve(reason ? { ok: false, reason, route, activity } : { ok: true, text: answer, route, activity })
       }
@@ -405,9 +450,20 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
         if (params.threadId !== threadId) return
         // How full the thread's context is, as Codex reports it after each model call.
         if (method === 'thread/tokenUsage/updated') {
+          // One that arrives before the turn's id is known is looked at again once it is.
+          if (!turnId && !settled) { if (early.length < 500) early.push([method, params]); return }
           const usage = params.tokenUsage
           const used = usage?.last?.totalTokens ?? usage?.total?.totalTokens
           if (Number.isFinite(used)) context = { contextUsed: used, ...(Number.isFinite(usage.modelContextWindow) ? { contextWindow: usage.modelContextWindow } : {}) }
+          const last = usage?.last
+          if (!settled && turnId && (params.turnId === undefined || params.turnId === turnId) && last && Number.isFinite(last.inputTokens)) {
+            const cached = Number.isFinite(last.cachedInputTokens) ? last.cachedInputTokens : 0
+            spent.calls++
+            spent.input += Math.max(0, last.inputTokens - cached)
+            spent.cached += cached
+            spent.output += Number.isFinite(last.outputTokens) ? last.outputTokens : 0
+            spent.reasoning += Number.isFinite(last.reasoningOutputTokens) ? last.reasoningOutputTokens : 0
+          }
           return
         }
         // Remember which files each change touches, so an approval request for it can name them.
@@ -426,7 +482,10 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
         if (method === 'error' && !params.willRetry) return finish('官方 CLI 报告本轮出错')
         const item = params.item
         if ((method === 'item/started' || method === 'item/completed') && pacerReport(item)) {
-          if (method === 'item/completed') activity.push('报告进度（Pacer）' + (Number.isFinite(item.arguments?.percent) ? ' ' + item.arguments.percent + '%' : ''))
+          if (method === 'item/completed') {
+            activity.push('报告进度（Pacer）' + (Number.isFinite(item.arguments?.percent) ? ' ' + item.arguments.percent + '%' : ''))
+            if (Number.isFinite(item.arguments?.percent)) { try { onProgress?.(item.arguments.percent) } catch {} }
+          }
           return
         }
         if ((method === 'item/started' || method === 'item/completed') && toolItems.includes(item?.type)) {

@@ -315,7 +315,7 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
     return {
       provider: 'neon', taskId, opId, model: selection.model, effort: selection.effort, nativeSessionId: conversationId,
       selectionEvidence: { model: 'session', effort: 'session' }, resumed: facts.resumed,
-      execute: async ({ text, handoffs, context, onText, onStopped, mentions, askedBy, roles, memory, review, persona, names, approve, onSteerReady, signal,
+      execute: async ({ text, handoffs, context, onText, onStopped, onProgress, mentions, askedBy, roles, memory, review, persona, names, approve, onSteerReady, signal,
         attachments = [], plan = false, revised }) => {
         const reply = { taskId, opId, nativeSessionId: conversationId }
         if (used) return { ...reply, stopped: '同一许可不能发送两次' }
@@ -323,7 +323,7 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
         const shown = await showable(attachments)
         try {
           const turn = await runTurn({ link, conversationId, prompt: compose({ seat: 'neon', scope, text, handoffs, context, fresh: !facts.resumed, access: files, mentions, askedBy, roles, memory, review, persona, names,
-            attachments: shown.listed, plan, revised }), signal, facts, onText, files, viewing: shown.paths,
+            attachments: shown.listed, plan, revised }), signal, facts, onText, onProgress, files, viewing: shown.paths,
             approve, onSteerReady, onStopped, ...extra })
           return turn.ok
             ? { ...reply, model: selection.model, effort: selection.effort, text: turn.text, route: turn.route, activity: turn.activity,
@@ -358,7 +358,7 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
     }
   }
 
-  function runTurn({ link, conversationId, prompt, signal, facts, onText, files = { level: 'text' }, viewing = [], approve, onSteerReady, onStopped,
+  function runTurn({ link, conversationId, prompt, signal, facts, onText, onProgress, files = { level: 'text' }, viewing = [], approve, onSteerReady, onStopped,
     gate, home, reading, model }) {
     const withinRoom = path => (files.folders?.length ? files.folders : files.workspace ? [files.workspace] : []).some(folder => within(path, folder))
     // Opening one of this turn's attached pictures or PDFs (and nothing else) with view_file or read_file.
@@ -528,7 +528,10 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
           if (body.state === 'DONE' && body.usage && typeof body.usage === 'object' && Number.isFinite(body.usage.input_tokens)) calls.push(body.usage)
           if (body.state === 'ERROR' && body.step_type !== 'tool') return finish('官方 agy 报告本轮出错')
           if (body.step_type === 'tool' && pacerReport(body)) {
-            if (body.state === 'DONE') activity.push('报告进度（Pacer）')
+            // The percentage goes to the room as well, so programs that cannot see this seat's own folder can show it.
+            const percent = toolInfo(body.tool_info)?.parameters?.Arguments?.percent
+            const known = Number.isFinite(percent) && percent >= 0 && percent <= 100
+            if (body.state === 'DONE') { activity.push('报告进度（Pacer）' + (known ? ' ' + percent + '%' : '')); if (known) { try { onProgress?.(percent) } catch {} } }
             if (body.state === 'ERROR') activity.push('报告进度（Pacer）失败')
             return
           }

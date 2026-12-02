@@ -406,3 +406,10 @@ button.card-title:hover { color: var(--text); text-decoration: underline }
 /* A trigger's line: what it is on top, its buttons underneath (the right column is narrow). */
 .trigger-list li { flex-wrap: wrap; justify-content: flex-end }
 .trigger-list li > span { flex: 1 1 100% }
+/* The predicted next message, above the input box. */
+.suggestion { display: flex; align-items: center; gap: 6px; margin: 0 0 4px; font-size: 12px; color: var(--muted) }
+.suggestion[hidden] { display: none }
+.suggestion-by { white-space: nowrap; font-size: 11px }
+button.suggestion-text { flex: 1; min-width: 0; text-align: left; border: 1px dashed var(--line); background: var(--sunk); color: var(--muted); padding: 3px 8px; border-radius: 4px; font: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer }
+button.suggestion-text:hover { color: var(--text); border-color: var(--blue-line) }
+.suggestion kbd { font: 10.5px var(--mono); border: 1px solid var(--line); border-radius: 3px; padding: 0 4px; color: var(--faint) }

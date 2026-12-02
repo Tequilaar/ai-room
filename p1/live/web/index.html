@@ -65,6 +65,7 @@
         <label for="task-text" class="sr">群聊输入</label>
         <textarea id="task-text" rows="3" placeholder="输入发言或任务原文。可以粘贴截图、拖入文件，或打 @ 引用文件夹里的文件" required></textarea>
         <div class="mention-pop" id="mention-pop" role="listbox" hidden></div>
+        <div class="suggestion" id="suggestion" hidden><span class="suggestion-by" id="suggestion-by"></span><button type="button" class="suggestion-text" id="suggestion-text" title="填进输入框（Tab）"></button><kbd>Tab</kbd><button type="button" class="small" id="suggestion-drop" title="不要这条">×</button></div>
         <div class="composer-tools">
           <button type="button" class="small" id="attach" title="附上文件或图片">附件</button>
           <input type="file" id="attach-file" multiple hidden>
@@ -192,6 +193,9 @@
             <div class="row"><small id="trigger-note"></small><span><button type="button" class="small" id="trigger-cancel" hidden>取消编辑</button> <button type="submit" class="small" id="trigger-save">保存触发</button></span></div>
           </form>
         </div>
+        <div class="block"><h3>预测你的下一句</h3>
+          <label>由谁预测<select id="suggest-seat"><option value="">不预测</option><option value="codex">Codex</option><option value="claude">Claude</option></select></label>
+          <p class="hint">选了之后，这一席每次回复完会猜你接下来要说的话，灰色显示在输入框里：按 Tab 填进输入框（可以再改），直接打字就忽略它。用的是它官方客户端自己的功能：Claude Code 的 prompt suggestions；Codex 是把会话分叉出一个临时副本来预测，原会话不受影响。每次多用这一席一小次额度；基米氖的客户端没有这个功能。</p></div>
         <div class="block"><h3>验收</h3>
           <label>改了文件的任务<select id="verify-mode"><option value="off">不自动验收（看板上可以手动请另一席验收）</option><option value="auto">完成后自动请另一席验收</option><option value="strict">自动验收，没通过的不能合并 worktree</option></select></label>
           <p class="hint">验收的席位一定不是改文件的那一席；它只读不改，要给出证据，最后写“验收：通过”或“验收：不通过”。不通过的可以在看板上交回作者修改。每次验收多用那一席一次额度。</p></div>

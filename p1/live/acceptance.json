@@ -1,9 +1,9 @@
 {
- "verified": "2026-12-02T15:30:00+01:00",
+ "verified": "2026-12-02T15:50:00+01:00",
  "runtime": "v24.20.0",
  "offline_tests": {
-  "tests": 161,
-  "pass": 161,
+  "tests": 167,
+  "pass": 167,
   "fail": 0,
   "by_suite": [
    {
@@ -92,12 +92,12 @@
  },
  "real_provider_messages": {
   "through_the_room": {
-   "claude": 27,
-   "codex": 23,
-   "neon": 28,
-   "total": 78,
+   "claude": 28,
+   "codex": 24,
+   "neon": 29,
+   "total": 81,
    "ledger": "p1/live/state/room.sqlite, room 测试记录 (not in git)",
-   "note": "Claude includes two routing calls and one room-summary call on claude-haiku-5-5 (low)."
+   "note": "Claude includes two routing calls and one room-summary call on claude-haiku-5-5 (low). Two prediction calls (one Codex prediction-mode fork turn, one Claude prompt suggestion) are not counted as messages."
   },
   "direct_cli_diagnostics": {
    "claude": 5,
@@ -341,6 +341,16 @@
    "what": "App signed with the Apple Development identity",
    "ledger": "-",
    "result": "build.sh signed with the identity from the keychain without a prompt; the self-check snapshot of the built app showed the new page"
+  },
+  {
+   "what": "Pacer percentages, per-turn tokens for every seat, and predicting Yan's next message",
+   "ledger": "#485-#508",
+   "result": "each seat's 0% and 100% reached the room; Codex and Claude receipts carry the turn's token counts; Codex predicted through an ephemeral prediction-mode fork (about 10 s after the reply) and Claude through the CLI's prompt suggestions (about 2 s); both guesses fitted the conversation"
+  },
+  {
+   "what": "airoom:// link",
+   "ledger": "-",
+   "result": "with the built app open (sending off), airoom://room/first?show=board switched the window to the test room and a second link switched back; after quitting, the activity file showed process null and closedAt"
   }
  ],
  "evidence": "p1/live/real-evidence.json",

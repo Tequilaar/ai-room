@@ -82,6 +82,8 @@ export function turnArguments({ selection, sessionId, resume = false, access = {
   return ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', '--include-partial-messages',
     ...(ring ? isolation.filter(flag => flag !== '--safe-mode') : isolation),
     '--tools', [...(files ? toolsFor(access.level) : []), ...(web ? webTools : [])].join(','), '--strict-mcp-config',
+    // The CLI's own prediction of Yan's next message, emitted after the turn (only when the room asks this seat for it).
+    ...(access.suggest === true ? ['--prompt-suggestions=true'] : []),
     '--mcp-config', JSON.stringify({ mcpServers: ring ? { pacer: ring.mcp } : {} }),
     ...(ring ? ['--allowedTools', pacerTool] : []),
     ...(files ? foldersOf(access).flatMap(folder => ['--add-dir', folder]) : []),
@@ -136,7 +138,7 @@ const describe = (name, input) => {
   return (verb + ' ' + String(target)).trim().slice(0, 300)
 }
 
-export function createTurnReader({ sessionId, model, allowOverage = false, onText, tools = [], servers = [], web = false }) {
+export function createTurnReader({ sessionId, model, allowOverage = false, onText, onProgress, tools = [], servers = [], web = false }) {
   let partial = ''
   const activity = []
   let stopped = null
@@ -189,7 +191,11 @@ export function createTurnReader({ sessionId, model, allowOverage = false, onTex
           (block?.type === 'tool_use' && tools.includes(block.name)))) {
         return stop('回复里出现了这一席不允许的工具调用或未知内容')
       }
-      for (const block of message.content) if (block.type === 'tool_use') activity.push(describe(block.name, block.input))
+      for (const block of message.content) {
+        if (block.type !== 'tool_use') continue
+        activity.push(describe(block.name, block.input))
+        if (block.name === pacerTool && Number.isFinite(block.input?.percent)) { try { onProgress?.(block.input.percent) } catch {} }
+      }
       // How much of the context window the latest model call used: its input (with cache) and output.
       const usage = message.usage
       if (usage && Number.isFinite(usage.input_tokens)) {
@@ -222,6 +228,15 @@ export function createTurnReader({ sessionId, model, allowOverage = false, onTex
       route.fastMode = typeof frame.fast_mode_state === 'string' ? frame.fast_mode_state : null
       if (route.fastMode !== null && route.fastMode !== 'off') return stop('本轮不是标准速度')
       route.speed = typeof frame.usage?.speed === 'string' ? frame.usage.speed : null
+      // What this turn used, as the CLI totals it for the turn: input that was not read from the cache (new
+      // input and what was written to the cache), output, and input read from the cache.
+      const usage = frame.usage
+      if (usage && Number.isFinite(usage.input_tokens) && Number.isFinite(usage.output_tokens)) {
+        route.tokensInput = usage.input_tokens + (Number.isFinite(usage.cache_creation_input_tokens) ? usage.cache_creation_input_tokens : 0)
+        route.tokensOutput = usage.output_tokens
+        route.tokensCacheRead = Number.isFinite(usage.cache_read_input_tokens) ? usage.cache_read_input_tokens : 0
+        route.tokensText = ('输入 ' + route.tokensInput + ' · 输出 ' + route.tokensOutput + ' · 缓存 ' + route.tokensCacheRead).slice(0, 80)
+      }
       if (typeof frame.result !== 'string' || !frame.result.trim()) return stop('终态里没有正文')
       result = frame.result
     }
@@ -384,13 +399,13 @@ export async function preflight(session, { selection, access = { level: 'text' }
 export const mediaBlocks = media => (media ?? []).map(item => item.image
   ? { type: 'image', source: { type: 'base64', media_type: item.image.type, data: item.image.data } }
   : { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: item.pdf.data }, title: String(item.name ?? '').slice(0, 200) })
-export function sendTurn(session, { selection, sessionId, prompt, signal, allowOverage = false, onText, onStopped,
-  access = { level: 'text' }, timeoutMs = 10 * 60 * 1000, approve, onSteerReady, pacer = null, media = [] }) {
+export function sendTurn(session, { selection, sessionId, prompt, signal, allowOverage = false, onText, onProgress, onStopped, onSuggestion,
+  access = { level: 'text' }, timeoutMs = 10 * 60 * 1000, approve, onSteerReady, pacer = null, media = [], suggestWaitMs = 20000 }) {
   return new Promise(resolve => {
     const files = access.level !== 'text' && access.workspace
     const ring = files && pacer
     const tools = toolsOf(access, ring)
-    const reader = createTurnReader({ sessionId, model: selection.model, allowOverage, onText, tools, servers: ring ? ['pacer'] : [], web: access.web === true })
+    const reader = createTurnReader({ sessionId, model: selection.model, allowOverage, onText, onProgress, tools, servers: ring ? ['pacer'] : [], web: access.web === true })
     let settled = false, ended = null, steering = null, timer
     const arm = () => { clearTimeout(timer); timer = setTimeout(() => { ended = '等待回复超时，远端结果未知'; done() }, timeoutMs) }
     // Permission prompts: outside the folder, or for a seat that may not ask, the answer is no.
@@ -433,6 +448,26 @@ export function sendTurn(session, { selection, sessionId, prompt, signal, allowO
       const outcome = reader.finish()
       resolve(ended ? { ok: false, reason: mismatch ?? ended, route: outcome.route, activity: outcome.activity } : { ...outcome, sessionLost: undefined })
     }
+    // With prompt suggestions on, the reply is handed back at once and the process stays a little longer: the
+    // CLI sends its prediction of Yan's next message as a separate frame after the turn.
+    const answerThenWait = () => {
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', cancel)
+      unlisten()
+      session.onRequest = null
+      resolve({ ...reader.finish(), sessionLost: undefined })
+      let over = false
+      const stop = () => { if (over) return; over = true; clearTimeout(limit); watch(); session.end(); setTimeout(() => session.close(), 500).unref?.() }
+      const watch = session.listen(frame => {
+        if (frame.type === 'transport/closed') return stop()
+        if (frame.type !== 'prompt_suggestion') return
+        if (typeof frame.suggestion === 'string' && frame.suggestion.trim()) { try { onSuggestion(frame.suggestion.trim().slice(0, 500)) } catch {} }
+        stop()
+      })
+      const limit = setTimeout(stop, suggestWaitMs)
+      limit.unref?.()
+    }
     // Ask the CLI to stop the turn and report whether it confirmed, then end the process.
     const cancel = () => {
       if (settled) return
@@ -465,6 +500,7 @@ export function sendTurn(session, { selection, sessionId, prompt, signal, allowO
       }
       reader.push(frame)
       if (reader.stopped) return done()
+      if (frame.type === 'result' && access.suggest === true && typeof onSuggestion === 'function') return answerThenWait()
       if (frame.type === 'result') session.end()
     })
     if (signal?.aborted) return cancel()

@@ -221,7 +221,7 @@ test('with file access the folder is added, edits are accepted only at the write
   const ok = await run('write', [tool('read_file', ws + '/notes.txt', 'ACTIVE'), tool('read_file', ws + '/notes.txt'), pacer, tool('read_file', ws + '/missing.txt', 'ERROR'), tool('write_file', ws + '/reply.txt')],
     { denied_actions: ['run_command ls'] })
   assert.equal(ok.out.text, '收到')
-  assert.deepEqual(ok.out.activity, ['读取 ' + ws + '/notes.txt', '报告进度（Pacer）', '失败：读取 ' + ws + '/missing.txt', '写入 ' + ws + '/reply.txt', '被拒绝：run_command ls'])
+  assert.deepEqual(ok.out.activity, ['读取 ' + ws + '/notes.txt', '报告进度（Pacer） 10%', '失败：读取 ' + ws + '/missing.txt', '写入 ' + ws + '/reply.txt', '被拒绝：run_command ls'])
   assert.match(ok.double.log.inputs[0].message.content[0].text, /你可以读取和修改工作文件夹 \/Users\/someone\/room folder 里的文件/)
   for (const [level, steps, pattern] of [
     ['write', [tool('read_file', '/Users/someone/other/secret.txt', 'ACTIVE')], /工作文件夹以外/],

@@ -111,6 +111,7 @@ export function initBoard(app) {
 
   // Room settings that belong with the board: checking, the queue after a restart, event triggers.
   byId('verify-mode').addEventListener('change', () => mutate({ type: 'verifymode', mode: byId('verify-mode').value }))
+  byId('suggest-seat').addEventListener('change', () => mutate({ type: 'suggest', seat: byId('suggest-seat').value }))
   byId('autoresume').addEventListener('change', () => mutate({ type: 'autoresume', enabled: byId('autoresume').checked }))
   const targetText = target => ({ scene: '按当前情景', chat: '大家同时回' }[target] ?? '仅 ' + nameOf(target))
   const when = at => at ? new Date(at).toLocaleString('zh-CN', { hour12: false, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '还没有'
@@ -126,6 +127,8 @@ export function initBoard(app) {
   }
   function renderSettings(data) {
     byId('verify-mode').value = data.verify ?? 'off'
+    byId('suggest-seat').value = data.suggest ?? ''
+    for (const item of byId('suggest-seat').options) if (item.value) item.textContent = nameOf(item.value)
     byId('autoresume').checked = data.autoResume === true
     const kinds = data.triggerKinds ?? {}
     const pick = byId('trigger-kind')
@@ -162,10 +165,10 @@ export function initBoard(app) {
   show(open)
 
   return {
-    render,
+    render, show,
     roomChanged() { editTrigger(null) },
     lock(locked) {
-      for (const id of ['verify-mode', 'autoresume', 'trigger-save']) byId(id).disabled = locked
+      for (const id of ['verify-mode', 'autoresume', 'trigger-save', 'suggest-seat']) byId(id).disabled = locked
       for (const el of byId('board').querySelectorAll('button')) el.disabled = locked
       for (const el of byId('trigger-list').querySelectorAll('button')) el.disabled = locked
     },

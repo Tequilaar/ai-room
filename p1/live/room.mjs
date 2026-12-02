@@ -58,7 +58,24 @@ const sameAccess = (a, b) => (a?.level ?? 'text') === (b?.level ?? 'text') && fo
 // Checking by another seat: off (only when Yan asks), auto (every task that changed files), strict (auto, and a
 // task's worktree is not merged until another seat has passed it).
 export const verifyModes = Object.freeze(['off', 'auto', 'strict'])
+// Seats whose official client can predict Yan's next message: Claude Code's prompt suggestions, and Codex's
+// prediction-mode fork. agy has nothing of the kind.
+export const suggestSeats = Object.freeze(['claude', 'codex'])
 const verdictWords = { passed: '通过', failed: '不通过', unclear: '没有给出明确结论' }
+// Running totals of what each seat's adopted replies cost in this room, from the receipts in the ledger.
+const noUsage = () => ({ runs: 0, input: 0, output: 0, thinking: 0, cacheRead: 0, fiveHour: 0, weekly: 0, credits: 0 })
+function addUsage(total, seat, route) {
+  const number = value => typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
+  total.runs++
+  // Neon's receipts from before its tokens were counted per turn hold the whole conversation's figures; left out.
+  if (seat !== 'neon' || Number.isFinite(route?.modelCalls)) {
+    total.input += number(route?.tokensInput); total.output += number(route?.tokensOutput)
+    total.thinking += number(route?.tokensThinking); total.cacheRead += number(route?.tokensCacheRead)
+  }
+  total.fiveHour = Math.round((total.fiveHour + number(route?.quotaUsedFiveHour)) * 100) / 100
+  total.weekly = Math.round((total.weekly + number(route?.quotaUsedWeekly)) * 100) / 100
+  total.credits = Math.round((total.credits + number(route?.creditsUsed)) * 100) / 100
+}
 // The changed files of a turn, per folder. Older records kept one folder at the top level.
 export const fileSets = files => files?.sets ?? (files?.workspace ? [{ workspace: files.workspace, before: files.before, after: files.after, changed: files.changed ?? [] }] : [])
 const revertKey = (ref, folder, path) => ref + '\n' + folder + '\n' + path
@@ -197,6 +214,7 @@ function openLedger(directory, mode) {
 // Both startup and local commands project state from the same immutable ledger.
 function apply(view, event, mode) {
   const { kind, seat, opId, taskId } = event
+  if (kind === 'receipt' && seats.includes(seat)) addUsage(view.usage[seat], seat, event.route)
   if (event.seq !== view.events.length + 1 || event.event_id !== 'evt-'+event.seq || event.task_id !== taskId || !textValue(event.text)) throw error('账本事件不连续或正文无效。', 503)
   if (kind === 'message') {
     if (taskId !== null || opId !== null || seat !== null || event.actor !== 'yan') throw error('房间发言错误关联了席位或任务。',503)
@@ -322,6 +340,10 @@ function apply(view, event, mode) {
     view.triggers = list
   } else if (kind === 'triggered') {
     if (taskId !== null || typeof event.ref !== 'string') throw error('事件触发的运行记录无效。', 503)
+  } else if (kind === 'suggestmode') {
+    // Which seat, if any, predicts Yan's next message after it replies.
+    if (taskId !== null || !(event.by === null || suggestSeats.includes(event.by))) throw error('预测设置记录无效。', 503)
+    view.suggest = event.by
   } else if (kind === 'verifymode') {
     if (taskId !== null || !verifyModes.includes(event.mode)) throw error('验收设置记录无效。', 503)
     view.verify = event.mode
@@ -551,7 +573,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
   let view = { selections: bySeat(null), credits: bySeat(false), auto: bySeat(false), access: bySeat('text'),
     folders: [], mentions: false, roles: structuredClone(defaultRoles), router: { ...defaultRouter }, memory: [], undone: [], reverted: [], revised: [],
     context: { ...defaultContext }, summarizer: { ...defaultRouter }, summary: null, schedules: [], isolation: 'none', worktrees: {}, preview: { command: '', url: '' },
-    web: bySeat(false), autoResume: false, triggers: [], verify: 'off', verdicts: {},
+    web: bySeat(false), autoResume: false, triggers: [], verify: 'off', verdicts: {}, suggest: null, usage: Object.fromEntries(seats.map(seat => [seat, noUsage()])),
     fallback: false, chair: null, scene: structuredClone(defaultScene), queue: [], events: [], task: null }
   const defaultWorkspace = join(directory, 'workspace')
   const snapshots = createSnapshots(join(directory, 'snapshots.git'))
@@ -574,6 +596,11 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
   // Replies being written right now, one per operation (a simultaneous chat has several at once).
   const lives = new Map()
   const quotas = new Map()
+  // The latest percentage each seat reported to Pacer in its current or last run (not in the ledger).
+  const progress = new Map()
+  // A seat's prediction of what Yan will say next, shown as a suggestion in the input box. Never in the ledger,
+  // never sent by itself; it goes when Yan says anything.
+  let suggestion = null, awaitingSuggestion = null
   try {
     for (const row of db.prepare('SELECT seq,body FROM events ORDER BY seq').iterate()) {
       const entry = JSON.parse(row.body)
@@ -602,6 +629,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
     const next = { ...structuredClone(settled), events: past.slice() }
     const batch = []
     for (const change of changes) {
+      if (['original', 'message'].includes(change.kind)) { suggestion = null; awaitingSuggestion = null }
       const seq = next.events.length + 1
       const event = { seq, event_id: 'evt-' + seq, taskId: next.task?.id ?? null,
         seat: next.task?.seat ?? null, opId: next.task?.opId ?? null, ...change }
@@ -609,7 +637,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       event.actor = ['memory','approval','approval_result','steered'].includes(event.kind) ? event.by ?? 'yan'
         : ['queued','original'].includes(event.kind) && event.mentionedBy ? event.mentionedBy.seat
         : ['message','original','selection','credits','auto','access','workspace','mentions','roles','router','resume','abort','queued','exported','fallback','chair','scene',
-          'folders','reverted','revised','context','schedules','isolation','preview','plan_dropped','web','autoresume','triggers','verifymode','requeued'].includes(event.kind) || (event.kind === 'worktree' && event.action !== 'created') ||
+          'folders','reverted','revised','context','schedules','isolation','preview','plan_dropped','web','autoresume','triggers','verifymode','requeued','suggestmode'].includes(event.kind) || (event.kind === 'worktree' && event.action !== 'created') ||
           (event.kind === 'session' && !event.auto) || (event.kind === 'unqueued' && event.byYan) ? 'yan'
         : ['artifact','handoff'].includes(event.kind) ? event.seat : 'system'
       event.task_id = event.taskId
@@ -747,6 +775,11 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       scheduleTimes: Object.fromEntries(view.schedules.map(item => [item.id, scheduleTimes(item)])),
       pendingWorktrees: Object.values(view.worktrees).filter(tree => tree.state === 'created' && !(active(view.task) && view.task.id === tree.task)),
       board: board(), triggerKinds,
+      progress: Object.fromEntries(seats.map(seat => [seat, progress.has(seat) ? { ...progress.get(seat) } : null])),
+      suggestion: suggestion ? { ...suggestion } : null, suggestSeats,
+      // True while the room is still at work on something that follows a task (handing on, asking for a check).
+      working: Boolean(pending),
+      suggestionPending: Boolean(awaitingSuggestion && Date.now() < awaitingSuggestion.until),
       routing: routing ? { ...routing } : null, presets: rolePresets }
   }
   // Where a finished task stands with the other seats: being checked now, or the last verdict on it.
@@ -792,7 +825,21 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       task: task && active(task) ? { id: task.id, state: task.state, scope: task.scope ?? 'relay', seat: task.seat ?? null } : null,
       queue: view.queue.length, approvals: approvals.size, plan: Boolean(pendingPlan()),
       worktrees: Object.values(view.worktrees).filter(tree => tree.state === 'created' && !(active(task) && task.id === tree.task)).length,
-      schedules: view.schedules.filter(item => item.enabled).length, triggers: view.triggers.filter(item => item.enabled).length }
+      schedules: view.schedules.filter(item => item.enabled).length, triggers: view.triggers.filter(item => item.enabled).length,
+      // For the activity file: who is replying here right now, the last task that ended, and each seat's totals.
+      lives: [...lives.values()].map(entry => ({ seat: entry.seat, opId: entry.opId, startedAt: entry.startedAt ?? null, chars: entry.text.length,
+        progress: progress.get(entry.seat)?.opId === entry.opId ? { percent: progress.get(entry.seat).percent, at: progress.get(entry.seat).at } : null })),
+      finished: lastFinished(), usage: structuredClone(view.usage) }
+  }
+  // The last task that completed, was stopped half-way or was cancelled: which one, how, by whom. No text.
+  function lastFinished() {
+    const end = view.events.findLast(e => ['complete', 'abort', 'interrupted'].includes(e.kind) && e.taskId)
+    if (!end) return null
+    const original = view.events.find(e => e.kind === 'original' && e.taskId === end.taskId)
+    const answered = [...new Set(view.events.filter(e => e.kind === 'artifact' && e.taskId === end.taskId && !e.passed).map(e => e.seat))]
+    return { taskId: end.taskId, state: { complete: 'completed', abort: 'aborted', interrupted: 'interrupted' }[end.kind], at: end.at ?? null, seq: original?.seq ?? null,
+      scope: original?.scope ?? 'relay', seats: original?.scope === 'single' ? [original.seat] : original?.members ?? original?.order ?? seats, answered,
+      ...(original?.verifies ? { check: true } : {}) }
   }
   // How full each seat's current session is, as the seat's client last reported it. Null for a seat whose
   // next turn starts a new session.
@@ -997,7 +1044,9 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
     // With worktree isolation, the first seat that may write in this task gets the task its own worktree.
     if (!textOnly && !verifying && view.isolation === 'worktree' && ['write', 'ask'].includes(view.access[seat]) && !view.worktrees[taskId]) await isolate(taskId)
     signal.throwIfAborted()
-    const access = accessFor()
+    // The seat chosen to predict Yan's next message is told so when it is started (its client needs it at start-up).
+    const predicts = view.suggest === seat && !verifying && view.task.plan !== true
+    const access = { ...accessFor(), ...(predicts ? { suggest: true } : {}) }
     if (access.workspace === defaultWorkspace) mkdirSync(defaultWorkspace, { recursive: true, mode: 0o700 })
     const resumeSessionId = memory?.sessionId ?? null
     const round = view.task.scope === 'round'
@@ -1081,7 +1130,14 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
     const forward = () => own.abort(signal.reason)
     if (signal.aborted) own.abort(signal.reason)
     else signal.addEventListener('abort', forward, { once: true })
-    lives.set(opId, { opId, seat, taskId, text:'', steer:null, stop: () => own.abort(new Error('stopped_by_yan')) })
+    progress.delete(seat)
+    lives.set(opId, { opId, seat, taskId, text:'', steer:null, startedAt, stop: () => own.abort(new Error('stopped_by_yan')) })
+    // The percentage the seat reports to Pacer is kept for the activity file too.
+    const onProgress = percent => {
+      if (closing || fault || !Number.isFinite(percent)) return
+      progress.set(seat, { percent: Math.max(0, Math.min(100, Math.round(percent))), at: new Date().toISOString(), opId })
+      changed()
+    }
     const onText = text => { const entry = lives.get(opId); if (entry && typeof text === 'string') entry.text = text.slice(-200000) }
     // Files attached to Yan's message, as the seat's client takes them (read now, never kept in the ledger).
     let files_ = []
@@ -1096,7 +1152,14 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
         roles: view.task.scope ? undefined : { order: view.task.order ?? seats, parts: { ...view.roles.parts, ...(view.task.parts ?? {}) } },
         review: reviewing ? { stage: view.task.stage, chair: view.task.chair, count: view.task.members.length } : undefined,
         mentions: view.mentions && ['single','round'].includes(view.task.scope) && (view.task.hop ?? 0) < mentionLimit,
-        ...(view.task.mentionedBy ? {askedBy:view.task.mentionedBy.seat} : {}), onText, signal: own.signal,
+        ...(view.task.mentionedBy ? {askedBy:view.task.mentionedBy.seat} : {}), onText, onProgress, signal: own.signal,
+        ...(predicts ? { onSuggestion: text => {
+          // Kept only while this is still the latest thing in the room.
+          if (closing || fault || typeof text !== 'string' || !text.trim() || view.task?.id !== taskId) return
+          suggestion = { text: text.trim().slice(0, 500), seat, taskId, at: new Date().toISOString() }
+          awaitingSuggestion = null
+          changed()
+        } } : {}),
         approve: request => askYan(seat, opId, request, own.signal),
         persona: personaOf(seat), names: shown(),
         onSteerReady: fn => { const entry = lives.get(opId); if (entry && typeof fn === 'function') entry.steer = fn },
@@ -1187,7 +1250,11 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
     const artifact = { ...output, ...(passed ? {passed} : {}), ...(activity.length ? {activity} : {}), ...(files ? {files} : {}), kind:'artifact', text:replyText, refs:inputs,
       attachments:[{id:artifactId + '/text',name:seat+'.txt',text:replyText}], ...(member ? {seat} : {}) }
     const receipt = { ...output, ...(route ? {route} : {}), kind:'receipt', text:'已按操作编号与原生会话登记回执；型号与档位的读数来源分别保存。', refs:[dispatchId,artifactId], ...(member ? {seat} : {}) }
-    const done = () => ran('done', { route, steps:activity.length, changed:files?.changed?.length ?? 0, ...(passed ? { passed:true } : {}) })
+    const done = () => {
+      // The prediction comes a moment after the reply; the page keeps looking for it for half a minute.
+      if (predicts && !passed && suggestion?.taskId !== taskId) awaitingSuggestion = { taskId, until: Date.now() + 30000 }
+      ran('done', { route, steps:activity.length, changed:files?.changed?.length ?? 0, ...(passed ? { passed:true } : {}) })
+    }
     if (member) {
       commit(artifact, receipt)
       done()
@@ -2054,6 +2121,16 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
         const index = view.queue.findIndex(entry => entry.id === cmd.id)
         if (index < 0) throw error('这条请求已不在排队中。')
         if (index > 0) commit({ kind:'requeued', taskId:null, seat:null, opId:null, queueRef:cmd.id, text:'已把这条排队的请求排到最前。' })
+        break
+      }
+      case 'suggest': {
+        const by = cmd.seat || null
+        if (by !== null && !suggestSeats.includes(by)) throw error('只有 Claude 和 Codex 的官方客户端能预测你的下一句。',400)
+        if (view.suggest !== by) {
+          suggestion = null; awaitingSuggestion = null
+          commit({ kind:'suggestmode', taskId:null, seat:null, opId:null, by,
+            text:by ? nameOf(by) + ' 每次回复后预测你的下一句，显示在输入框里（按 Tab 采用）。每次多用这一席一小次额度。' : '不预测你的下一句。' })
+        }
         break
       }
       case 'verifymode':
