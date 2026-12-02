@@ -14,13 +14,14 @@ const kinds = {
   blocked: '已阻断', interrupted: '中断', recovered: '恢复核对', resume: '核对后继续', pause: '暂停派发', abort: '中止',
   complete: '完成', completed: '完成', decision: '决定', task_started: '任务开始',
   roles: '分工设置', router: '分派设置', routed: '自动分派', memory: '房间记忆', exported: '导出纪要', undone: '撤销改动',
-  approval: '请求批准', approval_result: '批准结果', steered: '中途补充', handover: '额度转交', substituted: '换人接替', fallback: '转交设置'
+  approval: '请求批准', approval_result: '批准结果', steered: '中途补充', handover: '额度转交', substituted: '换人接替', fallback: '转交设置', chair: '评审主席'
 }
 // Conversation records get a full body; the room's own bookkeeping is one line each.
 const talk = new Set(['original', 'message', 'artifact', 'queued'])
 const alerts = new Set(['blocked', 'interrupted', 'notice', 'routed', 'recovered', 'memory', 'exported', 'undone', 'approval', 'approval_result', 'steered', 'handover', 'substituted'])
 const forcing = new Set()
 const tabs = ['seats', 'roles', 'room', 'detail']
+const reviewStages = { answer: '各自回答', judge: '匿名互评', chair: '主席汇总' }
 const store = {
   get(key) { try { return localStorage.getItem(key) } catch { return null } },
   set(key, value) { try { localStorage.setItem(key, value) } catch { /* Storage is optional. */ } },
@@ -315,7 +316,9 @@ function updateButtons() {
   byId('recipient').disabled = locked
   // While a task runs, a new request waits in line; a stopped task is closed by the new request.
   const routing = Boolean(snapshot?.routing)
-  if (recipient === 'route') {
+  if (recipient === 'review') {
+    byId('start').textContent = working ? '排队：开始评审' : halted ? '开始评审（取代当前任务）' : '开始评审'
+  } else if (recipient === 'route') {
     byId('start').textContent = routing ? '正在分派上一条…' : '自动分派' + (working ? '（结果排队）' : halted ? '（取代当前任务）' : '')
   } else {
     const first = (snapshot?.roles?.order ?? seats)[0]
@@ -323,7 +326,8 @@ function updateButtons() {
     byId('start').textContent = working ? '排队：' + target : halted && !(task.state === 'blocked' && !task.opId && single && recipient !== task.seat)
       ? target + '（取代当前任务）' : target
   }
-  byId('start').disabled = locked || blank || (!single && recipient !== 'relay' && recipient !== 'route') || (recipient === 'route' && routing)
+  byId('start').disabled = locked || blank || (!single && !['relay', 'route', 'review'].includes(recipient)) || (recipient === 'route' && routing)
+  byId('review-chair').disabled = locked
   for (const field of byId('roles-form').elements) field.disabled = locked
   for (const field of byId('router-form').elements) field.disabled = locked
   byId('roles-save').disabled = locked || !rolesDirty
@@ -514,7 +518,8 @@ function showQueue(data) {
   list.hidden = !queue.length
   list.replaceChildren(...queue.map((entry, i) => {
     const item = elt('li')
-    const who = entry.request.type === 'ask' ? '@' + names[entry.request.seat] : entry.request.type === 'round' ? '讨论' : '三席接力'
+    const who = entry.request.type === 'ask' ? '@' + names[entry.request.seat] : entry.request.type === 'round' ? '讨论'
+      : entry.request.type === 'review' ? '评审 · ' + reviewStages[entry.request.stage] : '接力'
     const from = entry.mentionedBy ? '（' + names[entry.mentionedBy.seat] + ' 点名）' : ''
     const cancel = elt('button', 'small', '取消')
     cancel.type = 'button'
@@ -576,13 +581,15 @@ function renderEvents(events) {
     action.dataset.kind = event.kind
     action.setAttribute('aria-pressed', String(inspectedSeq === event.seq))
     const head = elt('span', 'event-head')
-    const label = event.kind === 'original' && event.fromQueue ? '开始排队的请求'
+    const label = event.kind === 'original' && event.scope === 'review' ? '评审 · ' + reviewStages[event.stage]
+      : event.kind === 'original' && event.fromQueue ? '开始排队的请求'
       : event.kind === 'original' && event.fromMessage ? '自动分派'
       : event.kind === 'original' && event.scope === 'round' ? '群聊发言'
       : event.kind === 'original' && event.mentionedBy ? names[event.mentionedBy.seat] + ' 点名 ' + names[event.seat]
       : event.kind === 'original' && event.scope === 'single' ? '点名 ' + names[event.seat]
       : event.kind === 'original' ? '接力 · ' + (event.order ?? seats).map(seat => names[seat]).join(' → ')
-      : event.kind === 'queued' ? '排队' + (event.request?.type === 'ask' ? ' · @' + names[event.request.seat] : event.request?.type === 'round' ? ' · 讨论' : ' · 接力')
+      : event.kind === 'queued' ? '排队' + (event.request?.type === 'ask' ? ' · @' + names[event.request.seat] : event.request?.type === 'round' ? ' · 讨论'
+        : event.request?.type === 'review' ? ' · 评审' : ' · 接力')
       : event.kind === 'artifact' ? '回复' : kinds[event.kind] ?? event.kind
     head.append(elt('span', 'seq', '#' + event.seq), elt('span', 'event-role', names[event.actor ?? event.seat] ?? event.actor ?? event.seat ?? ''),
       elt('b', '', label))
@@ -723,6 +730,7 @@ function apply(data, force = false) {
   byId('recipient').querySelector('option[value=relay]').textContent = '接力 · ' + order.map(seat => names[seat]).join(' → ')
   byId('mentions').checked = data.mentions === true
   byId('fallback').checked = data.fallback === true
+  byId('review-chair').value = data.chair ?? ''
   const path = byId('workspace-path')
   if (!path.dataset.dirty) path.value = data.workspaceInUse ?? ''
   byId('workspace-note').textContent = data.workspaceIsDefault ? '当前用的是这个房间的默认文件夹' : '当前用的是你指定的文件夹'
@@ -881,8 +889,9 @@ function postText(type) {
   const original = draft.value
   if (byId(type).disabled) return
   const recipient = byId('recipient').value
-  if (type === 'start' && !['relay', 'route', ...seats].includes(recipient)) return
+  if (type === 'start' && !['relay', 'route', 'review', ...seats].includes(recipient)) return
   const command = type === 'start' && seats.includes(recipient) ? { type: 'ask', seat: recipient, text: original }
+    : type === 'start' && recipient === 'review' ? { type: 'review', text: original }
     : type === 'start' && recipient === 'route' ? { type: 'route', text: original } : { type, text: original }
   mutate(command, () => {
     if (draft.value === original) draft.value = ''
@@ -902,6 +911,7 @@ byId('new-room').addEventListener('submit', event => {
   if (name) mutate({ type: 'newroom', name }, () => { byId('new-room-name').value = '' })
 })
 byId('mentions').addEventListener('change', () => mutate({ type: 'mentions', enabled: byId('mentions').checked }))
+byId('review-chair').addEventListener('change', () => mutate({ type: 'chair', seat: byId('review-chair').value }))
 byId('fallback').addEventListener('change', () => mutate({ type: 'fallback', enabled: byId('fallback').checked }))
 byId('workspace-path').addEventListener('input', () => { byId('workspace-path').dataset.dirty = '1' })
 byId('workspace-form').addEventListener('submit', event => {

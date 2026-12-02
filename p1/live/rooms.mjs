@@ -40,6 +40,7 @@ async function inherit(from, to) {
   }
   if (state.mentions) await act({ type: 'mentions', enabled: true })
   if (state.fallback) await act({ type: 'fallback', enabled: true })
+  if (state.chair) await act({ type: 'chair', seat: state.chair })
   const seats = ['neon', 'claude', 'codex']
   const changedRoles = state.roles && (state.roles.preset !== defaultRoles.preset || state.roles.order.join() !== defaultRoles.order.join() ||
     seats.some(seat => state.roles.parts[seat] !== defaultRoles.parts[seat]))

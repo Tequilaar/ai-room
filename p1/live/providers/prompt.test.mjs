@@ -56,3 +56,15 @@ test('room memory: a new session gets every note and the way to add one; a conti
   assert.doesNotMatch(later, /单独一行写“记住：”/)
   assert.equal(compose({ seat: 'claude', scope: 'single', text: '问题', fresh: false, memory: { notes: [], fresh: false } }), '问题')
 })
+
+test('review prompts: answer alone; judge anonymous answers with a ranking line; the chair sees answers and reviews', () => {
+  const answers = [{ seat: 'neon', label: '方案 A', part: 'answer', text: '甲' }, { seat: 'codex', label: '方案 B', part: 'answer', text: '乙' }]
+  const first = compose({ seat: 'claude', scope: 'review', text: '哪个好？', review: { stage: 'answer' } })
+  assert.match(first, /各自独立回答[\s\S]*【问题】\n哪个好？$/)
+  const judge = compose({ seat: 'claude', scope: 'review', text: '哪个好？', handoffs: answers, review: { stage: 'judge' } })
+  assert.match(judge, /排名：B > A > C[\s\S]*【方案 A】\n甲\n\n【方案 B】\n乙/)
+  assert.doesNotMatch(judge.split('以下是各方案')[1], /基米氖|Codex|Claude/)
+  const chair = compose({ seat: 'codex', scope: 'review', text: '哪个好？', review: { stage: 'chair' },
+    handoffs: [...answers, { seat: 'claude', label: '评审 1', part: 'review', text: 'A 更好' }] })
+  assert.match(chair, /你是主席[\s\S]*【方案 B】\n乙[\s\S]*以下是各份评审：\n\n【评审 1】\nA 更好/)
+})

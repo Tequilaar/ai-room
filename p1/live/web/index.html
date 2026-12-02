@@ -57,6 +57,7 @@
           <label for="recipient" class="recipient-label"><span>发给</span>
             <select id="recipient" disabled>
               <option value="route">自动分派 · 小模型判断交给谁</option>
+              <option value="review">评审 · 各自回答 → 匿名互评 → 主席汇总</option>
               <option value="relay" selected>接力 · 基米氖 → Claude → Codex</option>
               <option value="neon">仅基米氖</option><option value="claude">仅 Claude</option><option value="codex">仅 Codex</option>
             </select>
@@ -88,6 +89,10 @@
           <label><span>Codex 负责</span><textarea id="part-codex" rows="2" maxlength="200"></textarea></label>
           <div class="row"><small id="roles-note"></small><button type="submit" id="roles-save">保存分工</button></div>
         </form>
+        <div class="block"><h3>评审</h3>
+          <p class="hint">“发给”选评审时，选好型号的各席先各自回答（互相看不到），再匿名互评并排名，最后由主席汇总。三席时一共 7 次调用。</p>
+          <label>主席<select id="review-chair" aria-label="评审主席"><option value="">分工顺序里的最后一席</option><option value="neon">基米氖</option><option value="claude">Claude</option><option value="codex">Codex</option></select></label>
+        </div>
         <form id="router-form" class="block">
           <h3>自动分派</h3>
           <p class="hint">“发给”选自动分派时，先由这个小模型判断交给哪一席、接力还是不需要回应，再照常派发。每条消息会多用这一席一次额度。</p>

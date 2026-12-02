@@ -1220,3 +1220,27 @@ test('with hand-over on, a seat out of quota passes a single request to the next
   assert.equal(state.task.state,'blocked')
   assert.match(state.events.at(-1).text,/没有空着的席位/)
 })
+
+test('a review round: blind answers, anonymous reviews of them, then the chair combines; seats never see names',async t=>{
+  const directory=await temporary(t)
+  const {providers}=liveProviders()
+  const inputs=[]
+  for (const seat of seats) { const authorize=providers[seat].authorize; providers[seat].authorize=async input=>{const permit=await authorize(input); return {...permit,execute:args=>{inputs.push({seat,scope:args.scope,review:args.review,handoffs:args.handoffs.map(h=>[h.label,h.part,h.text])}); return permit.execute(args)}}} }
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  await assert.rejects(command(room,{type:'review',text:'哪个方案好'}),/至少要两席/)
+  await choose(room)
+  await command(room,{type:'chair',seat:'claude'})
+  await command(room,{type:'review',text:'哪个方案好'})
+  await room.whenIdle()
+  const state=await room.snapshot()
+  assert.deepEqual(inputs.map(i=>[i.seat,i.review.stage]),[['neon','answer'],['claude','answer'],['codex','answer'],['neon','judge'],['claude','judge'],['codex','judge'],['claude','chair']])
+  assert.ok(inputs.slice(0,3).every(i=>i.handoffs.length===0))
+  assert.deepEqual(inputs[3].handoffs,[['方案 A','answer','reply from neon'],['方案 B','answer','reply from claude'],['方案 C','answer','reply from codex']])
+  assert.deepEqual(inputs[6].handoffs.map(h=>h[0]),['方案 A','方案 B','方案 C','评审 1','评审 2','评审 3'])
+  const originals=state.events.filter(e=>e.kind==='original')
+  assert.deepEqual(originals.map(e=>[e.scope,e.stage]),[['review','answer'],['review','judge'],['review','chair']])
+  assert.deepEqual(originals[1].labels,{A:'neon',B:'claude',C:'codex'})
+  assert.equal(state.task.state,'completed')
+  assert.equal(state.events.filter(e=>e.kind==='complete').at(-1).text,'评审：主席汇总完成。')
+})

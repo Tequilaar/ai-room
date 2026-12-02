@@ -46,6 +46,21 @@ export function compose({ seat, scope, text, handoffs = [], context, fresh = tru
   const room = [recalled, unread(context, fresh)].filter(Boolean).join('\n\n') || null
   const notes = [accessNote(access), mentions && scope !== 'relay' ? mentionNote : null, memory && memory.fresh !== false ? memoryNote : null].filter(Boolean)
   const who = seats[seat] ? '你在 AI Room 群聊房间里，成员有 Yan（使用者）、基米氖、Claude、Codex。你是 ' + seats[seat].name + ' 席。' : null
+  if (scope === 'review' && seats[seat]) {
+    // A review round: answer alone, then judge anonymous answers, then (the chair) combine them.
+    const stage = review?.stage ?? 'answer'
+    const material = items => items.map(item => '【' + item.label + '】\n' + item.text).join('\n\n')
+    const answers = handoffs.filter(item => item.part === 'answer')
+    const reviews = handoffs.filter(item => item.part === 'review')
+    const lead = stage === 'answer'
+      ? '这是 AI Room 的一次评审：几位成员会各自独立回答同一个问题，彼此看不到对方的回答；之后大家匿名互评，最后由主席汇总。请给出你自己的完整回答。'
+      : stage === 'judge'
+        ? '这是评审的第二步。下面是几位成员对同一个问题的匿名回答（可能包括你自己的）。请逐一评价它们的准确性、完整性和见解，指出具体错误；不要猜测作者。最后单独一行写出从好到差的排名，格式如：排名：B > A > C。'
+        : '这是评审的最后一步，你是主席。下面是几份匿名回答和成员们的匿名评审。请综合出一个最终答复：采纳站得住的内容，纠正评审指出的错误；最后用一两句话说明主要采纳了哪些方案的哪些部分。'
+    return [...(fresh ? [who] : []), lead, ...notes, ...(room ? [room] : []), '【问题】\n' + text,
+      ...(answers.length ? ['以下是各方案：\n\n' + material(answers)] : []),
+      ...(reviews.length ? ['以下是各份评审：\n\n' + material(reviews)] : [])].join('\n\n')
+  }
   if (scope === 'round' && seats[seat]) {
     // A discussion round: Yan spoke to the room, and this seat decides whether it has anything to add.
     return [...(fresh ? [who] : []), ...(room ? [room] : []), 'Yan 刚在房间里说：\n' + text,

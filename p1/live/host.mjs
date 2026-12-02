@@ -66,14 +66,14 @@ const commands = {
   access: ['type','revision','seat','level'], workspace: ['type','revision','path'], mentions: ['type','revision','enabled'],
   next: ['type','revision'], unqueue: ['type','revision','id'], newroom: ['type','revision','name'], openroom: ['type','revision','id'],
   roles: ['type','revision','preset','order','parts'], router: ['type','revision','seat','model','effort'], route: ['type','revision','text'],
-  undo: ['type','revision','ref','force'], approve: ['type','revision','id','allow'], fallback: ['type','revision','enabled'], steer: ['type','revision','text'], remember: ['type','revision','text'], forget: ['type','revision','id'], export: ['type','revision','since'],
+  undo: ['type','revision','ref','force'], approve: ['type','revision','id','allow'], fallback: ['type','revision','enabled'], review: ['type','revision','text'], chair: ['type','revision','seat'], steer: ['type','revision','text'], remember: ['type','revision','text'], forget: ['type','revision','id'], export: ['type','revision','since'],
 }
 const shortText = (value, max) => typeof value === 'string' && value.length <= max && !/[\x00-\x1f\x7f]/.test(value)
 export function checkCommand(cmd) {
   if (!cmd || Array.isArray(cmd) || !Object.hasOwn(commands, cmd.type) || !Number.isSafeInteger(cmd.revision) || cmd.revision < 0) return false
   const allowed = commands[cmd.type]
   if (Object.keys(cmd).length !== allowed.length || !allowed.every(k=>Object.hasOwn(cmd,k))) return false
-  if (allowed.includes('seat') && !['neon','claude','codex'].includes(cmd.seat)) return false
+  if (allowed.includes('seat') && !['neon','claude','codex'].includes(cmd.seat) && !(cmd.type === 'chair' && cmd.seat === '')) return false
   if (cmd.type === 'credits') return typeof cmd.allow === 'boolean'
   if (cmd.type === 'auto') return typeof cmd.enabled === 'boolean'
   if (cmd.type === 'catalog') return typeof cmd.refresh === 'boolean'

@@ -27,8 +27,8 @@ function show(state) {
   if(state.routing)console.log('正在自动分派…')
   if(state.approvals?.length)console.log('等你批准：'+state.approvals.map((a,i)=>(i+1)+'. '+a.seat+' '+a.summary).join('  ')+'（输入 允许 1 或 拒绝 1）')
   if(state.task)console.log('当前任务',state.task.state,state.task.seat,state.task.reason||'')
-  if(state.queue?.length)console.log('排队',state.queue.map((q,i)=>(i+1)+'. '+(q.request.type==='ask'?'@'+q.request.seat:q.request.type==='round'?'讨论':'接力')+' '+q.request.text.slice(0,30)).join('  '))
-  console.log('输入：状态｜记录｜选择 <neon|claude|codex> <型号> <档位>｜额度 <neon|claude|codex> <开|关>｜新会话 <neon|claude|codex>｜主动 <neon|claude|codex> <开|关>｜型号 <neon|claude|codex>｜权限 <neon|claude|codex> <文字|读|问|写>｜文件夹 <路径或 默认>｜互相点名 <开|关>｜转交 <开|关>｜取消排队 <序号>｜下一条｜房间｜新房间 <名字>｜切换 <序号>｜发言 <原文>｜@neon/@claude/@codex <单席任务原文>｜任务 <接力原文>｜分派 <原文，由小模型判断交给谁>｜分工 [预设]｜记住 <一句话>｜记忆｜忘记 <序号>｜导出［ 新］｜撤销 <记录序号>（撤销! 强制）｜允许/拒绝 <序号>｜补充 <回复途中补充的话>｜分派模型 <neon|claude|codex> <型号> <档位>｜暂停｜继续｜中止｜退出')
+  if(state.queue?.length)console.log('排队',state.queue.map((q,i)=>(i+1)+'. '+(q.request.type==='ask'?'@'+q.request.seat:q.request.type==='round'?'讨论':q.request.type==='review'?'评审':'接力')+' '+q.request.text.slice(0,30)).join('  '))
+  console.log('输入：状态｜记录｜选择 <neon|claude|codex> <型号> <档位>｜额度 <neon|claude|codex> <开|关>｜新会话 <neon|claude|codex>｜主动 <neon|claude|codex> <开|关>｜型号 <neon|claude|codex>｜权限 <neon|claude|codex> <文字|读|问|写>｜文件夹 <路径或 默认>｜互相点名 <开|关>｜转交 <开|关>｜取消排队 <序号>｜下一条｜房间｜新房间 <名字>｜切换 <序号>｜发言 <原文>｜@neon/@claude/@codex <单席任务原文>｜任务 <接力原文>｜分派 <原文，由小模型判断交给谁>｜评审 <问题>｜主席 <席位|默认>｜分工 [预设]｜记住 <一句话>｜记忆｜忘记 <序号>｜导出［ 新］｜撤销 <记录序号>（撤销! 强制）｜允许/拒绝 <序号>｜补充 <回复途中补充的话>｜分派模型 <neon|claude|codex> <型号> <档位>｜暂停｜继续｜中止｜退出')
 }
 let state=await rooms.snapshot()
 if(!stdio)show(state)
@@ -49,6 +49,8 @@ try {
         else if(line.startsWith('发言 '))cmd={type:'note',revision:state.revision,text:line.slice(3)}
         else if(line==='中止')cmd={type:'abort',revision:state.revision}
         else if(line.startsWith('任务 '))cmd={type:'start',revision:state.revision,text:line.slice(3)}
+        else if(line.startsWith('评审 '))cmd={type:'review',revision:state.revision,text:line.slice(3)}
+        else if(/^主席 (neon|claude|codex|默认)$/.test(line))cmd={type:'chair',revision:state.revision,seat:line.slice(3)==='默认'?'':line.slice(3)}
         else if(line.startsWith('分派 '))cmd={type:'route',revision:state.revision,text:line.slice(3)}
         else if(/^(允许|拒绝) \d+$/.test(line)){const item=state.approvals?.[Number(line.slice(3))-1]; if(item)cmd={type:'approve',revision:state.revision,id:item.id,allow:line.startsWith('允许')}}
         else if(line.startsWith('补充 '))cmd={type:'steer',revision:state.revision,text:line.slice(3)}

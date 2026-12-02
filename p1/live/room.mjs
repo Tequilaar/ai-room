@@ -9,8 +9,8 @@ const seats = ['neon', 'claude', 'codex']
 const bySeat = (value) => Object.fromEntries(seats.map(seat => [seat, value]))
 // single: one named seat. round: a discussion among the seats that take part on their own, in seat order.
 // Otherwise the three-seat relay.
-const followingSeat = task => task.scope === 'single' ? undefined
-  : task.scope === 'round' ? task.members[task.members.indexOf(task.seat) + 1]
+const followingSeat = task => task.scope === 'single' || (task.scope === 'review' && task.stage === 'chair') ? undefined
+  : task.scope === 'round' || task.scope === 'review' ? task.members[task.members.indexOf(task.seat) + 1]
   : (task.order ?? seats)[(task.order ?? seats).indexOf(task.seat) + 1]
 
 // Who does what in a relay. Each preset follows a pairing people commonly use with these three agents;
@@ -83,8 +83,13 @@ export function notesIn(text) {
   }
   return found
 }
+const reviewStage = name => ['answer', 'judge', 'chair'].includes(name)
+const validReview = request => reviewStage(request.stage) && seats.includes(request.chair) && Array.isArray(request.members) &&
+  request.members.length >= 2 && new Set(request.members).size === request.members.length && request.members.every(seat => seats.includes(seat)) &&
+  (request.stage === 'answer' || (textValue(request.reviewOf) && request.labels && typeof request.labels === 'object')) &&
+  (request.stage !== 'chair' || textValue(request.judgedIn))
 const validRequest = request => request && textValue(request.text) && (
-  (request.type === 'ask' && seats.includes(request.seat)) || request.type === 'start' ||
+  (request.type === 'ask' && seats.includes(request.seat)) || request.type === 'start' || (request.type === 'review' && validReview(request)) ||
   (request.type === 'round' && validMembers(request.members, request.members?.[0])))
 const validMembers = (members, first) => Array.isArray(members) && members.length > 0 && members[0] === first &&
   members.every((seat, i) => seats.includes(seat) && (i === 0 || seats.indexOf(members[i - 1]) < seats.indexOf(seat)))
@@ -179,6 +184,9 @@ function apply(view, event, mode) {
       if (index < 0) throw error('删除的房间记忆不存在。', 503)
       view.memory.splice(index, 1)
     } else throw error('房间记忆记录无效。', 503)
+  } else if (kind === 'chair') {
+    if (taskId !== null || (event.chair !== null && !seats.includes(event.chair))) throw error('评审主席设置记录无效。', 503)
+    view.chair = event.chair
   } else if (kind === 'fallback') {
     if (taskId !== null || typeof event.enabled !== 'boolean') throw error('转交设置记录无效。', 503)
     view.fallback = event.enabled
@@ -213,11 +221,12 @@ function apply(view, event, mode) {
   } else if (kind === 'original') {
     const single = event.scope === 'single'
     const round = event.scope === 'round'
+    const review = event.scope === 'review'
     const previous = view.task
     if (event.fromQueue !== undefined) {
       const index = view.queue.findIndex(entry => entry.id === event.fromQueue)
       const queued = view.queue[index]
-      const type = single ? 'ask' : round ? 'round' : 'start'
+      const type = single ? 'ask' : round ? 'round' : review ? 'review' : 'start'
       if (!queued || queued.request.type !== type || queued.request.text !== event.text || (single && queued.request.seat !== seat)) {
         throw error('排队任务与开始记录不符。', 503)
       }
@@ -227,12 +236,15 @@ function apply(view, event, mode) {
     const separateAsk = single && canAskAnotherSeat(previous,seat) && event.afterBlockedTask === previous.id
     if ((active(previous) && !separateAsk) || (event.afterBlockedTask && !separateAsk) ||
         !textValue(taskId) || (single ? !seats.includes(seat) : round ? !validMembers(event.members, seat)
+          : review ? !validReview(event) || seat !== (event.stage === 'chair' ? event.chair : event.members[0])
           : event.scope !== undefined || seat !== (event.order ?? seats)[0] || (event.order !== undefined && !validOrder(event.order)))) {
       throw error('账本任务顺序无效。', 503)
     }
     view.task = { id: taskId, state: 'ready', seat, opId: null, reason: '', ...(single ? {scope:'single'} : {}),
       ...(!single && !round && event.order ? {order:[...event.order]} : {}),
       ...(round ? {scope:'round', members:[...event.members]} : {}), hop: event.hop ?? 0,
+      ...(review ? {scope:'review', stage:event.stage, members:[...event.members], chair:event.chair,
+        ...(event.reviewOf ? {reviewOf:event.reviewOf, labels:{ ...event.labels }} : {}), ...(event.judgedIn ? {judgedIn:event.judgedIn} : {})} : {}),
       ...(event.mentionedBy ? {mentionedBy:{ seat:event.mentionedBy.seat, eventId:event.mentionedBy.eventId }} : {}),
       ...(Array.isArray(event.tried) ? {tried:event.tried.filter(name => seats.includes(name))} : {}),
       ...(separateAsk && previous.scope !== 'single' ? {returnTo:previous} : {}) }
@@ -288,7 +300,7 @@ function apply(view, event, mode) {
       }
       case 'skipped': {
         // A seat that cannot take part in a discussion round is passed over; nothing was sent to it.
-        if (task.scope !== 'round' || task.state !== 'ready' || task.opId) throw error('跳过记录无效。', 503)
+        if (!(task.scope === 'round' || (task.scope === 'review' && task.stage !== 'chair')) || task.state !== 'ready' || task.opId) throw error('跳过记录无效。', 503)
         const nextSeat = followingSeat(task)
         if (nextSeat) task.seat = nextSeat
         else Object.assign(task, { state: 'completed' })
@@ -350,7 +362,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
   if (!['local', 'protocol-fixture'].includes(mode)) throw error('不支持的房间模式。', 400)
   const db = openLedger(directory, mode)
   let view = { selections: bySeat(null), credits: bySeat(false), auto: bySeat(false), access: bySeat('text'),
-    workspace: null, mentions: false, roles: structuredClone(defaultRoles), router: { ...defaultRouter }, memory: [], undone: [], fallback: false, queue: [], events: [], task: null }
+    workspace: null, mentions: false, roles: structuredClone(defaultRoles), router: { ...defaultRouter }, memory: [], undone: [], fallback: false, chair: null, queue: [], events: [], task: null }
   const defaultWorkspace = join(directory, 'workspace')
   const snapshots = createSnapshots(join(directory, 'snapshots.git'))
   // Requests waiting for Yan's approval while a seat replies. Not in the ledger until asked or answered.
@@ -402,7 +414,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
       event.at ??= new Date().toISOString()
       event.actor = ['memory','approval','approval_result','steered'].includes(event.kind) ? event.by ?? 'yan'
         : ['queued','original'].includes(event.kind) && event.mentionedBy ? event.mentionedBy.seat
-        : ['message','original','selection','credits','auto','access','workspace','mentions','roles','router','resume','abort','queued','exported','fallback'].includes(event.kind) ||
+        : ['message','original','selection','credits','auto','access','workspace','mentions','roles','router','resume','abort','queued','exported','fallback','chair'].includes(event.kind) ||
           (event.kind === 'session' && !event.auto) || (event.kind === 'unqueued' && event.byYan) ? 'yan'
         : ['artifact','handoff'].includes(event.kind) ? event.seat : 'system'
       event.task_id = event.taskId
@@ -546,6 +558,38 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
     finally { if (dispose) await dispose() }
   }
 
+  // What a review stage sees: nothing while answering; the answers under letters while judging; the answers
+  // and the numbered reviews for the chair. Who wrote what is not shown.
+  function reviewMaterial(task) {
+    if (task.stage === 'answer') return []
+    const bySeat = Object.fromEntries(Object.entries(task.labels).map(([letter, seat]) => [seat, letter]))
+    const answers = view.events.filter(e => e.kind === 'artifact' && e.taskId === task.reviewOf && bySeat[e.seat])
+      .sort((a, b) => bySeat[a.seat].localeCompare(bySeat[b.seat]))
+      .map(e => ({ seat:e.seat, opId:e.opId, nativeSessionId:e.nativeSessionId, text:e.text, eventId:e.event_id, label:'方案 ' + bySeat[e.seat], part:'answer' }))
+    if (task.stage === 'judge') return answers
+    const reviews = view.events.filter(e => e.kind === 'artifact' && e.taskId === task.judgedIn)
+      .map((e, i) => ({ seat:e.seat, opId:e.opId, nativeSessionId:e.nativeSessionId, text:e.text, eventId:e.event_id, label:'评审 ' + (i + 1), part:'review' }))
+    return [...answers, ...reviews]
+  }
+  // A finished review stage queues the next one at the front: answers, then anonymous reviews, then the chair.
+  function followReview() {
+    const task = view.task
+    if (task.scope !== 'review' || task.followed || task.stage === 'chair') return
+    task.followed = true
+    const original = view.events.find(e => e.kind === 'original' && e.taskId === task.id)
+    const replies = view.events.filter(e => e.kind === 'artifact' && e.taskId === task.id)
+    if (replies.length < (task.stage === 'answer' ? 2 : 1)) {
+      commit({ kind:'notice', taskId:null, seat:null, opId:null, text:'评审轮只收到 ' + replies.length + ' 份' + (task.stage === 'answer' ? '回答' : '评审') + '，没有继续。' })
+      return
+    }
+    const next = task.stage === 'answer'
+      ? { stage:'judge', members:task.members.filter(seat => replies.some(e => e.seat === seat)), reviewOf:task.id,
+          labels:Object.fromEntries(replies.map((e, i) => ['ABCDEF'[i], e.seat])) }
+      : { stage:'chair', members:task.members, reviewOf:task.reviewOf, judgedIn:task.id, labels:task.labels }
+    const req = { type:'review', text:original.text, chair:task.chair, ...next }
+    commit({ kind:'queued', taskId:null, seat:null, opId:null, front:true, hop:0, request:req, text:'评审：' + reviewStages[next.stage] })
+  }
+
   // With hand-over on, a seat that stopped before sending because its quota is used up passes the request on:
   // a single request goes to the next seat in the hand-off order; a relay step to a seat not yet in the relay,
   // which takes over that step's part. Seats already tried, without a model choice, or known to be out of
@@ -611,7 +655,9 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
     if (access.workspace === defaultWorkspace) mkdirSync(defaultWorkspace, { recursive: true, mode: 0o700 })
     const resumeSessionId = memory?.sessionId ?? null
     const round = view.task.scope === 'round'
-    const stop = (text,code) => commit({ kind: round ? 'skipped' : 'blocked', text: round ? '本轮未参与：' + text : text, ...(code ? {code} : {}) })
+    const reviewing = view.task.scope === 'review'
+    const skips = round || (reviewing && view.task.stage !== 'chair')
+    const stop = (text,code) => commit({ kind: skips ? 'skipped' : 'blocked', text: skips ? '本轮未参与：' + text : text, ...(code ? {code} : {}) })
     if (!selection && !(mode === 'local' && view.task.scope === 'single' && provider?.probeWithoutSelection)) {
       stop('请为本席位手动选择型号和推理档位。','selection_required'); return
     }
@@ -661,7 +707,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
       stop('预检期间选择或额度设置已变更，请核对后继续。'); return
     }
     // In a round, the earlier seats' replies are what this seat should see; seats that passed said nothing.
-    const handoffs = events.filter(event => event.kind === 'artifact' && !event.passed).map(event => ({
+    const handoffs = reviewing ? reviewMaterial(view.task) : events.filter(event => event.kind === 'artifact' && !event.passed).map(event => ({
       seat:event.seat, opId:event.opId, nativeSessionId:event.nativeSessionId, text:event.text, eventId:event.event_id,
     }))
     const inputs = [original.event_id, ...handoffs.map(h => h.eventId)]
@@ -679,6 +725,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
       result = await cancellable(() => execute({ taskId, opId, text:original.text, handoffs, selection: structuredClone(selection),
         scope:view.task.scope ?? 'relay', ...(context ? {context} : {}), access,
         roles: view.task.scope ? undefined : { order: view.task.order ?? seats, parts: { ...view.roles.parts, ...(view.task.parts ?? {}) } },
+        review: reviewing ? { stage: view.task.stage, chair: view.task.chair, count: view.task.members.length } : undefined,
         mentions: view.mentions && ['single','round'].includes(view.task.scope) && (view.task.hop ?? 0) < mentionLimit,
         ...(view.task.mentionedBy ? {askedBy:view.task.mentionedBy.seat} : {}), onText, signal,
         approve: request => askYan(seat, opId, request, signal),
@@ -748,7 +795,8 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
       attachments:[{id:artifactId + '/text',name:seat+'.txt',text:result.text}] },
       { ...output, ...(route ? {route} : {}), kind:'receipt', text:'已按操作编号与原生会话登记回执；型号与档位的读数来源分别保存。', refs:[dispatchId,artifactId] },
       nextSeat ? { kind:'handoff', opId, toSeat:nextSeat, text:'已把结果交给下一席。', refs:[receiptId], handoff_refs:[artifactId] } :
-        { kind:'complete', opId, text:view.task.scope === 'single' ? '已收到指定席位的回执。' : round ? '本轮讨论结束。' : '接力回执已收齐。',
+        { kind:'complete', opId, text:view.task.scope === 'single' ? '已收到指定席位的回执。' : round ? '本轮讨论结束。'
+          : reviewing ? '评审：' + reviewStages[view.task.stage] + '完成。' : '接力回执已收齐。',
           refs:[receiptId], handoff_refs:[artifactId] })
     if (!passed) remember(notesIn(result.text), seat, artifactId)
   }
@@ -814,7 +862,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
         while (!closing && !fault && !signal.aborted && view.task?.state === 'ready') await step(signal)
         if (closing || fault || signal.aborted) break
         // A finished task may hand work on: seat-to-seat mentions first, then whatever was queued.
-        if (view.task?.state === 'completed') followMentions()
+        if (view.task?.state === 'completed') { followMentions(); followReview() }
         if (!startNext()) break
       }
     })().catch(() => {
@@ -850,8 +898,11 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
   }
   function begin(req, { hop = 0, mentionedBy, fromQueue, fromMessage } = {}) {
     const order = req.type === 'start' ? view.roles.order : null
+    const review = req.type === 'review'
     commit({ kind:'original', opId:null, taskId:randomUUID(), text:req.text,
-      seat: req.type === 'ask' ? req.seat : req.type === 'round' ? req.members[0] : order[0],
+      seat: req.type === 'ask' ? req.seat : req.type === 'round' ? req.members[0] : review ? (req.stage === 'chair' ? req.chair : req.members[0]) : order[0],
+      ...(review ? { scope:'review', stage:req.stage, members:req.members, chair:req.chair,
+        ...(req.reviewOf ? { reviewOf:req.reviewOf, labels:req.labels } : {}), ...(req.judgedIn ? { judgedIn:req.judgedIn } : {}) } : {}),
       ...(order ? {order} : {}), ...(fromMessage ? {fromMessage} : {}),
       ...(req.type === 'ask' ? {scope:'single'} : req.type === 'round' ? {scope:'round', members:req.members} : {}),
       ...(hop ? {hop} : {}), ...(mentionedBy ? {mentionedBy} : {}), ...(fromQueue ? {fromQueue} : {}),
@@ -1089,6 +1140,21 @@ export async function openRoom({ directory, providers, mode = 'local', onChange 
         routeMessage(view.events.at(-1))
         break
       }
+      case 'review': {
+        if (!textValue(cmd.text)) throw error('请输入要评审的问题。',400)
+        const members = seats.filter(seat => view.selections[seat])
+        const chair = view.chair && view.selections[view.chair] ? view.chair : [...view.roles.order].reverse().find(seat => view.selections[seat])
+        if (members.length < 2 || !chair) throw error('评审至少要两席选好了型号。',400)
+        request({ type:'review', stage:'answer', text:cmd.text, members, chair })
+        break
+      }
+      case 'chair':
+        if (cmd.seat !== '' && !seats.includes(cmd.seat)) throw error('请选择评审主席。',400)
+        if ((cmd.seat || null) !== view.chair) {
+          commit({ kind:'chair', taskId:null, seat:null, opId:null, chair:cmd.seat || null,
+            text:cmd.seat ? '评审由 ' + names[cmd.seat] + ' 做主席汇总。' : '评审主席用分工顺序里的最后一席。' })
+        }
+        break
       case 'fallback':
         if (typeof cmd.enabled !== 'boolean') throw error('请提供转交设置。',400)
         if (view.fallback !== cmd.enabled) {

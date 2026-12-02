@@ -99,7 +99,8 @@ async function withSurface(server, profile, body) {
             next: ['revision','type'], unqueue: ['id','revision','type'], newroom: ['name','revision','type'], openroom: ['id','revision','type'],
             roles: ['order','parts','preset','revision','type'], router: ['effort','model','revision','seat','type'], route: ['revision','text','type'],
             remember: ['revision','text','type'], forget: ['id','revision','type'], export: ['revision','since','type'],
-            undo: ['force','ref','revision','type'], approve: ['allow','id','revision','type'], steer: ['revision','text','type']
+            undo: ['force','ref','revision','type'], approve: ['allow','id','revision','type'], steer: ['revision','text','type'],
+            review: ['revision','text','type'], chair: ['revision','seat','type'], fallback: ['enabled','revision','type']
           }[command.type]
           if (!fields || Object.keys(command).sort().join(',') !== fields.join(',') ||
               !Number.isSafeInteger(command.revision)) violations.push('unexpected command fields')
@@ -509,9 +510,32 @@ async function checkApprove(directory, profile) {
   })
 }
 
+// A review: three blind answers, three anonymous reviews, the chair's summary; plus the hand-over switch.
+async function checkReview(directory, profile) {
+  const { fixture, room, server } = await startFixture(directory)
+  await withSurface(server,profile,async (page,calls) => {
+    await visit(page,server.entry,'protocol-fixture')
+    await chooseAll(page)
+    await tab(page,'roles')
+    await page.locator('#review-chair').selectOption('codex')
+    await page.locator('#recipient').selectOption('review')
+    await expect(page.locator('#start')).toHaveText('开始评审')
+    await page.locator('#task-text').fill('哪个方案更好')
+    await page.locator('#start').click()
+    await expect(page.locator('#events li[data-kind=original] .event-head b').last()).toHaveText('评审 · 主席汇总')
+    await expect(page.locator('#task-status')).toHaveAttribute('data-state','completed')
+    await room.whenIdle()
+    assert.deepEqual(fixture.trace.map(record => record.seat),['neon','claude','codex','neon','claude','codex','codex'])
+    await tab(page,'room')
+    await page.locator('#fallback').check()
+    await expect(page.locator('#events li[data-kind=fallback]')).toHaveCount(1)
+    assert.deepEqual(uiPosts(calls),['select','select','select','chair','review','fallback'])
+  })
+}
+
 const root = await mkdtemp(join(tmpdir(),'airoom-browser-check-'))
 try {
-  for (const [label,check] of [['local',checkLocal],['relay',checkRelay],['reopen',checkReopen],['pause',checkPause],['single-seat',checkSingleSeat],['round',checkRound],['rooms',checkRooms],['queue',checkQueue],['roles',checkRoles],['undo',checkUndo],['approve',checkApprove]]) {
+  for (const [label,check] of [['local',checkLocal],['relay',checkRelay],['reopen',checkReopen],['pause',checkPause],['single-seat',checkSingleSeat],['round',checkRound],['rooms',checkRooms],['queue',checkQueue],['roles',checkRoles],['undo',checkUndo],['approve',checkApprove],['review',checkReview]]) {
     const directory = join(root,label)
     await mkdir(directory)
     await check(directory,join(root,'profile-' + label))
