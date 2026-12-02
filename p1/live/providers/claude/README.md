@@ -12,6 +12,10 @@
 
 **文件权限。** 可读时只给 `Read`、`Glob`、`Grep`，可读写时加 `Edit`、`Write`、`Bash`；加 `--add-dir <工作文件夹>`、`--permission-mode dontAsk`，并通过 `--settings` 给出只限工作文件夹的规则 `Read(//文件夹/**)`、`Edit(//文件夹/**)`，可读写时再打开 CLI 自带的命令沙箱（`sandbox.enabled`、`autoAllowBashIfSandboxed`、`allowUnsandboxedCommands: false`）。启动回执里的工具清单必须和这一席的权限一致。被拒绝的操作（`permission_denials`）记进动手记录。用 CLI 直接验证过：读工作文件夹外被拒，沙箱里写外部报 operation not permitted，联网被拦。
 
+**先问我的一档**（`ask`）：同样的工具，但 `--permission-mode default` 加 `--permission-prompt-tool stdio`。CLI 规则没放行的步骤会发 `can_use_tool` 控制请求，房间转成批准卡片，等 Yan 允许或拒绝；路径在工作文件夹以外的直接拒绝；等待期间不算回复超时。不加 `--permission-prompt-tool stdio` 时 CLI 会自己拒绝（真实记录 #257）。
+
+**中途补充**：发 `interrupt`，收到这一轮的终态后在同一个进程、同一个会话里写入补充的话，读下一次终态作为回复。
+
 档位在发送前从生效设置读到，账本里记为“会话”来源；回复本身不带档位。超额用量只能在 Claude 账号里开关。
 
 此前“发送前先取证”的调查记录在 git 基线提交 `65b3c39` 里。

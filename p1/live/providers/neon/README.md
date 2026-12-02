@@ -13,4 +13,6 @@
 
 **文件权限。** 可读或可读写时加 `--add-dir <工作文件夹>`，可读写时再加 `--mode accept-edits`。agy 把每个工具报告成 `step_type: "tool"`：文件工具的 `tool_info` 是 JSON 字符串，MCP 调用的是对象，两种都要处理。房间只放行文件工具（读：`read_file`、`view_file`、`list_dir`、`find_by_name`、`grep_search` 等；写：再加 `write_file`、`replace_file_content` 等），每个路径先规范化再核对是否在工作文件夹里。被拒绝的操作（`denied_actions`）记进动手记录。
 
+agy 的 stream-json 模式没有审批通道，所以这一席没有“改动前问我”的一档；也不能在一轮中途接收补充，房间会把补充排在这一轮之后发出。
+
 agy 的工具关不掉（启动时报告约 60 个），房间只能在看到不允许的工具时立刻停止这一轮、不采用回复；那一步可能已经执行。

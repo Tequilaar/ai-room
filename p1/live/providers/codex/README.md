@@ -13,6 +13,10 @@
 
 **Pacer。** 你的 Pacer 会让 Codex 在多步任务里调用 `pacer_progress.report_progress` 报告进度百分比。这一个调用被放行并记进动手记录，其它 MCP 调用照旧让回复作废。`-c mcp_servers={}` 去不掉配置文件里的服务器，所以改成逐个关闭（#209–210 真实验证）。
 
+**先问我的一档**（`ask`）：`workspace-write` 沙箱加审批策略 `untrusted`。`item/commandExecution/requestApproval` 和 `item/fileChange/requestApproval` 由房间转成批准卡片；工作目录或改动路径在文件夹以外、要联网的请求直接回 `decline`。其他档位收到任何审批请求都照旧停下这一轮。真实验证 #235–#246。
+
+**中途补充**用 `turn/steer`（带 `expectedTurnId`），补充的话加进正在进行的这一轮（#248–#253）。
+
 **取消**发 `turn/interrupt`，等 `turn/completed` 回报 `interrupted` 后记一条“已停止”提示。
 
 每次点名的会话会出现在 Codex 自己的会话记录里。

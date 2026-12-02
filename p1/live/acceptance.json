@@ -1,9 +1,9 @@
 {
- "verified": "2026-12-02T03:30:00+01:00",
+ "verified": "2026-12-02T04:45:00+01:00",
  "runtime": "v24.20.0",
  "offline_tests": {
-  "tests": 102,
-  "pass": 102,
+  "tests": 117,
+  "pass": 117,
   "fail": 0,
   "by_suite": [
    {
@@ -45,6 +45,10 @@
    {
     "suite": "p1/live/activity.test.mjs",
     "note": "see command"
+   },
+   {
+    "suite": "p1/live/snapshots.test.mjs",
+    "note": "see command"
    }
   ],
   "command": "node --test p1/live/*.test.mjs p1/live/providers/*.test.mjs p1/live/providers/*/*.test.mjs p1/live/wire-test/*.test.mjs p1/live/web/*.test.mjs",
@@ -61,16 +65,19 @@
    "round",
    "rooms",
    "queue",
-   "roles"
+   "roles",
+   "undo",
+   "approve",
+   "review"
   ],
   "scope": "Real Chrome with a temporary profile; production room with sending switched off, plus the in-memory seat stand-ins."
  },
  "real_provider_messages": {
   "through_the_room": {
-   "claude": 15,
-   "codex": 11,
-   "neon": 15,
-   "total": 41,
+   "claude": 20,
+   "codex": 16,
+   "neon": 17,
+   "total": 53,
    "ledger": "p1/live/state/room.sqlite, room 测试记录 (not in git)",
    "note": "Claude includes two routing calls on claude-haiku-5-5 (low)."
   },
@@ -201,6 +208,36 @@
    "what": "macOS app with the new layout",
    "ledger": "not recorded",
    "result": "AIROOM_SNAPSHOT self-check loaded the real room in the app window"
+  },
+  {
+   "what": "Approval cards, Codex",
+   "ledger": "#235-#246",
+   "result": "two commands asked and allowed in the room before they ran; file listed on the reply"
+  },
+  {
+   "what": "Approval cards, Claude",
+   "ledger": "#254-#270",
+   "result": "#257 refused by the CLI itself (missing --permission-prompt-tool stdio); after the fix the write was asked and allowed (#264-#266)"
+  },
+  {
+   "what": "Undo a turn",
+   "ledger": "#247, #310",
+   "result": "the files the turn created were removed"
+  },
+  {
+   "what": "Room memory from a reply",
+   "ledger": "#245, #269",
+   "result": "记住 lines in replies became memory entries"
+  },
+  {
+   "what": "Mid-reply steering",
+   "ledger": "#248-#253 (Codex), #271-#276 (Claude)",
+   "result": "both final answers followed the added words"
+  },
+  {
+   "what": "Review round",
+   "ledger": "#277-#309",
+   "result": "three blind answers, three anonymous reviews, the chair's summary"
   }
  ],
  "evidence": "p1/live/real-evidence.json",
@@ -210,6 +247,8 @@
   "Whether a cancelled turn stopped on the provider side is confirmed by the official client for Claude and Codex only; for Neon the process is ended.",
   "Claude was never seen attempting a read outside the folder through the room; the deny rule was checked with the CLI directly.",
   "Routing has no room context beyond the message itself.",
+  "Quota hand-over was only tested with test doubles; no seat ran out of quota during real runs.",
+  "Neon has no approval cards (its stream mode has no approval channel) and receives mid-reply words only as its next message.",
   "Options for each item are in docs/OPEN-ISSUES.md."
  ]
 }

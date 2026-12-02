@@ -23,7 +23,7 @@
 
 2026-12-02 这一批加了：分工预设（六组 + 自定义）、小模型自动分派（默认 Claude Haiku 5.5，low）、重做的界面（三栏各自滚动、右栏分页、输入框固定在底部）和新图标、给 Pacer Plus 读的活动文件（`~/Library/Application Support/AI Room/activity.json`）。同类项目对比在 [docs/COMPARISON.md](./docs/COMPARISON.md)。
 
-Claude 的 5 小时窗口在最后一次测试后读数是已用 94%。
+同一天补上了对比文档第四节的 1–7 项：运行中审批卡片（Claude、Codex 的“改动前问我”一档）、每轮快照与撤销、房间记忆、导出纪要、回复中途补充、额度用完自动转交（房间开关，默认关）、评审轮。除额度转交外都在“测试记录”里真实验证过（#235–#310），见 `p1/live/README.md`。
 
 ## 接手时先做的事
 
