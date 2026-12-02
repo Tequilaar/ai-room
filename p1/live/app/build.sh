@@ -41,13 +41,30 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 plutil -replace AIRoomLiveFolder -string "$live" "$app/Contents/Info.plist"
-# Signing: ad hoc by default (runs on this Mac). For other Macs, set AIROOM_SIGN_IDENTITY to a
-# "Developer ID Application: …" identity from your keychain, and AIROOM_NOTARY_PROFILE to a profile saved
-# with `xcrun notarytool store-credentials`; the app is then signed with the hardened runtime, sent to
-# Apple for notarization and stapled. Both need your own Apple developer account.
-identity=${AIROOM_SIGN_IDENTITY:--}
+# Signing. macOS remembers the microphone and speech-recognition permissions by the app's signature, and an
+# ad hoc signature is different after every build, so the permissions would be asked for again each time.
+# When this Mac has an "Apple Development" identity in the keychain (Xcode makes one for a signed-in Apple
+# ID; it is free and only works on your own Macs), the build signs with it and the permissions stay.
+# AIROOM_SIGN_IDENTITY=- forces ad hoc. For other people's Macs, set AIROOM_SIGN_IDENTITY to a
+# "Developer ID Application: …" identity and AIROOM_NOTARY_PROFILE to a profile saved with
+# `xcrun notarytool store-credentials`; the app is then signed with the hardened runtime, sent to Apple for
+# notarization and stapled. That needs your own paid Apple developer account.
+identity=${AIROOM_SIGN_IDENTITY:-}
+if [[ -z "$identity" ]]; then
+  identity=$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | head -1)
+  [[ -n "$identity" ]] || identity=-
+fi
+adhoc() { codesign --force --sign - "$app"; echo "签名：本机临时签名（每次构建后，麦克风和语音识别权限可能要重新允许）。" }
 if [[ "$identity" == "-" ]]; then
-  codesign --force --sign - "$app"
+  adhoc
+elif [[ "$identity" == "Apple Development: "* ]]; then
+  # Give up after a minute if the keychain asks a question nobody answers, and sign ad hoc instead.
+  if perl -e 'alarm 60; exec @ARGV' codesign --force --sign "$identity" "$app" 2>"$work/sign.log"; then
+    echo "签名：用这台 Mac 的 Apple Development 证书，重新构建后权限不用再允许。"
+  else
+    echo "用 Apple Development 证书签名没有成功（$(head -1 "$work/sign.log")），改用本机临时签名。" >&2
+    adhoc
+  fi
 else
   # The hardened runtime needs the microphone entitlement for voice input.
   cat > "$work/entitlements.plist" <<'ENT'

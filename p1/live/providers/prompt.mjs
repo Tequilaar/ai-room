@@ -25,14 +25,17 @@ function unread(context, fresh) {
 
 // What a seat is told about its file access and about handing work to another seat.
 export function accessNote(access) {
-  if (!access || access.level === 'text' || !access.workspace) return null
+  // A seat whose web switch is on may look things up with its client's own search tool; commands never go online.
+  const webOnly = '你可以用自带的网页搜索和网页读取工具查最新资料，用到时在回复里注明来源。'
+  if (!access || access.level === 'text' || !access.workspace) return access?.web === true ? webOnly : null
   const folders = access.folders?.length ? access.folders : [access.workspace]
   const where = folders.length === 1 ? '工作文件夹 ' + folders[0]
     : '这几个工作文件夹（第一个是主文件夹）：' + folders.join('、')
-  if (access.level === 'ask') return '你可以读取' + where + ' 里的文件，也可以修改文件和运行命令，但每次改文件或运行命令前，房间会先请 Yan 批准；被拒绝时换个做法或说明原因。不要读取或改动这些文件夹以外的任何文件，不要访问网络。'
+  const net = access.web === true ? '命令不能联网；查资料用自带的网页搜索和网页读取工具，并在回复里注明来源。' : '不要访问网络。'
+  if (access.level === 'ask') return '你可以读取' + where + ' 里的文件，也可以修改文件和运行命令，但每次改文件或运行命令前，房间会先请 Yan 批准；被拒绝时换个做法或说明原因。不要读取或改动这些文件夹以外的任何文件，' + net
   return access.level === 'read'
-    ? '你可以读取' + where + ' 里的文件（只读），不要读取这些文件夹以外的文件，也不要修改任何文件。'
-    : '你可以读取和修改' + where + ' 里的文件。不要读取或改动这些文件夹以外的任何文件，不要访问网络。完成后简要说明你改了哪些文件。'
+    ? '你可以读取' + where + ' 里的文件（只读），不要读取这些文件夹以外的文件，也不要修改任何文件。' + (access.web === true ? webOnly : '')
+    : '你可以读取和修改' + where + ' 里的文件。不要读取或改动这些文件夹以外的任何文件，' + net + '完成后简要说明你改了哪些文件。'
 }
 export const mentionNote = '如果需要别的席位接手，可以在单独一行的开头写 @基米氖、@Claude 或 @Codex，后面写清楚请对方做什么，房间会把这一行转给对方。不需要时不要点名，也不要点名自己。'
 

@@ -2,9 +2,9 @@
 // run there). Seats with file access may only touch these folders. The page can browse and preview them,
 // and find files by name for @-references. Every path from the page is resolved inside one of the folders,
 // following symbolic links, before anything is read.
-import { closeSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, openSync, readSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, extname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
 
 const error = (message, status = 400) => Object.assign(new Error(message), { status, statusCode: status })
 export const folderLimit = 8
@@ -88,7 +88,38 @@ export function previewFile(folder, rel) {
   if (type) return { kind: 'image', type, size: stat.size }
   const bytes = head(path, Math.min(stat.size, previewLimit))
   if (looksBinary(bytes.subarray(0, 8192))) return { kind: 'binary', size: stat.size }
-  return { kind: 'text', size: stat.size, text: bytes.toString('utf8'), truncated: stat.size > previewLimit }
+  return { kind: 'text', size: stat.size, text: bytes.toString('utf8'), truncated: stat.size > previewLimit, stamp: stampOf(stat) }
+}
+
+// Yan editing a text file from the page. Only text, up to the preview limit, inside one of the room's folders
+// and never under .git. What Yan started from is compared with what is on disk now, so a change made meanwhile
+// (by a seat, or in another program) is not overwritten without Yan saying so.
+const stampOf = stat => Math.round(stat.mtimeMs) + ':' + stat.size
+export function saveFile(folder, rel, text, { stamp = null, create = false, force = false } = {}) {
+  if (typeof text !== 'string' || text.includes('\0')) throw error('只能保存文本。')
+  if (Buffer.byteLength(text) > previewLimit) throw error('文件太大：页面里只能保存 1 MB 以内的文本。', 413)
+  if (typeof rel !== 'string' || !rel.trim() || rel.split('/').some(part => part === '.git' || part === '..')) throw error('路径无效。')
+  if (create) {
+    const name = basename(rel)
+    if (!name || name.length > 255 || /[\x00-\x1f\x7f]/.test(name)) throw error('文件名无效。')
+    const parent = within(folder, dirname(rel) === '.' ? '' : dirname(rel))
+    if (!statSync(parent).isDirectory()) throw error('上一级不是文件夹。')
+    const target = join(parent, name)
+    if (existsSync(target)) throw error('已经有同名的文件了。', 409)
+    writeFileSync(target, text, { flag: 'wx', mode: 0o644 })
+    return { path: relative(realpathSync(folder), target), stamp: stampOf(statSync(target)), size: Buffer.byteLength(text) }
+  }
+  const path = within(folder, rel)
+  const stat = statSync(path)
+  if (!stat.isFile()) throw error('这不是一个文件。')
+  if (imageTypes[extname(path).toLowerCase()] || looksBinary(head(path, Math.min(stat.size, 8192)))) throw error('这不是文本文件，不能在页面里改。')
+  if (stat.size > previewLimit) throw error('文件超过 1 MB，页面里只显示了开头，不能在这里保存。', 413)
+  if (!force && stamp !== stampOf(stat)) throw error('这个文件在你打开之后又被改过。重新打开看看，或者选“仍然保存”覆盖它。', 409)
+  const temporary = path + '.airoom-' + process.pid + '.tmp'
+  writeFileSync(temporary, text, { mode: stat.mode & 0o777 })
+  try { chmodSync(temporary, stat.mode & 0o777); renameSync(temporary, path) }
+  catch (cause) { try { writeFileSync(path, text) } finally { try { renameSync(temporary, temporary + '.failed') } catch {} } }
+  return { path: rel, stamp: stampOf(statSync(path)), size: Buffer.byteLength(text) }
 }
 
 // Text of a file for a seat (an @-reference): up to `limit` bytes, or null for a binary file.

@@ -1,6 +1,8 @@
 // Scheduled messages: Yan's own words, sent into the room at set times while AI Room is running and the room
-// is open. Each run is recorded in the room like anything Yan sends; a run missed because AI Room was closed
-// is not made up later, except a one-off whose time passed less than 12 hours ago.
+// is open (every room is, in the background, while the app runs). Each run is recorded in the room like anything
+// Yan sends. A run missed because AI Room was closed is not made up later, except a one-off whose time passed
+// less than 12 hours ago, unless the schedule says to catch up: then the latest missed run goes out once when
+// AI Room is next open, up to a week late.
 const seats = ['neon', 'claude', 'codex']
 const plain = (value, max) => typeof value === 'string' && value.trim().length > 0 && value.length <= max
 export const scheduleLimit = 20
@@ -8,10 +10,10 @@ export const targets = Object.freeze({ scene: '按当前情景', chat: '大家�
 
 export function normalizeSchedule(item) {
   if (!item || typeof item !== 'object') return null
-  const { id, name = '', text, target = 'scene', kind, time, days = [], minutes, at, enabled = true } = item
+  const { id, name = '', text, target = 'scene', kind, time, days = [], minutes, at, enabled = true, catchUp = false } = item
   if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,40}$/.test(id) || !plain(text, 4000) || !Object.hasOwn(targets, target) || typeof enabled !== 'boolean') return null
-  if (typeof name !== 'string' || name.length > 40) return null
-  const base = { id, name: name.trim(), text: text.trim(), target, enabled }
+  if (typeof name !== 'string' || name.length > 40 || typeof catchUp !== 'boolean') return null
+  const base = { id, name: name.trim(), text: text.trim(), target, enabled, ...(catchUp ? { catchUp: true } : {}) }
   if (kind === 'daily') {
     if (typeof time !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) return null
     if (!Array.isArray(days) || days.some(day => !Number.isInteger(day) || day < 0 || day > 6) || new Set(days).size !== days.length) return null
@@ -48,13 +50,13 @@ export function lastSlot(schedule, now = new Date(), since = null) {
 }
 
 // Due now: the latest slot is after the last run, and recent enough (daily and interval: 30 minutes;
-// one-off: 12 hours).
+// one-off: 12 hours; a week for a schedule that catches up).
 export function isDue(schedule, { lastRun = null, created = null, now = new Date() } = {}) {
   if (!schedule.enabled) return false
   const slot = lastSlot(schedule, now, lastRun ?? created)
   if (!slot) return false
   if (lastRun && Date.parse(lastRun) >= slot.getTime()) return false
-  const window = schedule.kind === 'once' ? 12 * 3600000 : 30 * 60000
+  const window = schedule.catchUp ? 7 * 24 * 3600000 : schedule.kind === 'once' ? 12 * 3600000 : 30 * 60000
   return now.getTime() - slot.getTime() <= window
 }
 

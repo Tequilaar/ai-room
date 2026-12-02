@@ -42,10 +42,20 @@ const seatNotes = {
 // (can_use_tool) for anything its rules do not already allow, and the room shows that as an approval card.
 const writeTools = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash']
 export const toolsFor = level => ({ read: ['Read', 'Glob', 'Grep'], write: writeTools, ask: writeTools })[level] ?? []
+// The CLI's own search and page-reading tools, offered only to a seat whose web switch is on. Commands stay
+// offline (the command sandbox), and the reply itself still has to come from the chosen model.
+export const webTools = Object.freeze(['WebSearch', 'WebFetch'])
+const webNote = '这一席开了联网：需要查最新资料时可以用 WebSearch 和 WebFetch，并在回复里注明来源。'
+// Every tool a turn with this access may be offered, in one list.
+export function toolsOf(access, pacer = null) {
+  const files = access?.level !== 'text' && access?.workspace
+  return [...(files ? toolsFor(access.level) : []), ...(files && pacer ? [pacerTool] : []), ...(access?.web === true ? webTools : [])]
+}
 export const foldersOf = access => access?.folders?.length ? access.folders : access?.workspace ? [access.workspace] : []
 export function permissionSettings(access, pacer = null) {
   const scopes = foldersOf(access).map(folder => '/' + folder.replace(/\/+$/, '') + '/**')
-  const allow = [...scopes.map(scope => 'Read(' + scope + ')'), ...(access.level === 'write' ? scopes.map(scope => 'Edit(' + scope + ')') : []), ...(pacer ? [pacerTool] : [])]
+  const allow = [...scopes.map(scope => 'Read(' + scope + ')'), ...(access.level === 'write' ? scopes.map(scope => 'Edit(' + scope + ')') : []), ...(pacer ? [pacerTool] : []),
+    ...(access.web === true ? webTools : [])]
   const commands = access.level === 'write' || access.level === 'ask'
   return JSON.stringify({ permissions: { defaultMode: access.level === 'ask' ? 'default' : 'dontAsk', allow },
     ...(commands ? { sandbox: { enabled: true, autoAllowBashIfSandboxed: access.level === 'write', allowUnsandboxedCommands: false } } : {}),
@@ -68,15 +78,17 @@ export function cleanEnvironment() {
 export function turnArguments({ selection, sessionId, resume = false, access = { level: 'text' }, pacer = null }) {
   const files = access.level !== 'text' && access.workspace
   const ring = files && pacer ? pacer : null
+  const web = access.web === true
   return ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', '--include-partial-messages',
     ...(ring ? isolation.filter(flag => flag !== '--safe-mode') : isolation),
-    '--tools', files ? toolsFor(access.level).join(',') : '', '--strict-mcp-config',
+    '--tools', [...(files ? toolsFor(access.level) : []), ...(web ? webTools : [])].join(','), '--strict-mcp-config',
     '--mcp-config', JSON.stringify({ mcpServers: ring ? { pacer: ring.mcp } : {} }),
     ...(ring ? ['--allowedTools', pacerTool] : []),
-    ...(files ? [...foldersOf(access).flatMap(folder => ['--add-dir', folder]), '--permission-mode', access.level === 'ask' ? 'default' : 'dontAsk', '--settings', permissionSettings(access, ring)] : []),
+    ...(files ? foldersOf(access).flatMap(folder => ['--add-dir', folder]) : []),
+    ...(files || web ? ['--permission-mode', files && access.level === 'ask' ? 'default' : 'dontAsk', '--settings', permissionSettings(files ? access : { level: 'text', web }, ring)] : []),
     // The host answers permission prompts over this same stdio channel (as the official SDK does for canUseTool).
     ...(files && access.level === 'ask' ? ['--permission-prompt-tool', 'stdio'] : []),
-    '--append-system-prompt', seatNotes[files ? access.level : 'text'] + (ring ? pacerNote : ''),
+    '--append-system-prompt', (web && !files ? seatNotes.text.replace('这里没有工具，只用文字回复。', '只用文字回复。') : seatNotes[files ? access.level : 'text']) + (ring ? pacerNote : '') + (web ? webNote : ''),
     '--model', selection.model, '--effort', selection.effort, resume ? '--resume' : '--session-id', sessionId]
 }
 export const statusArguments = Object.freeze([...isolation, 'auth', 'status', '--json'])
@@ -118,11 +130,13 @@ const describe = (name, input) => {
   const target = input?.file_path ?? input?.notebook_path ?? input?.path ?? input?.pattern ?? ''
   if (name === 'Bash') return ('运行 ' + String(input?.command ?? '')).slice(0, 300)
   if (name === pacerTool) return '报告进度（Pacer）' + (Number.isFinite(input?.percent) ? ' ' + input.percent + '%' : '')
+  if (name === 'WebSearch') return ('搜索网页：' + String(input?.query ?? '')).slice(0, 300)
+  if (name === 'WebFetch') return ('读取网页：' + String(input?.url ?? '')).slice(0, 300)
   const verb = { Read: '读取', Glob: '查找', Grep: '搜索', Edit: '修改', Write: '写入' }[name] ?? name
   return (verb + ' ' + String(target)).trim().slice(0, 300)
 }
 
-export function createTurnReader({ sessionId, model, allowOverage = false, onText, tools = [], servers = [] }) {
+export function createTurnReader({ sessionId, model, allowOverage = false, onText, tools = [], servers = [], web = false }) {
   let partial = ''
   const activity = []
   let stopped = null
@@ -196,7 +210,11 @@ export function createTurnReader({ sessionId, model, allowOverage = false, onTex
         activity.push(('被拒绝：' + describe(denial?.tool_name, denial?.tool_input)).slice(0, 300))
       }
       const used = Object.entries(frame.modelUsage ?? {})
-      if (!used.length || used.some(([name]) => name !== model)) return stop('用量记录里出现了手选之外的型号')
+      // The reply's own model is checked on every assistant frame above. With the web switch on, the CLI's page
+      // reader may summarise a fetched page with its small helper model; that shows here and is kept on record.
+      const others = used.filter(([name]) => name !== model).map(([name]) => name)
+      if (!used.some(([name]) => name === model) || (others.length && !web)) return stop('用量记录里出现了手选之外的型号')
+      if (others.length) route.helperModels = others.join('、').slice(0, 80)
       route.provider = used.every(([, usage]) => usage?.provider === 'firstParty') ? 'firstParty' : 'other'
       const window = used[0]?.[1]?.contextWindow
       if (Number.isFinite(window)) route.contextWindow = window
@@ -371,8 +389,8 @@ export function sendTurn(session, { selection, sessionId, prompt, signal, allowO
   return new Promise(resolve => {
     const files = access.level !== 'text' && access.workspace
     const ring = files && pacer
-    const tools = files ? [...toolsFor(access.level), ...(ring ? [pacerTool] : [])] : []
-    const reader = createTurnReader({ sessionId, model: selection.model, allowOverage, onText, tools, servers: ring ? ['pacer'] : [] })
+    const tools = toolsOf(access, ring)
+    const reader = createTurnReader({ sessionId, model: selection.model, allowOverage, onText, tools, servers: ring ? ['pacer'] : [], web: access.web === true })
     let settled = false, ended = null, steering = null, timer
     const arm = () => { clearTimeout(timer); timer = setTimeout(() => { ended = '等待回复超时，远端结果未知'; done() }, timeoutMs) }
     // Permission prompts: outside the folder, or for a seat that may not ask, the answer is no.
@@ -382,6 +400,8 @@ export function sendTurn(session, { selection, sessionId, prompt, signal, allowO
       const summary = describe(request.tool_name, request.input)
       const path = request.input?.file_path ?? request.input?.notebook_path ?? request.input?.path ?? request.blocked_path
       const outside = path !== undefined && path !== null && !foldersOf(access).some(folder => insideFolder(path, folder))
+      // The web tools were switched on for this seat by Yan; a prompt for one of them is answered yes.
+      if (access.web === true && webTools.includes(request.tool_name)) return { behavior: 'allow', updatedInput: request.input }
       if (access.level !== 'ask' || outside || typeof approve !== 'function' || !tools.includes(request.tool_name)) {
         reader.note('自动拒绝：' + summary)
         return { behavior: 'deny', message: outside ? '只能在房间的工作文件夹里操作。' : '这一席没有这项权限。' }

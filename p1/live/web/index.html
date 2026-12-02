@@ -35,7 +35,7 @@
         <h1 id="room-title">房间</h1>
         <span class="count" id="event-count">—</span>
         <label class="toggle"><input type="checkbox" id="compact"><span>收起系统记录</span></label>
-        <span class="head-actions"><button type="button" class="small" id="export" title="把对话导出成 Markdown 纪要，存在房间文件夹的 exports 里">导出纪要</button><button type="button" class="small" id="export-new" title="只导出上次导出之后的记录">只导新增</button></span>
+        <span class="head-actions"><button type="button" class="small" id="board-toggle" aria-pressed="false" title="把这个房间的任务按状态排成看板：排队、进行中、等你、待验收、完成">看板</button><button type="button" class="small" id="export" title="把对话导出成 Markdown 纪要，存在房间文件夹的 exports 里">导出纪要</button><button type="button" class="small" id="export-new" title="只导出上次导出之后的记录">只导新增</button></span>
       </div>
       <section class="taskbar" aria-label="当前任务">
         <span class="chip" id="task-status" role="status">读取中</span>
@@ -57,6 +57,7 @@
           <div class="card-actions"><button type="button" class="small" id="plan-drop">先不执行</button><button type="button" class="small" id="plan-revise">提修改意见</button><button type="button" class="primary small" id="plan-approve">批准并执行</button></div>
         </section>
       </section>
+      <section class="board" id="board" aria-label="任务看板" hidden></section>
       <section class="approvals" id="approvals" aria-label="等你批准的操作" hidden></section>
       <form class="composer" id="start-form">
         <div class="editing-bar" id="editing-bar" hidden><span id="editing-text">正在改写</span><button type="button" class="small" id="editing-cancel">取消改写</button></div>
@@ -165,7 +166,7 @@
           <details id="summary-box" hidden><summary id="summary-head">房间摘要</summary><div class="summary-text" id="summary-text"></div></details>
         </form>
         <div class="block"><h3>定时任务</h3>
-          <p class="hint">到点把这段话发进房间（像你自己发的一样）。只在 AI Room 开着、这个房间打开时触发；关着时错过的不补发。</p>
+          <p class="hint">到点把这段话发进房间（像你自己发的一样）。AI Room 开着就会触发，不用停在这个房间；AI Room 关着时错过的默认不补，勾了“错过后补发”的会在下次打开时补发最近的一次。</p>
           <ul class="schedule-list" id="schedule-list"></ul>
           <form id="schedule-form" class="block inner">
             <label>名称<input id="schedule-name" maxlength="40" placeholder="比如：早报" autocomplete="off"></label>
@@ -176,9 +177,27 @@
             <div class="days" id="schedule-days"></div>
             <label id="schedule-interval" hidden>每隔多少分钟（至少 10）<input id="schedule-minutes" type="number" min="10" value="60"></label>
             <label id="schedule-once" hidden>时刻<input id="schedule-at" type="datetime-local"></label>
+            <label class="check"><input type="checkbox" id="schedule-catchup"><span>错过后补发一次（一周内）</span></label>
             <div class="row"><small id="schedule-note"></small><span><button type="button" class="small" id="schedule-cancel" hidden>取消编辑</button> <button type="submit" class="small" id="schedule-save">保存定时</button></span></div>
           </form>
         </div>
+        <div class="block"><h3>事件触发</h3>
+          <p class="hint">出了某件事就把这段话发进房间。拉取请求的几种由本机已登录的 gh 每两分钟读一次主文件夹当前分支的拉取请求；“本机 webhook”给这台 Mac 上的脚本调用（git 钩子、构建脚本、快捷指令），不对外网开放。</p>
+          <ul class="schedule-list trigger-list" id="trigger-list"></ul>
+          <form id="trigger-form" class="block inner">
+            <label>名称<input id="trigger-name" maxlength="40" placeholder="比如：CI 红了" autocomplete="off"></label>
+            <label>内容<textarea id="trigger-text" rows="2" maxlength="4000" placeholder="事情发生时发进房间的话，比如：检查失败了，看一下原因并提出修复办法"></textarea></label>
+            <div class="pair"><label>什么时候<select id="trigger-kind"></select></label>
+              <label>发给<select id="trigger-target"><option value="scene">按当前情景</option><option value="chat">大家同时回</option><option value="neon">仅基米氖</option><option value="claude">仅 Claude</option><option value="codex">仅 Codex</option></select></label></div>
+            <div class="row"><small id="trigger-note"></small><span><button type="button" class="small" id="trigger-cancel" hidden>取消编辑</button> <button type="submit" class="small" id="trigger-save">保存触发</button></span></div>
+          </form>
+        </div>
+        <div class="block"><h3>验收</h3>
+          <label>改了文件的任务<select id="verify-mode"><option value="off">不自动验收（看板上可以手动请另一席验收）</option><option value="auto">完成后自动请另一席验收</option><option value="strict">自动验收，没通过的不能合并 worktree</option></select></label>
+          <p class="hint">验收的席位一定不是改文件的那一席；它只读不改，要给出证据，最后写“验收：通过”或“验收：不通过”。不通过的可以在看板上交回作者修改。每次验收多用那一席一次额度。</p></div>
+        <div class="block"><h3>排队</h3>
+          <label class="check"><input type="checkbox" id="autoresume" aria-label="房间重开后自动继续排队的请求"><span>AI Room 重开后，自动继续排队的请求</span></label>
+          <p class="hint">关（默认）：重开后等你点“开始排队的下一条”。开：重开时停在半路的那一条记为中止（已发出的不重发），排队的接着开始。</p></div>
         <div class="block"><h3>房间记忆</h3>
           <p class="hint">长期有效的决定和规则。新会话的席位会看到全部，接续的只看到新加的；席位回复里单独一行写“记住：……”也会记进来。</p>
           <ul class="memory-list" id="memory-list"></ul>
@@ -196,11 +215,12 @@
           <label>文件夹<select id="files-folder"></select></label>
           <div class="crumbs" id="files-crumbs"></div>
           <ul class="tree" id="files-tree"></ul>
-          <small id="files-note"></small>
+          <div class="row"><small id="files-note"></small><button type="button" class="small" id="file-new" title="在当前这一层新建一个文本文件">新建文件</button></div>
         </div>
         <div class="block" id="file-view" hidden><h3 id="file-title">文件</h3>
-          <div class="row"><small id="file-meta"></small><button type="button" class="small" id="file-mention">@ 引用到输入框</button></div>
+          <div class="row"><small id="file-meta"></small><span><button type="button" class="small" id="file-edit">编辑</button> <button type="button" class="small" id="file-mention">@ 引用到输入框</button></span></div>
           <div id="file-body"></div>
+          <div class="row" id="file-edit-bar" hidden><small id="file-edit-note"></small><span><button type="button" class="small" id="file-cancel">取消</button> <button type="button" class="small" id="file-force" hidden>仍然保存</button> <button type="button" class="small primary" id="file-save">保存</button></span></div>
         </div>
       </section>
       <section class="panel" id="panel-tools" role="tabpanel" aria-labelledby="tab-tools" hidden>

@@ -1,9 +1,9 @@
 {
- "verified": "2026-12-02T06:40:00+01:00",
+ "verified": "2026-12-02T15:30:00+01:00",
  "runtime": "v24.20.0",
  "offline_tests": {
-  "tests": 144,
-  "pass": 144,
+  "tests": 161,
+  "pass": 161,
   "fail": 0,
   "by_suite": [
    {
@@ -61,6 +61,10 @@
    {
     "suite": "p1/live/desk.test.mjs",
     "note": "folders, attachments, per-file diff and undo, rewrite, stop one seat, plans, room summary, schedules, worktrees"
+   },
+   {
+    "suite": "p1/live/polish.test.mjs",
+    "note": "see command"
    }
   ],
   "command": "node --test p1/live/*.test.mjs p1/live/providers/*.test.mjs p1/live/providers/*/*.test.mjs p1/live/wire-test/*.test.mjs p1/live/web/*.test.mjs",
@@ -81,16 +85,17 @@
    "undo",
    "approve",
    "review",
-   "desk"
+   "desk",
+   "board"
   ],
   "scope": "Real Chrome with a temporary profile; production room with sending switched off, plus the in-memory seat stand-ins."
  },
  "real_provider_messages": {
   "through_the_room": {
-   "claude": 25,
-   "codex": 21,
-   "neon": 25,
-   "total": 71,
+   "claude": 27,
+   "codex": 23,
+   "neon": 28,
+   "total": 78,
    "ledger": "p1/live/state/room.sqlite, room 测试记录 (not in git)",
    "note": "Claude includes two routing calls and one room-summary call on claude-haiku-5-5 (low)."
   },
@@ -311,15 +316,42 @@
    "what": "Picture and PDF to Neon through agy's own view_file",
    "ledger": "#433-#437",
    "result": "Neon opened the per-turn copies with view_file and read the words on both; no credits, model unchanged"
+  },
+  {
+   "what": "Neon: words added mid-reply are handed over by agy's Stop hook when a one-piece reply is about to end",
+   "ledger": "#438-#443",
+   "result": "the reply went on in the same turn and ended with the requested line; the receipt carries this turn's own token counts (two model calls), 0.34% of the five-hour window and 0.08% of the weekly one, 0 credits"
+  },
+  {
+   "what": "Per-seat web switch, on",
+   "ledger": "#444-#461",
+   "result": "Neon used agy's search_web three times, Claude used WebSearch and WebFetch (helper model claude-haiku-5-5 on the receipt), Codex used its own web search; all three answered, none used credits"
+  },
+  {
+   "what": "Codex with the web switch off",
+   "ledger": "#462-#467",
+   "result": "asked to search, it answered that it has no web search tool: web_search is disabled in its configuration and read back before sending"
+  },
+  {
+   "what": "Work checked by another seat",
+   "ledger": "#468-#480",
+   "result": "Claude made a file; Neon (not the author, reading only) checked it against the request with evidence and wrote the verdict line; the room recorded 'passed' against the task"
+  },
+  {
+   "what": "App signed with the Apple Development identity",
+   "ledger": "-",
+   "result": "build.sh signed with the identity from the keychain without a prompt; the self-check snapshot of the built app showed the new page"
   }
  ],
  "evidence": "p1/live/real-evidence.json",
  "not_verified": [
   "Quota hand-over was only tested with test doubles; no seat ran out of quota during real runs.",
   "Claude was never seen attempting a read outside the folder through the room; the deny rule was checked with the CLI directly.",
-  "Neon's mid-reply words arrive only before its next model call; a single-call reply gets them as the next message.",
   "Voice input has not been tried with a real voice; on-device zh-CN recognition is available on this Mac.",
   "The preview frame in the app and creating a pull request were not tried for real.",
+  "Neon cannot be interrupted while it writes: added words arrive before its next model call or when the reply is about to end.",
+  "Pull-request triggers were tested with a stand-in for gh only; the webhook trigger was called over real local HTTP in the browser check.",
+  "Neon's per-reply share of the plan windows is the difference of two readings; use of the same Google account elsewhere in between is counted in.",
   "Options for each item are in docs/OPEN-ISSUES.md."
  ]
 }

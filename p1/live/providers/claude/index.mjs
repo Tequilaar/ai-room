@@ -34,8 +34,9 @@ export function createClaudeSeat({ binary = defaultBinary(), spawnFn, cwd = seat
     const login = await readLogin({ binary, spawnFn, signal })
     if (!login) return blocked('claude_login_unreadable', '官方 CLI 没有返回登录状态，未发送。')
     if (!subscriptionLogin(login)) return blocked('claude_not_subscription_login', '官方 CLI 当前不是订阅登录，未发送。', login)
-    const files = access.level !== 'text' && access.workspace
-      ? { level: access.level, workspace: access.workspace, folders: access.folders?.length ? [...access.folders] : [access.workspace] } : { level: 'text' }
+    const files = { ...(access.level !== 'text' && access.workspace
+      ? { level: access.level, workspace: access.workspace, folders: access.folders?.length ? [...access.folders] : [access.workspace] } : { level: 'text' }),
+      ...(access.web === true ? { web: true } : {}) }
     await mkdir(cwd, { recursive: true, mode: 0o700 })
     const start = async resume => {
       const sessionId = resume ?? randomUUID()
@@ -52,7 +53,7 @@ export function createClaudeSeat({ binary = defaultBinary(), spawnFn, cwd = seat
     const resumed = Boolean(opened?.check.ok)
     if (!opened || opened.check.sessionLost) opened = await start(null)
     const { session, sessionId, check } = opened
-    const facts = { loginChecked: true, ...login, ...(check.facts ?? {}), resumed, access: files.level }
+    const facts = { loginChecked: true, ...login, ...(check.facts ?? {}), resumed, access: files.level, ...(files.web ? { web: true } : {}) }
     if (!check.ok) return blocked(check.quotaFull ? 'claude_quota_full' : 'claude_preflight', check.reason + '，未发送。', facts)
     let used = false
     return {

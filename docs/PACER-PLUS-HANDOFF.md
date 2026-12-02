@@ -29,8 +29,8 @@ AI Room 是本机应用（`p1/live/`，Node 24），每席直接调用官方客�
 | 基米氖在私有 HOME 里调用 Pacer 被拒，整条回复作废（房间记录 #215） | 私有 HOME 没有全局的 MCP 放行规则 | AI Room 在会话设置里放行 `report_progress`，#221–222 已真实通过 |
 | 更早：基米氖调用 Pacer 后 AI Room 把回复判成失败 | agy 的工具步骤里 `tool_info` 有时是对象不是字符串 | AI Room 已兼容两种格式，Pacer 调用会记进“动手记录” |
 | Codex 的 `mcp_servers={}` 没能关掉已配置的 MCP | 这个写法不覆盖用户配置里的条目 | 改成逐个 `enabled=false`，只留 `pacer_progress` |
-| **Pacer 读不到基米氖席的运行数据** | Pacer 在 `~/.gemini/antigravity…` 下找 agy 的数据；基米氖席的对话、presence、mcp 状态都写在私有 HOME `p1/live/state/seats/neon/home/.gemini/antigravity-cli/` 下 | 需要 Pacer 这边处理，见第 5 节 |
-| **Pacer 读不了房间账本** | `room.sqlite` 用 SQLite 独占锁打开，房间开着时别的进程读不了 | AI Room 新增了活动文件，见第 4 节 |
+| **Pacer 读不到基米氖席的运行数据** | Pacer 在 `~/.gemini/antigravity…` 下找 agy 的数据；基米氖席的对话、presence、mcp 状态都写在私有 HOME `p1/live/state/seats/neon/home/.gemini/antigravity-cli/` 下 | **AI Room 这边已解决**：每次运行的数据写进 `runs.jsonl`（第 4.3 节），三席同一种格式，不用读私有目录 |
+| **Pacer 读不了房间账本** | `room.sqlite` 原来用 SQLite 独占锁打开 | **已解决**：账本改用 WAL 模式，独占改由旁边的 `room.lock` 保证；房间开着时可以只读打开（第 4.4 节）。给别的程序用的仍然是活动文件和 `runs.jsonl` |
 | Claude 席没有进度环 | 这一席不加载 MCP | 原始记录在 `~/.claude/projects/` 下，Pacer 能读；要进度环见第 5 节方案 E |
 
 ## 4. AI Room 新增的活动文件（已实现）
@@ -39,7 +39,7 @@ AI Room 是本机应用（`p1/live/`，Node 24），每席直接调用官方客�
 
 - 每次房间记录变化、开始或结束自动分派、切换或新建房间时重写；先写临时文件再改名，读到的总是完整 JSON。权限 600。
 - **不含任何消息正文**，只有席位、型号、状态、会话 id、文件路径和额度读数。
-- 只反映当前打开的房间。
+- `room`、`task`、`seats` 反映当前显示的房间；`rooms` 列出所有房间（包括在后台运行的）的状态，见 4.3。
 - 代码：`p1/live/activity.mjs`，测试：`p1/live/activity.test.mjs`。
 
 示例（字段都在，值是示意）：
@@ -113,11 +113,45 @@ Yan 决定任务完成时的通知由 Pacer Plus 来发。活动文件为此多�
 - `waiting`：等 Yan 处理的东西，`{ "approvals": 0, "plan": false, "worktrees": 0 }`：等批准的操作数、有没有写好等批准的计划、等合并或丢弃的任务 worktree 数。任何一项大于 0（或为 true）都可以提醒。
 - 每席 `lastRun` 里的 `contextUsed`（数字，tokens）和 `contextWindow`（数字，Claude 和 Codex 有，基米氖为 null）：这一席当前会话用了多少上下文。
 
+## 4.3 后来加的字段和运行记录（2026-12-02）
+
+**活动文件新增：**
+
+- `rooms`：每个房间一项，`{ "id", "name", "current", "open", "busy", "task": { "id", "state", "scope", "seat" } | null, "queue", "waiting": { "approvals", "plan", "worktrees" } }`。AI Room 开着时所有房间都在后台运行，`busy` 为 true 就是那个房间有任务在跑。
+- `waiting.checks`：等另一席验收或验收没通过的任务数。
+- 每席 `web`：这一席是否开了联网。每席 `live`：正在回复时是 `{ "opId", "startedAt", "chars" }`（`chars` 是已经收到的字数，不是文字），否则为 null。
+- `lastRun.creditsUsed`：这一条用掉的 AI Credits（基米氖；其余为 null）。`lastRun.quotaUsed` 现在精确到 0.01 个百分点。
+
+**运行记录 `runs.jsonl`**（和活动文件在同一个文件夹，权限 600，每次运行结束追加一行；超过约 4 MB 时旧的移到 `runs.1.jsonl`）。不含消息正文。一行的样子（字段都在，值是示意；实际每条记录占一行）：
+
+```json
+{"schema":"airoom-run/1","at":"2026-12-02T14:20:31.512Z","room":{"id":"first","name":"测试记录"},
+ "seat":"neon","client":"antigravity-agy","opId":"…/neon","taskId":"…","scope":"single",
+ "state":"done","model":"gemini-4-neon-high","effort":"high",
+ "sessionId":"032732cd-…","runFile":"/Users/<你>/…/state/seats/neon/home/.gemini/antigravity-cli/conversations/032732cd-….db",
+ "startedAt":"2026-12-02T14:19:58.101Z","finishedAt":"2026-12-02T14:20:31.512Z","durationMs":33411,
+ "access":"text","web":false,
+ "tokens":{"input":18797,"output":2822,"thinking":2617,"cacheRead":13468},
+ "quotaUsed":{"fiveHour":0.34,"weekly":0.08},"creditsUsed":0,
+ "contextUsed":18442,"contextWindow":null,
+ "quota":"5 小时窗口剩余 90%，每周剩余 93%，AI Credits 0","steps":1,"changedFiles":0}
+```
+
+- `state`：`done` 回复被房间采用；`failed` 发出去了但回复没被采用；`stopped` 被 Yan 停下。发送前就被拦下的（额度、登录、型号不符）没有发出，不记在这里，看活动文件的 `state: "blocked"`。
+- `tokens`：这一次运行自己的数。基米氖的是这一轮每次模型调用相加（agy 最终结果里的数是整个会话累计，AI Room 不用它）。Claude、Codex 目前为 null。
+- `quotaUsed`：这一条用掉的订阅额度，单位是百分点，精确到 0.01；`creditsUsed`：用掉的 AI Credits。都只有基米氖有。额度是前后两次读数相减，同一个 Google 账号在别处同时使用会算进来；窗口正好在这期间刷新时为 null。
+- `contextUsed` / `contextWindow`：会话的上下文用量和窗口大小（tokens）。基米氖没有窗口大小（agy 不报告）。
+- `steps`：这一次运行里记进“动手记录”的步数（读写文件、命令、搜索、进度上报）；`changedFiles`：改了几个文件。
+
+## 4.4 直接读账本（可以，但不建议依赖）
+
+`room.sqlite` 现在是 WAL 模式，房间开着时用只读方式打开即可（比如 `sqlite3 -readonly room.sqlite "select body from events order by seq desc limit 5"`）；每行 `body` 是一条 JSON 事件，里面有消息正文。只有一个写入者这件事由同目录的 `room.lock` 保证，读取不受影响；不要往里写。事件的字段是 AI Room 内部用的，可能变化，所以稳定的接口仍然是活动文件和 `runs.jsonl`。
+
 ## 5. 建议 Pacer Plus 这边做的（按推荐顺序）
 
-A. **读活动文件**：按 `seats` 显示三席各自的型号、档位、状态和额度；需要 token、耗时等细节时打开 `lastRun.runFile`。这是最省事、也不受独占锁影响的办法。文件不存在就说明 AI Room 没开过新版本。
+A. **读活动文件和 `runs.jsonl`**：按 `seats` 显示三席各自的型号、档位、状态和额度，按 `rooms` 显示哪个房间在跑、哪个在等人；每次运行的 token、耗时、额度从 `runs.jsonl` 读（跟着文件末尾读新行即可）。文件不存在就说明 AI Room 没开过新版本。
 
-B. **（可缓）给 agy CLI 写读取器，读基米氖席的私有 HOME**：`<stateDirectory>/seats/neon/home/.gemini/antigravity-cli/`。这是新写一个读取器（见 4.1）。只读 `conversations/`，不要碰目录里的登录令牌文件，也不要往里写。活动文件里已经有基米氖每条的用量，先看够不够。
+B. **（不再需要）给 agy CLI 写读取器，读基米氖席的私有 HOME**（基米氖每次运行的数据已经在 `runs.jsonl` 里）：`<stateDirectory>/seats/neon/home/.gemini/antigravity-cli/`。这是新写一个读取器（见 4.1）。只读 `conversations/`，不要碰目录里的登录令牌文件，也不要往里写。活动文件里已经有基米氖每条的用量，先看够不够。
 
 C. **识别 Codex 和 Claude 的 AI Room 会话**：Codex rollout 里的工作目录是 `…/p1/live/state/seats/codex`；Claude 的项目文件夹名以 `-p1-live-state-seats-claude` 结尾。也可以用活动文件里的 `sessionId` 精确对上。
 
@@ -125,7 +159,7 @@ D. **给进度上报带上来源**（需要两边都改）：Pacer 的 MCP 进�
 
 E. **Claude 席的进度环**：已接上（第 2 节）。真实验证（房间记录 #391–#396）：Claude 席报告了 5%、50%、100%，Pacer 自己的 `~/.claude/pacer/events.jsonl` 里有这一席会话的 metadata、三次 toolStart 和这三条 progress。进度环在岛上的显示请 Pacer Plus 那边再看一眼。
 
-不建议：直接读 `room.sqlite`（被独占锁住，而且是 AI Room 的内部格式）；让 AI Room 放弃私有 HOME（会把全局插件和其他 MCP 一起放进来）。
+不建议：依赖 `room.sqlite` 的内部格式（现在能读，见 4.4，但字段会变）；让 AI Room 放弃私有 HOME（会把全局插件和其他 MCP 一起放进来）。
 
 ## 6. 怎么验证
 
@@ -136,7 +170,7 @@ E. **Claude 席的进度环**：已接上（第 2 节）。真实验证（房间
 
 ## 7. 相关文件
 
-- `p1/live/activity.mjs`：活动文件的生成和写入。
+- `p1/live/activity.mjs`：活动文件的生成和写入。`p1/live/runs.mjs`：运行记录。
 - `p1/live/providers/neon/seat.mjs`：私有 HOME（`preparePrivateHome`）、Pacer 放行规则。
 - `p1/live/providers/codex/seat.mjs`：MCP 逐个关闭、`allowedMcp = ['pacer_progress']`。
 - `p1/live/providers/claude/send.mjs`：Claude 席的启动参数。

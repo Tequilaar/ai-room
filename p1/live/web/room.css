@@ -369,3 +369,40 @@ button.mic[data-on=true] { color: #fff; background: var(--red); border-color: va
 .block.inner { padding: 8px; background: var(--sunk) }
 select.narrow { max-width: 110px; flex: none }
 #shell-form input { flex: 1 }
+
+/* The task board: one column per state, scrolling sideways when the window is narrow. */
+.board { flex: 1; min-height: 0; overflow: auto; display: flex; gap: 10px; padding: 12px 16px; align-items: flex-start }
+.board[hidden] { display: none }
+.board-column { flex: 1 1 0; min-width: 148px; max-width: 320px; display: grid; gap: 6px; align-content: start }
+.board-column h3 { font-size: 11.5px; font-weight: 650; color: var(--muted); letter-spacing: .02em; padding: 0 2px 2px; border-bottom: 2px solid var(--line) }
+.board-column[data-state=running] h3 { border-color: var(--blue); color: var(--blue) }
+.board-column[data-state=waiting] h3, .board-column[data-state=verify] h3 { border-color: var(--amber); color: var(--amber) }
+.board-column[data-state=failed] h3 { border-color: var(--red); color: var(--red) }
+.board-column[data-state=done] h3 { border-color: var(--green); color: var(--green) }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 5px; padding: 7px 9px; display: grid; gap: 4px; font-size: 12px }
+.card[data-state=running] { border-color: var(--blue-line) }
+.card[data-state=failed] { border-color: var(--danger-line) }
+.card-head { font-weight: 620; color: var(--muted); font-size: 11.5px }
+button.card-title { border: 0; background: transparent; padding: 0; font: inherit; font-weight: 620; color: var(--muted); text-align: left; cursor: pointer }
+button.card-title:hover { color: var(--text); text-decoration: underline }
+.card-text { overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden }
+.card-text.mono { font: 11.5px var(--mono) }
+.card-marks { display: flex; gap: 4px; flex-wrap: wrap; align-items: center }
+.card-reason { color: var(--amber); flex-basis: 100% }
+.badge { font-size: 10.5px; padding: 0 6px; border-radius: 3px; border: 1px solid var(--line); color: var(--muted); background: var(--sunk); white-space: nowrap }
+.badge[data-tone=good] { color: var(--green); border-color: var(--green-line) }
+.badge[data-tone=bad] { color: var(--red); border-color: var(--danger-line) }
+.badge[data-tone=warn] { color: var(--amber); border-color: var(--warn-line); background: var(--warn-bg) }
+#board-toggle[aria-pressed=true] { background: var(--ink); border-color: var(--ink); color: var(--on-ink) }
+/* Rooms in the background say what they are doing. */
+.room-button { display: flex; align-items: baseline; gap: 6px }
+.room-mark { margin-left: auto; font-size: 10.5px; font-weight: 500; color: var(--muted); white-space: nowrap }
+.room-mark[data-tone=busy] { color: var(--blue) }
+.room-mark[data-tone=wait] { color: var(--amber) }
+/* Editing a file, a webhook's command, and the folded text of a checking request. */
+.file-editor { width: 100%; min-height: 46vh; resize: vertical; font: 11.5px/1.5 var(--mono); tab-size: 2; white-space: pre; overflow: auto; border: 1px solid var(--blue-line); border-radius: 4px; background: var(--panel); color: var(--text); padding: 6px 8px }
+.hook-line { display: block; font: 10.5px var(--mono); color: var(--muted); overflow-wrap: anywhere; user-select: all; margin-top: 2px }
+.verify-text { white-space: pre-wrap; overflow-wrap: anywhere; font: 11.5px/1.5 var(--mono); max-height: 40vh; overflow: auto; margin-top: 4px }
+/* A trigger's line: what it is on top, its buttons underneath (the right column is narrow). */
+.trigger-list li { flex-wrap: wrap; justify-content: flex-end }
+.trigger-list li > span { flex: 1 1 100% }

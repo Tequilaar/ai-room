@@ -48,7 +48,7 @@ export async function repoInfo(folder) {
 // The pull request of the current branch: state, review and checks, read with gh. Null when there is none.
 export async function pullRequest(folder) {
   let raw
-  try { raw = await gh(['pr', 'view', '--json', 'number,title,url,state,isDraft,reviewDecision,statusCheckRollup,mergeable,headRefName,baseRefName'], folder, 30000) }
+  try { raw = await gh(['pr', 'view', '--json', 'number,title,url,state,isDraft,reviewDecision,statusCheckRollup,mergeable,headRefName,baseRefName,headRefOid,comments,reviews'], folder, 30000) }
   catch (e) {
     if (/no pull requests found|could not find/i.test(e.stderr ?? '')) return null
     throw error('读不到拉取请求：' + (firstLine(e.stderr) || e.message))
@@ -63,7 +63,10 @@ export async function pullRequest(folder) {
   for (const check of checks) count[verdict(check)]++
   return { number: pr.number, title: pr.title, url: pr.url, state: pr.state, draft: pr.isDraft === true, review: pr.reviewDecision || null,
     mergeable: pr.mergeable || null, head: pr.headRefName, base: pr.baseRefName, checks: count,
-    failing: checks.filter(check => verdict(check) === 'fail').map(check => String(check.name ?? check.context ?? '检查')).slice(0, 10) }
+    failing: checks.filter(check => verdict(check) === 'fail').map(check => String(check.name ?? check.context ?? '检查')).slice(0, 10),
+    // For event triggers: the commit the checks ran on, and how much discussion there is (counts only, no text).
+    headSha: typeof pr.headRefOid === 'string' ? pr.headRefOid : null,
+    comments: Array.isArray(pr.comments) ? pr.comments.length : 0, reviews: Array.isArray(pr.reviews) ? pr.reviews.length : 0 }
 }
 
 // Pushes the current branch and opens a pull request with the title and body taken from its commits.

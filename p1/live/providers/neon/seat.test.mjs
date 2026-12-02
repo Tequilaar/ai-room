@@ -5,7 +5,7 @@ import { PassThrough } from 'node:stream'
 import { mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { cleanEnvironment, createNeonSeat, launchArguments, preparePrivateHome, quotaFrom, userMessage, validSelection } from './seat.mjs'
+import { cleanEnvironment, createNeonSeat, launchArguments, preparePrivateHome, quotaFrom, spentBetween, userMessage, validSelection } from './seat.mjs'
 
 // A stand-in for agy's stream-json mode, in the shape version 1.5.21 printed for one real turn. Synthetic values only.
 const selection = { model: 'gemini-4-neon-high', effort: 'high' }
@@ -14,6 +14,7 @@ function fakeAgy(changes = {}) {
   const spawnFn = (binary, args, options) => {
     const child = new EventEmitter()
     log.spawns.push({ binary, args, options })
+    ;(log.children ??= []).push(child)
     child.stdin = new PassThrough()
     child.stdout = new PassThrough()
     child.exitCode = null
@@ -52,7 +53,7 @@ function fakeAgy(changes = {}) {
 async function seatWith(t, double, options = {}) {
   const cwd = await mkdtemp(join(tmpdir(), 'airoom-neon-seat-'))
   t.after(() => rm(cwd, { force: true, recursive: true }))
-  return { cwd, seat: createNeonSeat({ binary: process.execPath, spawnFn: double.spawnFn, cwd, startTimeoutMs: 500, offline: () => false, ...options }) }
+  return { cwd, seat: createNeonSeat({ binary: process.execPath, spawnFn: double.spawnFn, cwd, startTimeoutMs: 500, offline: () => false, settleMs: 0, ...options }) }
 }
 async function turn(t, changes, signal) {
   const double = fakeAgy(changes)
@@ -89,7 +90,7 @@ test('inspect starts nothing; probe waits for the start-up report and writes no 
   assert.equal((await seat.inspect({ selection })).state, 'ready')
   assert.equal(double.log.spawns.length, 0)
   const report = await seat.probe({ selection })
-  assert.deepEqual(report.facts, { loginChecked: true, model: 'gemini-4-neon-high', permissionMode: 'request-review', useCredits: false, resumed: false, quota: null, access: 'text' })
+  assert.deepEqual(report.facts, { loginChecked: true, model: 'gemini-4-neon-high', permissionMode: 'request-review', useCredits: false, resumed: false, quota: null, access: 'text', web: false })
   assert.equal(double.log.inputs.length, 0)
   assert.equal(double.log.spawns[0].options.env.GEMINI_API_KEY, undefined)
   // agy runs with the seat's private home, where only ~/Library is linked back for the sign-in.
@@ -247,9 +248,144 @@ test('the private home links only ~/Library and allowed plugins, and removes lin
 test('quota comes from agy\'s own usage and credits reports, per model group', () => {
   const usage = { response: 'Gemini Models\tWeekly Limit Remaining\t96%\tx\nGemini Models\tFive Hour Limit Remaining\t0%\tx\nClaude and GPT models\tWeekly Limit Remaining\t100%\tx\n' }
   const credits = { command: { data: { remaining_credits: 0 } } }
-  assert.deepEqual(quotaFrom(usage, credits, 'gemini-4-neon-high'), { quota: '5 小时窗口剩余 0%，每周剩余 96%，AI Credits 0', fiveHour: 0, weekly: 96, credits: 0 })
+  assert.deepEqual(quotaFrom(usage, credits, 'gemini-4-neon-high'), { quota: '5 小时窗口剩余 0%，每周剩余 96%，AI Credits 0', fiveHour: 0, weekly: 96, credits: 0, fiveHourExact: 0, weeklyExact: 96 })
   assert.deepEqual(quotaFrom(usage, null, 'claude-opus-5-5-high').weekly, 100)
-  assert.deepEqual(quotaFrom(null, null, 'gemini-4-neon-high'), { quota: null, fiveHour: null, weekly: null, credits: null })
+  assert.deepEqual(quotaFrom(null, null, 'gemini-4-neon-high'), { quota: null, fiveHour: null, weekly: null, credits: null, fiveHourExact: null, weeklyExact: null })
+})
+
+test('one reply\'s share of a window is read from the fractions agy reports, to a hundredth of a percent', async t => {
+  const report = (weekly, five) => ({ response: 'Gemini Models\tWeekly Limit Remaining\t' + Math.round(weekly * 100) + '%\tx\nGemini Models\tFive Hour Limit Remaining\t' + Math.round(five * 100) + '%\tx\n',
+    command: { data: { groups: [{ name: 'Gemini Models', buckets: [{ window: 'weekly', remaining_fraction: weekly }, { window: '5h', remaining_fraction: five }] },
+      { name: 'Claude and GPT models', buckets: [{ window: 'weekly', remaining_fraction: 1 }, { window: '5h', remaining_fraction: 1 }] }] } } })
+  const reading = quotaFrom(report(0.9538493752479553, 0.9976853132247925), { command: { data: { remaining_credits: 12 } } }, 'gemini-4-neon-high')
+  assert.equal(reading.weekly, 95)
+  assert.ok(Math.abs(reading.weeklyExact - 95.38493752479553) < 1e-9 && Math.abs(reading.fiveHourExact - 99.76853132247925) < 1e-9)
+  assert.equal(quotaFrom(report(0.5, 0.5), null, 'claude-opus-5-5-high').weeklyExact, 100)
+  assert.equal(spentBetween(99.7685, 99.5312), 0.24)
+  assert.equal(spentBetween(95.3849, 95.3849), 0)
+  // A window that refilled between the two readings gives no figure.
+  assert.equal(spentBetween(12.5, 100), null)
+  assert.equal(spentBetween(null, 50), null)
+  // In a turn: the windows and the credits are read before and after; the difference is what this reply took.
+  const cwd = await mkdtemp(join(tmpdir(), 'airoom-neon-quota-'))
+  t.after(() => rm(cwd, { force: true, recursive: true }))
+  const script = join(cwd, 'agy-reports.mjs')
+  // Each report is read twice (before and after the reply); the two reports are counted in separate files
+  // because the seat asks for them at the same time.
+  await writeFile(script, `import { readFileSync, writeFileSync } from 'node:fs'
+const command = process.argv[process.argv.indexOf('-p') + 1]
+const file = ${JSON.stringify(join(cwd, 'reads'))} + command.replace('/', '-')
+let n = 0
+try { n = Number(readFileSync(file, 'utf8')) } catch {}
+writeFileSync(file, String(n + 1))
+if (command === '/usage') console.log(JSON.stringify(${JSON.stringify([report(0.9538, 0.9977), report(0.9533, 0.9953)])}[Math.min(n, 1)]))
+else console.log(JSON.stringify({ command: { data: { remaining_credits: n ? 11.5 : 12 } } }))
+`)
+  const launcher = join(cwd, 'agy')
+  await writeFile(launcher, '#!/bin/sh\nexec ' + JSON.stringify(process.execPath) + ' ' + JSON.stringify(script) + ' "$@"\n', { mode: 0o755 })
+  const double = fakeAgy({ result: { usage: { input_tokens: 100, output_tokens: 20, thinking_tokens: 5, cache_read_tokens: 0 } } })
+  const seat = createNeonSeat({ binary: launcher, spawnFn: double.spawnFn, cwd, startTimeoutMs: 500, offline: () => false, settleMs: 0 })
+  const probe = await seat.probe({ selection, allowCredits: true })
+  assert.equal(probe.state, 'ready', probe.reason)
+  const result = await (await probe.authorize({ taskId: 'T', opId: 'T/neon', selection })).execute({ text: '测试', handoffs: [] })
+  await probe.dispose()
+  assert.equal(result.route.quotaUsedFiveHour, 0.24)
+  assert.equal(result.route.quotaUsedWeekly, 0.05)
+  assert.equal(result.route.quotaUsedText, '这一条用了 5 小时窗口 0.24%、每周 0.05%')
+  assert.equal(result.route.creditsUsed, 0.5)
+  assert.deepEqual([result.route.quotaLeftFiveHour, result.route.quotaLeftWeekly], [99.53, 95.33])
+  // No per-call figures from this agy: the result's own are kept.
+  assert.deepEqual([result.route.tokensInput, result.route.tokensOutput, result.route.contextUsed, result.route.modelCalls], [100, 20, 120, undefined])
+})
+
+test('a reply\'s tokens are this turn\'s model calls added up, not the conversation total in the result', async t => {
+  // A continued conversation: agy's result counts every turn so far; each answer step carries its own call.
+  const { result } = await turn(t, {
+    steps: [{ step_index: 3, state: 'DONE', step_type: 'agent_response', text_delta: '', usage: { input_tokens: 15517, output_tokens: 1128, thinking_tokens: 937, cache_read_tokens: 0 } },
+      { step_index: 4, state: 'DONE', step_type: 'system_message' },
+      { step_index: 5, state: 'DONE', step_type: 'agent_response', text_delta: '', usage: { input_tokens: 3280, output_tokens: 1694, thinking_tokens: 1680, cache_read_tokens: 13468 } }],
+    result: { num_turns: 2, usage: { input_tokens: 36269, output_tokens: 3702, thinking_tokens: 3267, cache_read_tokens: 38975 } } })
+  assert.deepEqual([result.route.tokensInput, result.route.tokensOutput, result.route.tokensThinking, result.route.tokensCacheRead, result.route.modelCalls],
+    [18797, 2822, 2617, 13468, 2])
+  // How full the conversation is: what the last call read (fresh and cached) plus what it wrote.
+  assert.equal(result.route.contextUsed, 3280 + 13468 + 1694)
+  assert.equal(result.route.tokensText, '输入 18797 · 输出 2822 · 思考 2617 · 缓存 13468')
+})
+
+test('words Yan adds that no model call picked up are handed over when the reply is about to end, and the reply goes on', async t => {
+  let env, steer, permit
+  const double = fakeAgy({ hang: true })
+  const { seat, cwd } = await seatWith(t, double)
+  const report = await seat.probe({ selection })
+  env = double.log.spawns.at(-1).options.env
+  assert.match(await readFile(join(cwd, 'home', '.gemini', 'config', 'hooks.json'), 'utf8'), /"Stop"[\s\S]*hook\.mjs' stop/)
+  permit = await report.authorize({ taskId: 'T', opId: 'T/neon', selection })
+  const texts = []
+  const running = permit.execute({ text: '测试', handoffs: [], onSteerReady: fn => { steer = fn }, onText: text => texts.push(text) })
+  // Nothing added: the reply may end.
+  assert.deepEqual(await hook(env, 'stop', { terminationReason: 'NO_TOOL_CALL' }), {})
+  assert.equal(await steer('再加一句结论'), true)
+  // Stopping for another reason is left alone; the words stay for the normal end of the reply.
+  assert.deepEqual(await hook(env, 'stop', { terminationReason: 'ERROR' }), {})
+  const answer = await hook(env, 'stop', { terminationReason: 'NO_TOOL_CALL', executionNum: 0 })
+  assert.equal(answer.decision, 'continue')
+  assert.match(answer.reason, /途中补充[\s\S]*再加一句结论/)
+  // Handed over once: the next stop is allowed.
+  assert.deepEqual(await hook(env, 'stop', { terminationReason: 'NO_TOOL_CALL', continuationActive: true }), {})
+  // agy then goes on in the same turn: a second answer step, and one result with the last answer only.
+  const child = double.log.children.at(-1)
+  const step = body => child.stdout.write(JSON.stringify({ event: 'step_update', step_update: { conversation_id: 'conversation-1', ...body } }) + '\n')
+  step({ step_index: 0, state: 'DONE', step_type: 'user_input' })
+  step({ step_index: 1, state: 'ACTIVE', step_type: 'agent_response', text_delta: '第一段。' })
+  step({ step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: '' })
+  step({ step_index: 2, state: 'DONE', step_type: 'system_message' })
+  step({ step_index: 3, state: 'ACTIVE', step_type: 'agent_response', text_delta: '结论：可以。' })
+  child.stdout.write(JSON.stringify({ event: 'result', result: { conversation_id: 'conversation-1', status: 'SUCCESS', response: '结论：可以。', num_turns: 1 } }) + '\n')
+  const result = await running
+  await report.dispose()
+  assert.equal(result.text, '第一段。\n\n结论：可以。')
+  assert.equal(texts.at(-1), '第一段。\n\n结论：可以。')
+  assert.ok(result.activity.includes('Yan 中途补充（在回复结束前送到）：再加一句结论'))
+  assert.equal(result.steerMissed, undefined)
+})
+
+test('agy\'s own web tools are let through only for a seat whose web switch is on', async t => {
+  const calls = [{ name: 'search_web', args: { query: 'node lts' } }, { name: 'read_url_content', args: { Url: 'https://nodejs.org/' } }, { name: 'open_browser_url', args: { Url: 'https://nodejs.org/' } }]
+  const decisions = async access => {
+    const double = fakeAgy({ hang: true })
+    const { seat } = await seatWith(t, double)
+    const report = await seat.probe({ selection, access })
+    const env = double.log.spawns.at(-1).options.env
+    const controller = new AbortController()
+    const running = (await report.authorize({ taskId: 'T', opId: 'T/neon', selection })).execute({ text: '测试', handoffs: [], signal: controller.signal })
+    const out = []
+    for (const call of calls) out.push((await hook(env, 'tool', { toolCall: call })).decision)
+    controller.abort()
+    await running
+    await report.dispose()
+    return { out, args: double.log.spawns.at(-1).args, facts: report.facts }
+  }
+  const off = await decisions({ level: 'text' })
+  assert.deepEqual(off.out, ['deny', 'deny', 'deny'])
+  assert.deepEqual(JSON.parse(off.args.at(-1)).permissions.allow, ['mcp(codex-pacer_pacer_progress/report_progress)'])
+  const on = await decisions({ level: 'text', web: true })
+  assert.deepEqual(on.out, ['allow', 'allow', 'deny'])
+  assert.equal(on.facts.web, true)
+  assert.deepEqual(JSON.parse(on.args.at(-1)).permissions.allow, ['mcp(codex-pacer_pacer_progress/report_progress)', 'read_url(*)'])
+  // A search that ran is part of the record with the web switch on, and voids the reply with it off.
+  const steps = [{ step_index: 1, state: 'DONE', step_type: 'tool', tool_name: 'search_web', tool_info: JSON.stringify({ parameters: { query: 'node lts' } }) }]
+  const ran = async access => {
+    const double = fakeAgy({ steps })
+    const { seat } = await seatWith(t, double)
+    const report = await seat.probe({ selection, access })
+    const result = await (await report.authorize({ taskId: 'T', opId: 'T/neon', selection })).execute({ text: '测试', handoffs: [] })
+    await report.dispose()
+    return result
+  }
+  const withWeb = await ran({ level: 'text', web: true })
+  assert.equal(withWeb.text, '收到')
+  assert.deepEqual(withWeb.activity, ['搜索网页：node lts'])
+  assert.match((await ran({ level: 'text' })).stopped, /不允许的工具调用（search_web/)
 })
 
 test('the offline switch keeps the seat closed', async t => {

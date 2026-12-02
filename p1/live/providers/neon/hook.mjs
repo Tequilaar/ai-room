@@ -3,7 +3,8 @@
 // If the seat cannot be reached, a tool step is denied and nothing is injected.
 import { createConnection } from 'node:net'
 
-const kind = process.argv[2] === 'invocation' ? 'invocation' : 'tool'
+const kind = ['invocation', 'stop'].includes(process.argv[2]) ? process.argv[2] : 'tool'
+// Unreachable seat: a tool step is denied, nothing is injected, and the agent is left to stop.
 const fallback = kind === 'tool' ? { decision: 'deny', reason: 'AI Room 没有在等这一步，已拒绝。' } : {}
 let finished = false
 const done = answer => {

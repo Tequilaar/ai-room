@@ -28,14 +28,17 @@ export function cleanEnvironment(home = userInfo().homedir, hookSocket) {
   return { HOME: home, USER: account.username, LOGNAME: account.username, PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8',
     ...(hookSocket ? { AIROOM_NEON_HOOK: hookSocket } : {}) }
 }
-// Before every tool step agy asks the seat (PreToolUse), and before every model call it asks for words to add
-// (PreInvocation). The hook script forwards both over a local socket; when the seat is not listening, tool steps
-// are denied. Waiting for Yan's approval is allowed up to eleven minutes.
+// Before every tool step agy asks the seat (PreToolUse), before every model call it asks for words to add
+// (PreInvocation), and when the reply is about to end it asks whether to go on (Stop: words Yan added that no
+// model call picked up are handed over then, and the reply continues in the same turn). The hook script forwards
+// all three over a local socket; when the seat is not listening, tool steps are denied. Waiting for Yan's
+// approval is allowed up to eleven minutes.
 const hookScript = fileURLToPath(new URL('./hook.mjs', import.meta.url))
 const quote = value => "'" + String(value).replace(/'/g, "'\\''") + "'"
 export const hookConfig = (node = process.execPath) => JSON.stringify({ 'airoom-seat': {
   PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: quote(node) + ' ' + quote(hookScript) + ' tool', timeout: 660 }] }],
   PreInvocation: [{ type: 'command', command: quote(node) + ' ' + quote(hookScript) + ' invocation', timeout: 15 }],
+  Stop: [{ type: 'command', command: quote(node) + ' ' + quote(hookScript) + ' stop', timeout: 15 }],
 } }, null, 1) + '\n'
 // The one global plugin let into the private home: Pacer, so Pacer Plus can follow this seat's runs.
 export const allowedPlugins = Object.freeze(['codex-pacer'])
@@ -76,11 +79,29 @@ export function quotaFrom(usageReport, creditsReport, model) {
     if (/five hour/i.test(window)) remaining.fiveHour = percent
     else if (/weekly/i.test(window)) remaining.weekly = percent
   }
+  // The same report also carries each window as a fraction (0.9538…), which is what a single reply's share is read from.
+  const exact = {}
+  for (const entry of Array.isArray(usageReport?.command?.data?.groups) ? usageReport.command.data.groups : []) {
+    if (!group.test(String(entry?.name ?? ''))) continue
+    for (const bucket of Array.isArray(entry.buckets) ? entry.buckets : []) {
+      const fraction = bucket?.remaining_fraction
+      if (typeof fraction !== 'number' || !(fraction >= 0 && fraction <= 1)) continue
+      if (bucket.window === '5h') exact.fiveHour = fraction * 100
+      else if (bucket.window === 'weekly') exact.weekly = fraction * 100
+    }
+  }
   const credits = creditsReport?.command?.data?.remaining_credits
   const parts = [Number.isFinite(remaining.fiveHour) && '5 小时窗口剩余 ' + remaining.fiveHour + '%', Number.isFinite(remaining.weekly) && '每周剩余 ' + remaining.weekly + '%',
     Number.isFinite(credits) && 'AI Credits ' + credits].filter(Boolean)
   return { quota: parts.length ? parts.join('，') : null, fiveHour: remaining.fiveHour ?? null, weekly: remaining.weekly ?? null,
-    credits: Number.isFinite(credits) ? credits : null }
+    credits: Number.isFinite(credits) ? credits : null,
+    fiveHourExact: exact.fiveHour ?? remaining.fiveHour ?? null, weeklyExact: exact.weekly ?? remaining.weekly ?? null }
+}
+// What one reply took from a window, in percentage points to two decimals. A window that refilled in between
+// (the second reading is higher) gives no figure.
+export function spentBetween(before, after) {
+  if (!Number.isFinite(before) || !Number.isFinite(after) || after > before) return null
+  return Math.round((before - after) * 100) / 100
 }
 // With file access the room's folder is added to agy's workspace; edits are accepted only at the write level.
 export const launchArguments = ({ selection, useCredits = false, conversationId, access = { level: 'text' } }) => ['--input-format', 'stream-json', '--output-format', 'stream-json',
@@ -90,7 +111,8 @@ export const launchArguments = ({ selection, useCredits = false, conversationId,
     ...(['write', 'ask'].includes(access.level) ? ['--mode', 'accept-edits'] : [])] : []),
   '--settings', JSON.stringify({ useG1Credits: useCredits === true,
     // At the ask level agy's own check would refuse every command; the PreToolUse hook (Yan's approval) is the gate.
-    permissions: { allow: access.level === 'ask' && access.workspace ? [...pacerAllow, 'command(*)'] : pacerAllow } })]
+    // With the web switch on, agy's own search and page-reading tools are allowed; the hook still decides each call.
+    permissions: { allow: [...pacerAllow, ...(access.level === 'ask' && access.workspace ? ['command(*)'] : []), ...(access.web ? ['read_url(*)'] : [])] } })]
 // Headless agy denies, before running it, any tool that needs a permission not allowed here; the private
 // home has no allow-rules of its own. Only Pacer's progress report is allowed.
 const pacerAllow = Object.freeze(['mcp(codex-pacer_pacer_progress/report_progress)'])
@@ -106,6 +128,8 @@ const readTools = ['read_file', 'view_file', 'view_file_outline', 'list_dir', 'l
 const writeTools = ['write_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'edit_file', 'create_file']
 // The tools agy opens a picture or a PDF with; the model then sees the file itself, not a description of it.
 const viewTools = ['view_file', 'read_file']
+// agy's own web tools, let through only for a seat whose web switch is on. Its browser tools are never allowed.
+export const webTools = ['search_web', 'read_url_content']
 const toolsFor = level => level === 'read' ? readTools : level === 'write' ? [...readTools, ...writeTools]
   : level === 'ask' ? [...readTools, ...writeTools, 'run_command'] : []
 const verbFor = name => writeTools.includes(name) ? '写入' : name === 'read_file' || name === 'view_file' || name === 'view_file_outline' ? '读取' : '查看'
@@ -175,7 +199,7 @@ function open(child) {
 }
 
 export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd = seatDirectory, startTimeoutMs = 30000,
-  turnTimeoutMs = 10 * 60 * 1000, offline = () => process.env.AIROOM_OFFLINE === '1', privateHome = true } = {}) {
+  turnTimeoutMs = 10 * 60 * 1000, offline = () => process.env.AIROOM_OFFLINE === '1', privateHome = true, settleMs = 2500 } = {}) {
 
   const report = (home, command, signal) => new Promise(resolve => execFile(binary, ['-p', command, '--output-format', 'json'],
     { cwd, env: cleanEnvironment(home), timeout: 30000, maxBuffer: 256 * 1024, signal }, (error, out) => {
@@ -190,7 +214,7 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
   async function openGate() {
     const folder = await mkdtemp(join(tmpdir(), 'airoom-neon-'))
     const path = join(folder, 'hook.sock')
-    const gate = { tool: async () => ({ decision: 'deny', reason: '现在没有正在进行的一轮。' }), invocation: async () => ({}) }
+    const gate = { tool: async () => ({ decision: 'deny', reason: '现在没有正在进行的一轮。' }), invocation: async () => ({}), stop: async () => ({}) }
     const server = createServer(socket => {
       let buffer = ''
       socket.setEncoding('utf8')
@@ -201,9 +225,9 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
         if (end < 0) return
         let message = null
         try { message = JSON.parse(buffer.slice(0, end)) } catch {}
-        const invocation = message?.kind === 'invocation'
-        Promise.resolve().then(() => (invocation ? gate.invocation : gate.tool)(message?.payload ?? {})).catch(() => null)
-          .then(answer => socket.end(JSON.stringify(answer ?? (invocation ? {} : { decision: 'deny' })) + '\n'))
+        const kind = ['invocation', 'stop'].includes(message?.kind) ? message.kind : 'tool'
+        Promise.resolve().then(() => gate[kind](message?.payload ?? {})).catch(() => null)
+          .then(answer => socket.end(JSON.stringify(answer ?? (kind === 'tool' ? { decision: 'deny' } : {})) + '\n'))
       })
     })
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(path, resolve) })
@@ -224,8 +248,9 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
     const report = await inspect({ selection })
     if (report.state !== 'ready') return report
     const credits = allowCredits === true
-    const files = access.level !== 'text' && access.workspace
-      ? { level: access.level, workspace: access.workspace, folders: access.folders?.length ? [...access.folders] : [access.workspace] } : { level: 'text' }
+    const files = { ...(access.level !== 'text' && access.workspace
+      ? { level: access.level, workspace: access.workspace, folders: access.folders?.length ? [...access.folders] : [access.workspace] } : { level: 'text' }),
+      ...(access.web === true ? { web: true } : {}) }
     let link, home, hooks = null, reading = { quota: null }
     const stopAll = () => { link?.close(); hooks?.close() }
     // Starts agy and waits for its start-up report. Nothing has been written to it at this point.
@@ -271,7 +296,7 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
       const facts = { loginChecked: true, model: typeof init.init?.model === 'string' ? init.init.model : null,
         permissionMode: typeof init.init?.permission_mode === 'string' ? init.init.permission_mode : null, useCredits: credits, resumed,
         quota: reading.quota,
-        access: files.level }
+        access: files.level, web: files.web === true }
       if (facts.model !== selection.model) {
         stopAll()
         return blocked('neon_selection_mismatch', '官方 agy 启动的型号是 ' + String(facts.model) + '，与手选不符，未发送。', facts)
@@ -341,6 +366,12 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
       paths.every(path => isAbsolute(path) && viewing.includes(normalize(path)))
     return new Promise(resolve => {
       let settled = false, liveStep = null, liveText = '', timer
+      // The text of each answer step so far. A reply that went on after a Stop hand-over has more than one.
+      const said = []
+      let continued = false
+      // What each model call of this turn used, as agy reports it when the call's answer step is done. The usage
+      // in the final result counts the whole conversation, so a continued conversation would be counted again.
+      const calls = []
       const activity = []
       const tools = toolsFor(files.level)
       const refused = new Map()
@@ -364,6 +395,7 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
           return args.ToolName === 'report_progress' && /pacer/i.test(String(args.ServerName ?? '')) ? { decision: 'allow' } : deny(name, '只放行 Pacer 的进度上报')
         }
         if (viewsAttachment(name, toolPaths({ parameters: args }))) return { decision: 'allow' }
+        if (webTools.includes(name)) return files.web ? { decision: 'allow', permissionOverrides: ['read_url(*)'] } : deny(name, '这一席没有开联网')
         if (files.level === 'text') return deny(name, '这一席只回文字')
         const paths = toolPaths({ parameters: args }) ?? []
         const inside = Boolean(files.workspace) && paths.every(path => withinRoom(path)) &&
@@ -391,7 +423,16 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
         for (const text of texts) activity.push(('Yan 中途补充：' + text).slice(0, 300))
         return { injectSteps: [{ systemMessage: { systemMessage: '（Yan 在你回复途中补充，请据此继续或调整你的回答）\n' + texts.join('\n') } }] }
       }
-      if (gate) { gate.tool = decide; gate.invocation = invocation }
+      // The reply is about to end. Words Yan added that no model call picked up (a reply that is one piece of text
+      // has only one call) are handed over now, and agy goes on in the same turn instead of stopping.
+      const stopping = async payload => {
+        if (settled || !steers.length || payload?.terminationReason !== 'NO_TOOL_CALL') return {}
+        const texts = steers.splice(0)
+        for (const text of texts) activity.push(('Yan 中途补充（在回复结束前送到）：' + text).slice(0, 300))
+        continued = true
+        return { decision: 'continue', reason: '（Yan 在你回复途中补充，请接着上面的回答，按这条补充继续或调整）\n' + texts.join('\n') }
+      }
+      if (gate) { gate.tool = decide; gate.invocation = invocation; gate.stop = stopping }
       onSteerReady?.(async text => {
         if (settled || typeof text !== 'string' || !text.trim()) return false
         steers.push(text)
@@ -403,29 +444,54 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
         clearTimeout(timer)
         unlisten()
         signal?.removeEventListener('abort', cancel)
-        if (gate) { gate.tool = async () => ({ decision: 'deny', reason: '这一轮已经结束。' }); gate.invocation = async () => ({}) }
+        if (gate) { gate.tool = async () => ({ decision: 'deny', reason: '这一轮已经结束。' }); gate.invocation = async () => ({}); gate.stop = async () => ({}) }
         // What this reply cost: agy's token counts, and the plan windows read again after the reply (no model call).
         const count = value => Number.isFinite(value) && value >= 0 ? value : null
-        if (!reason && usage && typeof usage === 'object') {
+        if (!reason && calls.length) {
+          // This turn only: every model call in it added up; the context is what the last call read and wrote.
+          const sum = key => calls.reduce((total, call) => total + (count(call[key]) ?? 0), 0)
+          const last = calls.at(-1)
+          route.tokensInput = sum('input_tokens')
+          route.tokensOutput = sum('output_tokens')
+          route.tokensThinking = sum('thinking_tokens')
+          route.tokensCacheRead = sum('cache_read_tokens')
+          route.modelCalls = calls.length
+          route.contextUsed = (count(last.input_tokens) ?? 0) + (count(last.cache_read_tokens) ?? 0) + (count(last.output_tokens) ?? 0)
+          route.tokensText = ('输入 ' + route.tokensInput + ' · 输出 ' + route.tokensOutput + ' · 思考 ' + route.tokensThinking + ' · 缓存 ' + route.tokensCacheRead).slice(0, 80)
+        } else if (!reason && usage && typeof usage === 'object') {
+          // An agy that does not report per call: the result's own figures (the whole conversation so far).
           route.tokensInput = count(usage.input_tokens)
           route.tokensOutput = count(usage.output_tokens)
           route.tokensThinking = count(usage.thinking_tokens)
           route.tokensCacheRead = count(usage.cache_read_tokens)
-          // The conversation's size as agy counted it for this reply (its context window is not reported).
           if (count(usage.input_tokens) !== null) route.contextUsed = usage.input_tokens + (count(usage.cache_read_tokens) ?? 0) + (count(usage.output_tokens) ?? 0)
           route.tokensText = ('输入 ' + (usage.input_tokens ?? '?') + ' · 输出 ' + (usage.output_tokens ?? '?') + ' · 思考 ' + (usage.thinking_tokens ?? 0) +
             ' · 缓存 ' + (usage.cache_read_tokens ?? 0)).slice(0, 80)
         }
         if (!reason && home && reading) {
           try {
-            const after = await readQuota(home, model)
-            const spent = ['fiveHour', 'weekly'].map(key => Number.isFinite(reading[key]) && Number.isFinite(after[key]) ? reading[key] - after[key] : null)
+            let after = await readQuota(home, model)
+            // agy reports each window as a fraction, so one reply's share is read to a hundredth of a percent.
+            const between = () => [spentBetween(reading.fiveHourExact, after.fiveHourExact), spentBetween(reading.weeklyExact, after.weeklyExact)]
+            let spent = between()
+            // The account's figures can trail the reply by a moment: when nothing seems to have been used, look once more.
+            if (!spent.some(value => value > 0) && settleMs > 0) {
+              await new Promise(done => setTimeout(done, settleMs))
+              after = await readQuota(home, model)
+              spent = between()
+            }
+            if (process.env.AIROOM_NEON_TRACE) { try { appendFileSync(process.env.AIROOM_NEON_TRACE, JSON.stringify({ event: 'airoom/quota', before: reading, after }) + '\n') } catch {} }
+            // What is left after this reply, as exact as agy gives it.
+            if (Number.isFinite(after.fiveHourExact)) route.quotaLeftFiveHour = Math.round(after.fiveHourExact * 100) / 100
+            if (Number.isFinite(after.weeklyExact)) route.quotaLeftWeekly = Math.round(after.weeklyExact * 100) / 100
             if (after.quota) route.quota = after.quota
             if (spent.some(value => value !== null)) {
               route.quotaUsedFiveHour = spent[0]
               route.quotaUsedWeekly = spent[1]
               route.quotaUsedText = ('这一条用了 5 小时窗口 ' + (spent[0] ?? '?') + '%、每周 ' + (spent[1] ?? '?') + '%').slice(0, 80)
             }
+            // AI Credits taken by this reply: the balance before and after (0 unless credits are allowed and were needed).
+            if (Number.isFinite(reading.credits) && Number.isFinite(after.credits)) route.creditsUsed = Math.max(0, Math.round((reading.credits - after.credits) * 100) / 100)
           } catch {}
         }
         const missed = steers.splice(0)
@@ -459,6 +525,7 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
         if (!body) return finish('官方 agy 输出了未知事件（' + String(frame.event) + '）')
         if (body.conversation_id !== conversationId) return finish('回执属于另一个会话')
         if (frame.event === 'step_update') {
+          if (body.state === 'DONE' && body.usage && typeof body.usage === 'object' && Number.isFinite(body.usage.input_tokens)) calls.push(body.usage)
           if (body.state === 'ERROR' && body.step_type !== 'tool') return finish('官方 agy 报告本轮出错')
           if (body.step_type === 'tool' && pacerReport(body)) {
             if (body.state === 'DONE') activity.push('报告进度（Pacer）')
@@ -469,6 +536,13 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
             const names = toolPaths(body.tool_info).map(path => basename(path).replace(/^\d+-/, '')).join('、')
             if (body.state === 'DONE') activity.push(('查看附件 ' + names).slice(0, 300))
             if (body.state === 'ERROR') activity.push(('失败：查看附件 ' + names).slice(0, 300))
+            return
+          }
+          if (body.step_type === 'tool' && files.web && webTools.includes(body.tool_name) && !refused.get(body.tool_name)) {
+            const parameters = toolInfo(body.tool_info)?.parameters ?? {}
+            const what = body.tool_name === 'search_web' ? '搜索网页：' + String(parameters.query ?? parameters.Query ?? '') : '读取网页：' + String(parameters.Url ?? parameters.url ?? '')
+            if (body.state === 'DONE') activity.push(what.slice(0, 300))
+            if (body.state === 'ERROR') activity.push(('失败：' + what).slice(0, 300))
             return
           }
           if (body.step_type === 'tool' && tools.includes(body.tool_name) && !refused.get(body.tool_name)) {
@@ -494,9 +568,9 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
           }
           if (!plainSteps.includes(body.step_type)) return finish('回复过程中出现了未识别的步骤（' + String(body.step_type) + '），可能是工具调用')
           if (body.step_type === 'agent_response' && typeof body.text_delta === 'string') {
-            if (body.step_index !== liveStep) { liveStep = body.step_index; liveText = '' }
+            if (body.step_index !== liveStep) { if (liveText.trim()) said.push(liveText.trim()); liveStep = body.step_index; liveText = '' }
             liveText += body.text_delta
-            onText?.(liveText)
+            onText?.([...said, liveText].join('\n\n'))
           }
           return
         }
@@ -508,7 +582,10 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
         // num_turns counts the whole conversation, so it grows when a conversation is continued. A second
         // model call inside one turn only happens around a tool step, which is decided above.
         if (typeof body.response !== 'string' || !body.response.trim()) return finish('本轮结束但没有正文')
-        finish(null, body.response.trim(), body.usage)
+        // A reply that went on after Yan's added words: what was said before them belongs to the reply too.
+        const last = body.response.trim()
+        const earlier = continued ? said.filter(text => text && !last.includes(text)) : []
+        finish(null, [...earlier, last].join('\n\n'), body.usage)
       })
       if (signal?.aborted) return cancel()
       signal?.addEventListener('abort', cancel, { once: true })

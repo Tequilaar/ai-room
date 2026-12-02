@@ -35,9 +35,11 @@ export function configuredMcpServers(file = join(userInfo().homedir, '.codex', '
   try { text = readFileSync(file, 'utf8') } catch { return [] }
   return [...new Set([...text.matchAll(/^\[mcp_servers\.([A-Za-z0-9_-]+)\]\s*$/gm)].map(match => match[1]))]
 }
-export const argumentsFor = (level = 'text', servers = configuredMcpServers()) => Object.freeze([
+// Web search is Codex's own tool and asks no approval, so it is switched off in the configuration itself unless
+// the seat's web switch is on; commands stay offline either way (the sandbox has no network access).
+export const argumentsFor = (level = 'text', servers = configuredMcpServers(), web = false) => Object.freeze([
   '-c', 'forced_login_method="chatgpt"', '-c', 'model_provider="openai"', '-c', 'notify=[]',
-  '-c', 'check_for_update_on_startup=false',
+  '-c', 'check_for_update_on_startup=false', '-c', 'web_search="' + (web ? 'live' : 'disabled') + '"',
   ...servers.filter(name => !allowedMcp.includes(name)).flatMap(name => ['-c', 'mcp_servers.' + name + '.enabled=false']),
   ...[...(level === 'text' ? ['shell_tool', 'unified_exec'] : []), ...alwaysOff].flatMap(name => ['--disable', name]),
   'app-server', '--listen', 'stdio://'])
@@ -59,7 +61,9 @@ export const validSelection = selection => explicit(selection?.model) && explici
 const subscriptionPlans = ['go', 'plus', 'pro', 'prolite', 'promax']
 const toolItems = ['commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'collabAgentToolCall', 'subAgentActivity',
   'webSearch', 'imageView', 'imageGeneration', 'functionCallOutput']
-const allowedItems = level => ({ read: ['commandExecution', 'fileChange'], write: ['commandExecution', 'fileChange'], ask: ['commandExecution', 'fileChange'] })[level] ?? []
+const allowedItems = (level, web = false) => [...(({ read: ['commandExecution', 'fileChange'], write: ['commandExecution', 'fileChange'], ask: ['commandExecution', 'fileChange'] })[level] ?? []),
+  ...(web ? ['webSearch'] : [])]
+const webNote = '这一席开了联网：需要查最新资料时可以用你自带的网页搜索，并在回复里注明来源；命令仍然不能联网。'
 // At the ask level Codex asks before commands and file changes (approval policy "untrusted"); Yan answers in the room.
 // A text-only seat also runs with "untrusted", so any command or file change must be asked for first; the
 // seat declines every such request itself, nothing runs, and Codex goes on answering in text.
@@ -205,14 +209,15 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
     const report = await inspect({ selection })
     if (report.state !== 'ready') return report
     const credits = allowCredits === true
-    const files = access.level !== 'text' && access.workspace
-      ? { level: access.level, workspace: access.workspace, folders: access.folders?.length ? [...access.folders] : [access.workspace] } : { level: 'text' }
+    const files = { ...(access.level !== 'text' && access.workspace
+      ? { level: access.level, workspace: access.workspace, folders: access.folders?.length ? [...access.folders] : [access.workspace] } : { level: 'text' }),
+      ...(access.web === true ? { web: true } : {}) }
     let link
     const stop = (code, reason, facts) => { link?.close(); return blocked(code, reason, facts) }
     try {
       await mkdir(cwd, { recursive: true, mode: 0o700 })
       if (signal?.aborted) return blocked('probe_cancelled', '已中止本机 Codex 检查。')
-      const child = spawnFn(binary, argumentsFor(files.level), { cwd, shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnvironment() })
+      const child = spawnFn(binary, argumentsFor(files.level, configuredMcpServers(), files.web === true), { cwd, shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnvironment() })
       link = connect(child, rpcTimeoutMs)
       signal?.addEventListener('abort', () => link.close(), { once: true })
       await link.call('initialize', { clientInfo: { name: 'ai_room', title: 'AI Room', version: '1' }, capabilities: { experimentalApi: false } })
@@ -226,9 +231,15 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
       const live = (Array.isArray(servers?.data) ? servers.data : []).filter(server => Object.keys(server?.tools ?? {}).length).map(server => String(server.name))
       const stray = live.filter(name => !allowedMcp.includes(name))
       if (stray.length) return stop('codex_mcp_not_off', 'Codex 会话里还有没关掉的 MCP 服务器（' + stray.join('、') + '），未发送。', { mcp: live })
+      // Web search asks no approval, so the CLI itself must report it in the state this seat wants: off, or live
+      // for a seat whose web switch is on.
+      const webSearch = (await link.call('config/read', { includeLayers: false }))?.config?.web_search ?? null
+      if (webSearch !== (files.web ? 'live' : 'disabled')) {
+        return stop('codex_web_not_set', 'Codex 的网页搜索设置是 ' + String(webSearch) + '，应为 ' + (files.web ? 'live' : 'disabled') + '，未发送。', { webSearch })
+      }
       const before = limitsOf(await link.call('account/rateLimits/read', {}))
       const { creditsBalance, ...readings } = before
-      const facts = { loginChecked: true, login: 'chatgpt', plan, ...readings, useCredits: credits, quota: quotaOf(before), mcp: live }
+      const facts = { loginChecked: true, login: 'chatgpt', plan, ...readings, useCredits: credits, quota: quotaOf(before), mcp: live, webSearch }
       if (before.limitReached !== false && !credits) {
         return stop('codex_limit_reached', '订阅额度窗口已接近用尽或无法读取，继续发送可能动用 credits，未发送。', facts)
       }
@@ -264,7 +275,8 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
       : '房间的工作文件夹是 ' + files.workspace + '（不是当前目录）：读写文件和运行命令都用这个绝对路径，不要在当前目录里建文件。'
     const session = { model: selection.model, cwd: project, approvalPolicy: policyFor(files.level),
       sandbox: writable(files.level) ? 'workspace-write' : 'read-only',
-      developerInstructions: seatNotes[files.level] + where, config: { model_reasoning_effort: selection.effort } }
+      developerInstructions: seatNotes[files.level] + where + (files.web ? webNote : ''),
+      config: { model_reasoning_effort: selection.effort, web_search: files.web ? 'live' : 'disabled' } }
     let start = null, resumed = false
     if (typeof resumeSessionId === 'string' && resumeSessionId) {
       // Continue the seat's previous thread when the CLI still has it and echoes the same choice; otherwise start anew.
@@ -358,7 +370,7 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
         }
         return null
       }
-      const allowed = allowedItems(files.level)
+      const allowed = allowedItems(files.level, files.web === true)
       const early = []
       const finish = async reason => {
         if (settled) return
@@ -425,7 +437,9 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
             return
           }
           if (!allowed.includes(item.type)) return finish('回复过程中出现了这一席不允许的工具调用（' + item.type + '）')
-          if (item.type === 'fileChange') {
+          if (item.type === 'webSearch') {
+            if (method === 'item/completed') activity.push(('搜索网页：' + String(item.query ?? item.action?.query ?? item.action?.url ?? '')).slice(0, 300))
+          } else if (item.type === 'fileChange') {
             const changes = Array.isArray(item.changes) ? item.changes : []
             if (changes.some(change => !insideRoom(change?.path))) return finish('Codex 试图改动工作文件夹以外的文件')
             if (files.level === 'read' && method === 'item/completed' && item.status === 'completed') return finish('只读的席位改动了文件')

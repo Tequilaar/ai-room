@@ -38,6 +38,7 @@ function fakeServer(changes = {}) {
           case 'account/read': reply({ requiresOpenaiAuth: true, account: changes.account ?? { type: 'chatgpt', planType: 'plus', email: 'not-kept@example.invalid' } }); break
           case 'mcpServerStatus/list':
             reply({ data: (changes.mcp ?? [{ name: 'pacer_progress', tools: { report_progress: {} } }, { name: 'wallet', tools: {} }]), nextCursor: null }); break
+          case 'config/read': reply({ config: { web_search: changes.webSearch ?? /web_search="(\w+)"/.exec(args.join(' '))?.[1] ?? null } }); break
           case 'turn/steer':
             log.steer = message.params
             reply({ turnId: 'turn-1' }); break
@@ -118,9 +119,9 @@ test('inspect starts nothing; probe reads account, usage window and catalogue wi
   assert.equal(server.log.spawns.length, 0)
   const report = await seat.probe({ selection })
   assert.deepEqual(report.facts, { loginChecked: true, login: 'chatgpt', plan: 'plus', primaryUsedPercent: 40,
-    secondaryUsedPercent: null, limitReached: false, hasCredits: true, useCredits: false, quota: '额度窗口已用 40%', mcp: ['pacer_progress'] })
+    secondaryUsedPercent: null, limitReached: false, hasCredits: true, useCredits: false, quota: '额度窗口已用 40%', mcp: ['pacer_progress'], webSearch: 'disabled' })
   assert.equal(JSON.stringify(report.facts).includes('example.invalid'), false)
-  assert.deepEqual(server.log.methods, ['initialize', 'initialized', 'account/read', 'mcpServerStatus/list', 'account/rateLimits/read', 'model/list'])
+  assert.deepEqual(server.log.methods, ['initialize', 'initialized', 'account/read', 'mcpServerStatus/list', 'config/read', 'account/rateLimits/read', 'model/list'])
   assert.equal(server.log.spawns[0].options.env.OPENAI_API_KEY, undefined)
   await report.dispose()
   assert.equal(server.log.killed, 1)

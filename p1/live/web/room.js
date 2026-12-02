@@ -1,5 +1,6 @@
 import { renderMarkdown } from './markdown.js'
 import { initDesk } from './desk.js'
+import { initBoard } from './board.js'
 
 const seats = ['neon', 'claude', 'codex']
 const defaultNames = { yan: 'Yan', neon: '基米氖', claude: 'Claude', codex: 'Codex', system: '系统' }
@@ -31,12 +32,13 @@ const kinds = {
   roles: '分工设置', router: '分派设置', scene: '切换情景', routed: '自动分派', memory: '房间记忆', exported: '导出纪要', undone: '撤销改动',
   approval: '请求批准', approval_result: '批准结果', steered: '中途补充', handover: '额度转交', substituted: '换人接替', fallback: '转交设置', chair: '评审主席',
   folders: '文件夹', reverted: '撤销单个文件', revised: '改写', context: '上下文设置', summary: '房间摘要', schedules: '定时任务', scheduled: '定时发出',
-  isolation: '改动隔离', worktree: 'worktree', preview: '预览设置', plan_dropped: '计划搁置'
+  isolation: '改动隔离', worktree: 'worktree', preview: '预览设置', plan_dropped: '计划搁置',
+  web: '联网设置', autoresume: '排队设置', triggers: '事件触发', triggered: '事件触发', verifymode: '验收设置', verified: '验收', requeued: '排队'
 }
 // Conversation records get a full body; the room's own bookkeeping is one line each.
 const talk = new Set(['original', 'message', 'artifact', 'queued'])
 const alerts = new Set(['blocked', 'interrupted', 'notice', 'routed', 'recovered', 'memory', 'exported', 'undone', 'approval', 'approval_result', 'steered', 'handover', 'substituted',
-  'reverted', 'revised', 'summary', 'scheduled', 'worktree', 'plan_dropped'])
+  'reverted', 'revised', 'summary', 'scheduled', 'worktree', 'plan_dropped', 'verified', 'triggered'])
 const forcing = new Set()
 const tabs = ['seats', 'roles', 'room', 'files', 'tools', 'detail']
 const tabListeners = []
@@ -58,6 +60,12 @@ const creditNotes = {
   codex: '关：额度用到 95% 就不再发送。开：继续发送，用完后扣 credits。',
 }
 const autoNote = '开：你在房间里发言时，这一席会看到并决定回应或略过。每次发言最多多用这一席一次额度。'
+// What "may go online" means for each seat: its own client's search and page reading, nothing else.
+const webNotes = {
+  neon: '开：可以用 agy 自带的网页搜索和网页读取；不开浏览器。关：这些工具在执行前被拦下。',
+  claude: '开：可以用 Claude Code 自带的 WebSearch 和 WebFetch（读网页时它会用自己的小模型做摘要）。关：不带这两个工具。',
+  codex: '开：Codex 自带的网页搜索设为 live。关：在配置里关掉，发送前核对。命令始终不联网。',
+}
 const catalogRequested = new Set()
 const accessLabels = { text: '只回文字', read: '可读工作文件夹', ask: '可读写，改动和命令先问我', write: '可读写工作文件夹' }
 const askingSeats = ['neon', 'claude', 'codex']
@@ -65,6 +73,7 @@ const seatFields = new Map()
 const rosterLines = new Map()
 let snapshot = null
 let desk = null
+let board = null
 let editing = null
 const sceneModes = { chat: '群聊 · 同时回', round: '群聊 · 依次回', relay: '接力', review: '评审', route: '自动分派' }
 let routerDirty = false
@@ -266,6 +275,16 @@ function initSeats() {
     accessPick.append(...Object.entries(accessLabels).filter(([value]) => value !== 'ask' || askingSeats.includes(seat)).map(([value, text]) => option(value, text)))
     accessPick.addEventListener('change', () => mutate({ type: 'access', seat, level: accessPick.value }))
     accessLabel.append(accessPick)
+    // Web: the seat's own client searches and reads pages; commands stay offline either way.
+    const webLine = elt('label', 'check')
+    const webBox = elt('input')
+    webBox.type = 'checkbox'
+    webBox.id = 'web-' + seat
+    webBox.disabled = true
+    webBox.setAttribute('aria-label', nameOf(seat) + ' 可以联网查资料')
+    webLine.append(webBox, elt('span', '', '可以联网查资料'))
+    webBox.addEventListener('change', () => mutate({ type: 'web', seat, enabled: webBox.checked }))
+    const webNote = elt('small', '', webNotes[seat])
     const autoLine = elt('label', 'check')
     const autoBox = elt('input')
     autoBox.type = 'checkbox'
@@ -273,12 +292,12 @@ function initSeats() {
     autoBox.disabled = true
     autoBox.setAttribute('aria-label', nameOf(seat) + ' 群聊发言时主动参与')
     autoLine.append(autoBox, elt('span', '', '群聊发言时主动参与'))
-    form.append(heading, identity, provider, selected, quota, contextLine, meter, modelLabel, foot, catalogLine, accessLabel, sessionLine, autoLine, elt('small', '', autoNote), creditsLine, creditsNote)
+    form.append(heading, identity, provider, selected, quota, contextLine, meter, modelLabel, foot, catalogLine, accessLabel, webLine, webNote, sessionLine, autoLine, elt('small', '', autoNote), creditsLine, creditsNote)
     byId('settings').append(form)
     // Who answers is now set by the scene; the old per-seat switch stays for the terminal only.
     autoLine.hidden = true
     autoLine.nextElementSibling && (autoLine.nextElementSibling.hidden = true)
-    const fields = { model, effort, modelPick, effortPick, catalogNote, reload, quota, auto: autoBox, access: accessPick, useList: false,
+    const fields = { model, effort, modelPick, effortPick, catalogNote, reload, quota, auto: autoBox, access: accessPick, web: webBox, useList: false,
       headingName, nameInput, nameSave, pick, reset, contextLine, meter, meterFill,
       selected, provider, save, credits, session, fresh, dirty: false }
     autoBox.addEventListener('change', () => mutate({ type: 'auto', seat, enabled: autoBox.checked }))
@@ -286,7 +305,7 @@ function initSeats() {
     seatFields.set(seat, fields)
     credits.addEventListener('change', () => mutate({ type: 'credits', seat, allow: credits.checked }))
     form.addEventListener('input', event => {
-      if (event.target === credits || event.target === autoBox) return
+      if (event.target === credits || event.target === autoBox || event.target === webBox) return
       fields.dirty = true
       updateButtons()
     })
@@ -427,10 +446,12 @@ function updateButtons() {
   byId('note').textContent = !autoSeats.length || halted ? '只记录' : (working ? '发言（讨论排队）· ' : '发言 · ') + autoSeats.map(seat => nameOf(seat)).join('、') + ' 可回应'
   byId('next').hidden = hasOpenTask || !snapshot?.queue?.length
   byId('next').disabled = locked
-  byId('new-room-save').disabled = locked || working || !byId('new-room-name').value.trim()
-  for (const button of byId('room-list').querySelectorAll('button')) button.disabled = locked || working || button.getAttribute('aria-current') === 'true'
+  // A task keeps running in the room Yan leaves, so rooms can be switched and made at any time.
+  byId('new-room-save').disabled = locked || !byId('new-room-name').value.trim()
+  for (const button of byId('room-list').querySelectorAll('button')) button.disabled = locked || button.getAttribute('aria-current') === 'true'
   byId('mentions').disabled = byId('fallback').disabled = locked
   desk?.lock(locked)
+  board?.lock(locked)
   byId('attach').disabled = locked
   byId('plan-toggle').disabled = locked || Boolean(editingRef)
   for (const id of ['plan-approve', 'plan-drop', 'plan-revise']) byId(id).disabled = locked
@@ -452,6 +473,7 @@ function updateButtons() {
     f.effortPick.disabled = locked
     f.auto.disabled = locked
     f.access.disabled = locked
+    f.web.disabled = locked
     f.reload.disabled = !token || !snapshot || f.catalogNote.textContent.startsWith('正在读取')
     f.credits.disabled = locked
     f.fresh.disabled = locked || snapshot?.sessions?.[seat]?.continues !== true
@@ -612,6 +634,16 @@ function eventBody(event) {
     const source = snapshot?.events.find(e => e.event_id === event.fromQueue)
     return elt('div', 'event-body plain', '见 #' + (source?.seq ?? '?') + (event.scope === 'round' ? '，开始一轮讨论。' : '。'))
   }
+  // A request to check another seat's work is long and written by the room: one line, the rest folded away.
+  const checks = event.kind === 'original' ? event.verifies : event.kind === 'queued' ? event.request?.verifies : null
+  if (checks) {
+    const target = snapshot?.events.find(e => e.kind === 'original' && e.taskId === checks)
+    const body = elt('div', 'event-body plain', '请这一席验收 #' + (target?.seq ?? '?') + ' 完成的工作：只看证据、不动手改，最后给出“通过”或“不通过”。')
+    const more = elt('details', 'activity')
+    more.append(elt('summary', '', '发给它的全文'), elt('pre', 'verify-text', event.kind === 'queued' ? event.request.text : event.text))
+    body.append(more)
+    return body
+  }
   if (['artifact', 'original', 'message', 'queued'].includes(event.kind)) {
     const body = elt('div', 'event-body md')
     body.append(renderMarkdown(document, event.kind === 'queued' ? event.request?.text ?? event.text : event.text ?? ''))
@@ -643,6 +675,12 @@ function showRooms(data) {
     button.type = 'button'
     button.setAttribute('aria-current', String(room.id === data.rooms.current))
     button.addEventListener('click', () => mutate({ type: 'openroom', id: room.id }))
+    // What goes on in a room Yan is not looking at: a task running, or something waiting for an answer.
+    const status = room.status ?? {}
+    const waits = (status.approvals ?? 0) + (status.plan ? 1 : 0) + (status.worktrees ?? 0) + (status.task && !status.busy ? 1 : 0)
+    if (status.busy) { const mark = elt('span', 'room-mark', '进行中' + (status.queue ? ' +' + status.queue : '')); mark.dataset.tone = 'busy'; button.append(mark) }
+    else if (waits) { const mark = elt('span', 'room-mark', '等你 ' + waits); mark.dataset.tone = 'wait'; button.append(mark) }
+    else if (status.queue) button.append(elt('span', 'room-mark', '排队 ' + status.queue))
     item.append(button)
     return item
   }))
@@ -679,7 +717,9 @@ function showQueue(data) {
     const cancel = elt('button', 'small', '取消')
     cancel.type = 'button'
     cancel.addEventListener('click', () => mutate({ type: 'unqueue', id: entry.id }))
-    item.append(elt('span', '', (i + 1) + '. ' + who + from + '：' + entry.request.text.slice(0, 80)), cancel)
+    item.append(elt('span', '', (i + 1) + '. ' + who + from + '：' + (entry.request.verifies ? '验收另一席完成的工作' : entry.request.text.slice(0, 80))))
+    if (i > 0) item.append(button('small', '排到最前', () => mutate({ type: 'queuefront', id: entry.id })))
+    item.append(cancel)
     return item
   }))
 }
@@ -753,7 +793,7 @@ function showWorktrees(data) {
 }
 
 // Yan's own latest message, the one that can be rewritten and sent again.
-const ownMessage = e => e.actor === 'yan' && (e.kind === 'message' || (e.kind === 'original' && !e.fromQueue && !e.fromMessage && !e.mentionedBy && !(e.scope === 'review' && e.stage !== 'answer')))
+const ownMessage = e => e.actor === 'yan' && (e.kind === 'message' || (e.kind === 'original' && !e.fromQueue && !e.fromMessage && !e.mentionedBy && !e.verifies && !e.fixes && !(e.scope === 'review' && e.stage !== 'answer')))
 function renderEvents(events) {
   const list = byId('events')
   const last = events.at(-1)
@@ -774,6 +814,8 @@ function renderEvents(events) {
     action.setAttribute('aria-pressed', String(inspectedSeq === event.seq))
     const head = elt('span', 'event-head')
     const label = event.kind === 'original' && event.scope === 'review' ? '评审 · ' + reviewStages[event.stage]
+      : event.kind === 'original' && event.verifies ? '请 ' + nameOf(event.seat) + ' 验收'
+      : event.kind === 'original' && event.fixes ? '交回 ' + nameOf(event.seat) + ' 修改'
       : event.kind === 'original' && event.fromQueue ? '开始排队的请求'
       : event.kind === 'original' && event.fromMessage ? '自动分派'
       : event.kind === 'original' && event.scope === 'chat' ? '群聊 · 同时回'
@@ -959,6 +1001,7 @@ function apply(data, force = false) {
     snapshot = null
     inspectedSeq = null
     desk?.roomChanged()
+    board?.roomChanged()
     stopEditing()
     for (const f of seatFields.values()) f.dirty = false
     routerDirty = false
@@ -987,6 +1030,7 @@ function apply(data, force = false) {
     f.credits.checked = data.credits?.[seat] === true
     f.auto.checked = data.auto?.[seat] === true
     f.access.value = data.access?.[seat] ?? 'text'
+    f.web.checked = data.web?.[seat] === true
     f.quota.textContent = quotaText(seat, data)
     const use = data.contextUse?.[seat]
     const kilo = n => n >= 1000 ? Math.round(n / 1000) + 'k' : String(n)
@@ -1032,6 +1076,7 @@ function apply(data, force = false) {
   showPlan(data)
   showWorktrees(data)
   desk?.render(data)
+  board?.render(data)
   renderScenes(data)
   fillRouter(data, routerDirty)
   const order = data.roles?.order ?? seats
@@ -1042,6 +1087,14 @@ function apply(data, force = false) {
   clearTimeout(poll)
   if (((data.task && active.has(data.task.state)) || data.routing || data.summarizing) && !document.hidden) {
     poll = setTimeout(() => refresh(false), data.live ? 600 : 900)
+  } else if (!document.hidden) {
+    // Nothing runs here, but a room in the background may be busy, and a schedule or a trigger may start
+    // something at any moment: look again now and then.
+    const others = (data.rooms?.list ?? []).filter(room => room.id !== data.rooms.current)
+    const elsewhere = others.some(room => room.status?.busy || room.status?.approvals)
+    const watching = (data.schedules ?? []).some(item => item.enabled) || (data.triggers ?? []).some(item => item.enabled) || data.queue?.length ||
+      others.some(room => room.status?.schedules || room.status?.triggers || room.status?.queue)
+    if (elsewhere || watching) poll = setTimeout(() => refresh(false), elsewhere ? 2500 : 4000)
   }
 }
 
@@ -1142,6 +1195,7 @@ initSeats()
 desk = initDesk({ byId, elt, option, button, mutate, request, notify, nameOf, store,
   get snapshot() { return snapshot }, locked: () => !snapshot || busy || needRefresh,
   activeTab, onTab: fn => tabListeners.push(fn), addAttachment, addReference, appendDraft, reveal })
+board = initBoard({ byId, elt, option, button, mutate, notify, nameOf, store, get snapshot() { return snapshot }, locked: () => !snapshot || busy || needRefresh, reveal })
 byId('refresh').addEventListener('click', () => refresh(true))
 byId('task-text').addEventListener('input', updateButtons)
 byId('recipient').addEventListener('change', () => {

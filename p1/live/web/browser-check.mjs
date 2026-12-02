@@ -109,7 +109,10 @@ async function withSurface(server, profile, body) {
             stopseat: ['revision','seat','type'], approveplan: ['note','ref','revision','type'], dropplan: ['ref','revision','type'],
             context: ['chars','effort','lines','model','revision','seat','summary','type'], summarize: ['revision','type'],
             schedulesave: ['revision','schedule','type'], scheduledelete: ['id','revision','type'], schedulerun: ['id','revision','type'],
-            isolation: ['mode','revision','type'], worktree: ['action','revision','task','type'], preview: ['command','revision','type','url']
+            isolation: ['mode','revision','type'], worktree: ['action','revision','task','type'], preview: ['command','revision','type','url'],
+            web: ['enabled','revision','seat','type'], autoresume: ['enabled','revision','type'], queuefront: ['id','revision','type'],
+            verifymode: ['mode','revision','type'], verify: ['revision','seat','task','type'], fixfrom: ['revision','task','type'],
+            triggersave: ['revision','trigger','type'], triggerdelete: ['id','revision','type'], triggerrun: ['id','revision','type']
           }[command.type]
           // Files attached to what Yan sends and "plan first" ride along on the sending commands.
           const optional = ['attachments','plan']
@@ -672,9 +675,109 @@ async function checkDesk(directory, profile) {
   })
 }
 
+// The board, checking by another seat, the web switch, a webhook trigger, and editing a file from the page.
+async function checkBoard(directory, profile) {
+  const fixture = createRelayFixture()
+  const { writeFileSync, readFileSync, mkdirSync, utimesSync } = await import('node:fs')
+  const seen = []
+  const verdicts = ['验收：不通过', '验收：通过']
+  for (const seat of seats) {
+    const original = fixture.providers[seat].execute
+    fixture.providers[seat].execute = async input => {
+      seen.push({ seat, text: input.text, access: input.access })
+      if (seat === 'claude' && input.access?.level === 'write') writeFileSync(join(input.access.workspace, 'made.txt'), 'v' + seen.length + '\n')
+      const result = await original(input)
+      return input.text.startsWith('请验收') ? { ...result, text: '看了 made.txt。\n\n' + verdicts.shift() } : result
+    }
+  }
+  mkdirSync(join(directory, 'workspace'), { recursive: true })
+  writeFileSync(join(directory, 'workspace', 'notes.md'), '# 笔记\n')
+  const room = await openRoom({ directory, mode: 'protocol-fixture', providers: fixture.providers })
+  const server = await serveBrowserRoom(room)
+  await withSurface(server,profile,async (page,calls) => {
+    await visit(page,server.entry,'protocol-fixture')
+    await chooseAll(page)
+    // The web switch is one checkbox per seat, on the record.
+    await page.locator('#web-claude').check()
+    await expect(page.locator('#events li[data-kind=web]')).toContainText('网页搜索')
+    await page.locator('#access-claude').selectOption('write')
+    await tab(page,'room')
+    await page.locator('#verify-mode').selectOption('auto')
+    await expect(page.locator('#events li[data-kind=verifymode]')).toContainText('自动请另一席验收')
+    // A task that changes a file is checked by another seat as soon as it is done.
+    await page.locator('#recipient').selectOption('claude')
+    await page.locator('#task-text').fill('做一个文件')
+    await page.locator('#start').click()
+    await expect(page.locator('#events li[data-kind=verified]')).toContainText('Codex 验收 #')
+    await expect(page.locator('#events li[data-kind=verified]')).toContainText('不通过')
+    assert.deepEqual([seen.at(-2).access, seen.at(-1).seat], [{ level: 'write', workspace: join(directory, 'workspace'), folders: [join(directory, 'workspace')], web: true }, 'codex'])
+    // The long checking request is folded to one line in the record.
+    await expect(page.locator('#events li[data-kind=queued]').last()).toContainText('请这一席验收 #')
+    await expect(page.locator('#events li[data-kind=original]').last()).toContainText('请 Codex 验收')
+    // The board: the task sits under "not passed" and can be sent back to its author.
+    await page.locator('#board-toggle').click()
+    await expect(page.locator('#board')).toBeVisible()
+    await expect(page.locator('#thread')).toBeHidden()
+    const failed = page.locator('.board-column[data-state=failed] .card')
+    await expect(failed).toHaveCount(1)
+    await expect(failed).toContainText('验收：不通过')
+    await expect(failed).toContainText('改了 1 个文件')
+    await failed.locator('button', { hasText: '交回作者修改' }).click()
+    await expect(page.locator('.board-column[data-state=done] .card')).toHaveCount(2)
+    await expect(page.locator('.board-column[data-state=failed]')).toHaveCount(0)
+    await expect(page.locator('.board-column[data-state=done] .card').first()).toContainText('验收：通过')
+    assert.match(seen.at(-2).text, /没有通过[\s\S]*验收意见/)
+    // A card's title goes back to that line of the record.
+    await page.locator('.board-column[data-state=done] .card-title').first().click()
+    await expect(page.locator('#thread')).toBeVisible()
+    await expect(page.locator('#board-toggle')).toHaveText('看板')
+    // A webhook trigger: saved with an address of its own, fired by a plain local POST.
+    await tab(page,'room')
+    await page.locator('#trigger-name').fill('构建完成')
+    await page.locator('#trigger-text').fill('构建跑完了，说一下结果')
+    await page.locator('#trigger-kind').selectOption('webhook')
+    await page.locator('#trigger-target').selectOption('codex')
+    await page.locator('#trigger-save').click()
+    await expect(page.locator('#trigger-list li')).toContainText('构建完成')
+    const command = await page.locator('#trigger-list .hook-line').textContent()
+    assert.match(command, /^node ".*trigger\.mjs" [A-Za-z0-9_-]{24,}$/)
+    const secret = command.split(' ').at(-1)
+    const origin = new URL(server.entry).origin
+    assert.equal((await fetch(origin + '/hook/' + 'x'.repeat(32), { method: 'POST', body: '' })).status, 404)
+    assert.equal((await fetch(origin + '/hook/' + secret, { method: 'POST', body: 'exit 0', headers: { Origin: 'https://another.invalid' } })).status, 403)
+    assert.equal((await fetch(origin + '/hook/' + secret, { method: 'POST', body: 'exit 0' })).status, 200)
+    // Nothing was running, so the page finds out on its next look (every few seconds while a trigger is on).
+    await expect(page.locator('#events li[data-kind=triggered]')).toContainText('事件触发“构建完成”（本机 webhook）', { timeout: 12000 })
+    await expect(page.locator('#events li[data-kind=artifact]').last()).toContainText('exit 0')
+    assert.equal(seen.at(-1).seat, 'codex')
+    // The queue setting.
+    await page.locator('#autoresume').check()
+    await expect(page.locator('#events li[data-kind=autoresume]')).toContainText('自动接着开始')
+    // Editing a file: saved to disk; a change made meanwhile is not overwritten until Yan says so.
+    await tab(page,'files')
+    await page.locator('#files-tree button', { hasText: 'notes.md' }).click()
+    await page.locator('#file-edit').click()
+    await page.locator('.file-editor').fill('# 笔记\n\n页面里加的一行\n')
+    await page.locator('#file-save').click()
+    await expect(page.locator('#file-edit-bar')).toBeHidden()
+    assert.equal(readFileSync(join(directory, 'workspace', 'notes.md'), 'utf8'), '# 笔记\n\n页面里加的一行\n')
+    await page.locator('#file-edit').click()
+    writeFileSync(join(directory, 'workspace', 'notes.md'), '别处改的\n')
+    utimesSync(join(directory, 'workspace', 'notes.md'), new Date(), new Date(Date.now() + 5000))
+    await page.locator('.file-editor').fill('我的版本\n')
+    await page.locator('#file-save').click()
+    await expect(page.locator('#file-edit-note')).toContainText('又被改过')
+    assert.equal(readFileSync(join(directory, 'workspace', 'notes.md'), 'utf8'), '别处改的\n')
+    await page.locator('#file-force').click()
+    await expect(page.locator('#file-edit-bar')).toBeHidden()
+    assert.equal(readFileSync(join(directory, 'workspace', 'notes.md'), 'utf8'), '我的版本\n')
+    assert.deepEqual(uiPosts(calls),['select','select','select','web','access','verifymode','ask','fixfrom','triggersave','autoresume'])
+  })
+}
+
 const root = await mkdtemp(join(tmpdir(),'airoom-browser-check-'))
 try {
-  for (const [label,check] of [['local',checkLocal],['relay',checkRelay],['reopen',checkReopen],['pause',checkPause],['single-seat',checkSingleSeat],['round',checkRound],['rooms',checkRooms],['queue',checkQueue],['roles',checkRoles],['undo',checkUndo],['approve',checkApprove],['review',checkReview],['desk',checkDesk]]) {
+  for (const [label,check] of [['local',checkLocal],['relay',checkRelay],['reopen',checkReopen],['pause',checkPause],['single-seat',checkSingleSeat],['round',checkRound],['rooms',checkRooms],['queue',checkQueue],['roles',checkRoles],['undo',checkUndo],['approve',checkApprove],['review',checkReview],['desk',checkDesk],['board',checkBoard]]) {
     if (process.env.AIROOM_CHECK && process.env.AIROOM_CHECK !== label) continue
     const directory = join(root,label)
     await mkdir(directory)

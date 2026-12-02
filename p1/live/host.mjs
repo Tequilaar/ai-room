@@ -10,7 +10,10 @@ import * as claude from './providers/claude/index.mjs'
 import { createCodexSeat } from './providers/codex/seat.mjs'
 import { join } from 'node:path'
 import { createActivityWriter, defaultActivityFile } from './activity.mjs'
-import { findFiles, listFolder, previewFile, within, imageTypes } from './folders.mjs'
+import { findFiles, listFolder, previewFile, saveFile, within, imageTypes } from './folders.mjs'
+import { createRunLog } from './runs.mjs'
+import { hookBodyLimit, newSecret } from './triggers.mjs'
+import { dirname } from 'node:path'
 import { validAttachment, uploadLimit } from './attachments.mjs'
 import { createShell, screenshot } from './shell.mjs'
 import { createPullRequest, pullRequest, repoInfo } from './git.mjs'
@@ -22,6 +25,7 @@ const assets = new Map([
   ['/room.css', ['room.css', 'text/css; charset=utf-8']],
   ['/markdown.js', ['markdown.js', 'text/javascript; charset=utf-8']],
   ['/desk.js', ['desk.js', 'text/javascript; charset=utf-8']],
+  ['/board.js', ['board.js', 'text/javascript; charset=utf-8']],
 ])
 const headers = {
   'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
@@ -33,8 +37,8 @@ const limit = 64 * 1024
 export const stateDirectory = fileURLToPath(new URL('./state/',import.meta.url))
 const codex = createCodexSeat()
 const neon = createNeonSeat()
-export function openLocalRoom(directory = stateDirectory, onChange, profile) {
-  return openRoom({ directory, mode: 'local', providers: {neon, claude, codex}, onChange, profile })
+export function openLocalRoom(directory = stateDirectory, onChange, profile, onRun) {
+  return openRoom({ directory, mode: 'local', providers: {neon, claude, codex}, onChange, profile, onRun })
 }
 // All rooms kept in a state directory; the window and the terminal open the current one.
 // What each seat is doing is mirrored to an activity file other local apps can read (see activity.mjs):
@@ -42,11 +46,13 @@ export function openLocalRoom(directory = stateDirectory, onChange, profile) {
 export async function openLocalRooms(directory = stateDirectory) {
   const file = process.env.AIROOM_ACTIVITY_FILE || (directory === stateDirectory ? defaultActivityFile : join(directory, 'activity.json'))
   const writer = file === 'off' ? null : createActivityWriter(file, { stateDirectory: directory })
+  // Finished runs go to runs.jsonl beside the activity file, one line each (see runs.mjs).
+  const runs = file === 'off' ? null : createRunLog(join(dirname(file), 'runs.jsonl'))
   let set = null
   const changed = () => { if (set) writer?.write(() => set.snapshot()) }
   // Names, pictures, scenes and model sets are shared by every room in the folder.
   const profile = openProfile(directory, rolePresets)
-  set = await openRoomSet({ directory, open: dir => openLocalRoom(dir, changed, profile) })
+  set = await openRoomSet({ directory, open: (dir, entry) => openLocalRoom(dir, changed, profile, run => runs?.append(run, { room: entry })) })
   changed()
   // Opening or creating a room changes what the file should show even before anything is recorded there.
   const { create, switchTo } = set
@@ -61,7 +67,7 @@ export async function openLocalRooms(directory = stateDirectory) {
 // A single already-open room behaves as a set of one (tests and the protocol-fixture mode).
 function asSet(target, profile = null) {
   if (typeof target?.current === 'function') return target
-  return { current: () => target, profile, close: () => target.close(), shell: createShell(), search: null,
+  return { current: () => target, profile, close: () => target.close(), shell: createShell(), search: null, hook: (secret, body) => target.hook?.(secret, body) ?? null,
     snapshot: async () => ({ ...(await target.snapshot()), ...(profile ? { profile: profile.view() } : {}) }),
     create: async () => { throw Object.assign(new Error('这个入口只有一个房间。'), {status:409}) },
     switchTo: async () => { throw Object.assign(new Error('这个入口只有一个房间。'), {status:409}) } }
@@ -87,6 +93,9 @@ const commands = {
   approveplan: ['type','revision','ref','note'], dropplan: ['type','revision','ref'], context: ['type','revision','lines','chars','summary','seat','model','effort'], summarize: ['type','revision'],
   schedulesave: ['type','revision','schedule'], scheduledelete: ['type','revision','id'], schedulerun: ['type','revision','id'], isolation: ['type','revision','mode'],
   worktree: ['type','revision','task','action'], preview: ['type','revision','command','url'],
+  web: ['type','revision','seat','enabled'], autoresume: ['type','revision','enabled'], queuefront: ['type','revision','id'],
+  verifymode: ['type','revision','mode'], verify: ['type','revision','task','seat'], fixfrom: ['type','revision','task'],
+  triggersave: ['type','revision','trigger'], triggerdelete: ['type','revision','id'], triggerrun: ['type','revision','id'],
 }
 // Fields a command may carry or leave out: files attached to what Yan sends, and asking for a plan first.
 const optional = { say: ['attachments','plan'], ask: ['attachments','plan'], start: ['attachments','plan'], note: ['attachments'], review: ['attachments','plan'], route: ['attachments','plan'], revise: ['attachments'] }
@@ -99,9 +108,13 @@ export function checkCommand(cmd) {
   if (keys.length !== allowed.length || !allowed.every(k=>Object.hasOwn(cmd,k))) return false
   if (Object.hasOwn(cmd,'attachments') && (!Array.isArray(cmd.attachments) || cmd.attachments.length > 10 || !cmd.attachments.every(validAttachment))) return false
   if (Object.hasOwn(cmd,'plan') && typeof cmd.plan !== 'boolean') return false
-  if (allowed.includes('seat') && !['neon','claude','codex'].includes(cmd.seat) && !(cmd.type === 'chair' && cmd.seat === '')) return false
+  if (allowed.includes('seat') && !['neon','claude','codex'].includes(cmd.seat) && !(['chair', 'verify'].includes(cmd.type) && cmd.seat === '')) return false
   if (cmd.type === 'credits') return typeof cmd.allow === 'boolean'
-  if (cmd.type === 'auto') return typeof cmd.enabled === 'boolean'
+  if (cmd.type === 'auto' || cmd.type === 'web' || cmd.type === 'autoresume') return typeof cmd.enabled === 'boolean'
+  if (cmd.type === 'verifymode') return ['off','auto','strict'].includes(cmd.mode)
+  if (cmd.type === 'verify' || cmd.type === 'fixfrom') return shortText(cmd.task, 64) && cmd.task.length > 0
+  if (cmd.type === 'triggersave') return Boolean(cmd.trigger) && typeof cmd.trigger === 'object' && !Array.isArray(cmd.trigger)
+  if (['triggerdelete', 'triggerrun'].includes(cmd.type)) return typeof cmd.id === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(cmd.id)
   if (cmd.type === 'catalog') return typeof cmd.refresh === 'boolean'
   if (cmd.type === 'mentions' || cmd.type === 'fallback') return typeof cmd.enabled === 'boolean'
   if (cmd.type === 'access') return ['text','read','ask','write'].includes(cmd.level)
@@ -125,7 +138,7 @@ export function checkCommand(cmd) {
   if (cmd.type === 'worktree') return shortText(cmd.task, 64) && cmd.task.length > 0 && ['merge','discard','keep'].includes(cmd.action)
   if (cmd.type === 'preview') return shortText(cmd.command, 1000) && shortText(cmd.url, 300)
   if (cmd.type === 'export') return ['all','new'].includes(cmd.since)
-  if (cmd.type === 'unqueue' || cmd.type === 'openroom' || cmd.type === 'forget') return shortText(cmd.id, 64) && cmd.id.length > 0
+  if (cmd.type === 'unqueue' || cmd.type === 'openroom' || cmd.type === 'forget' || cmd.type === 'queuefront') return shortText(cmd.id, 64) && cmd.id.length > 0
   if (cmd.type === 'newroom') return shortText(cmd.name, 40) && cmd.name.trim().length > 0
   if (cmd.type === 'roles') return shortText(cmd.preset, 40) && Array.isArray(cmd.order) && cmd.order.length <= 3 &&
     cmd.order.every(seat => ['neon','claude','codex'].includes(seat)) && cmd.parts && typeof cmd.parts === 'object' && !Array.isArray(cmd.parts) &&
@@ -166,8 +179,22 @@ export function makeHandler(target, origin, token, profile = null) {
       default: throw Object.assign(new Error('不支持的操作。'), { status:400 })
     }
   }
+  // What the page gets: the room, plus where a local script reaches this run's webhooks (the port changes with
+  // every start, so scripts should use trigger.mjs, which looks the address up).
+  const shown = async () => ({ ...(await rooms.snapshot()), hooks: { base: origin + '/hook/', script: fileURLToPath(new URL('./trigger.mjs', import.meta.url)) } })
   return async function handle({method, path, host, callerOrigin, authorization, contentType, body='', raw}) {
     if (host !== authority || (callerOrigin != null && callerOrigin !== origin)) return failure(403,'非本房间来源。')
+    // A webhook trigger, called by a script on this Mac. The secret in the address is the permission; a web page
+    // cannot call it (any Origin header is refused), and nothing but 127.0.0.1 is listened on.
+    const hooked = /^\/hook\/([A-Za-z0-9_-]{24,64})$/.exec(path)
+    if (hooked) {
+      if (method !== 'POST' || callerOrigin != null) return failure(403,'只接受本机脚本的 POST。')
+      if (Buffer.byteLength(body) > hookBodyLimit) return failure(413,'事件内容过长（最多 8 KB）。')
+      let answer = null
+      try { answer = await rooms.hook?.(hooked[1], body) } catch { answer = { ok:false, reason:'房间没有接下这次触发。' } }
+      if (!answer) return failure(404,'没有这个触发，或者它被关掉了。')
+      return answer.ok ? { status:200, type:'application/json', body:JSON.stringify({ ok:true }) } : failure(409, answer.reason)
+    }
     if (method === 'GET' && assets.has(path)) {
       const [file,type]=assets.get(path)
       return {status:200,type,body:await readFile(new URL('./web/'+file,import.meta.url),'utf8')}
@@ -186,7 +213,7 @@ export function makeHandler(target, origin, token, profile = null) {
       if (!rooms.profile) return failure(409,'这个入口不能改头像。')
       try { rooms.profile.setPicture(upload[1], contentType?.split(';')[0].trim(), raw ?? Buffer.from(body)) }
       catch (e) { return failure(e.status ?? 400, e.message) }
-      return {status:200,type:'application/json',body:JSON.stringify(await rooms.snapshot())}
+      return {status:200,type:'application/json',body:JSON.stringify(await shown())}
     }
     // Everything else under /api/ needs the room's token. Reads of folders, files, diffs and git change nothing.
     const url = new URL(path, origin)
@@ -203,6 +230,12 @@ export function makeHandler(target, origin, token, profile = null) {
       try {
         if (method === 'GET' && url.pathname === '/api/files') return json(listFolder(folderAt(), url.searchParams.get('path') ?? ''))
         if (method === 'GET' && url.pathname === '/api/file') return json(previewFile(folderAt(), url.searchParams.get('path') ?? ''))
+        if (method === 'POST' && url.pathname === '/api/file') {
+          if (callerOrigin !== origin || contentType?.split(';')[0].trim() !== 'application/json') return failure(403,'只接受来自本房间的 JSON。')
+          let edit
+          try { edit = JSON.parse(body) } catch { return failure(400,'JSON 无效。') }
+          return json(saveFile(folderAt(), url.searchParams.get('path') ?? '', edit?.text, { stamp: typeof edit?.stamp === 'string' ? edit.stamp : null, create: edit?.create === true, force: edit?.force === true }))
+        }
         if (method === 'GET' && url.pathname === '/api/raw') {
           const file = within(folderAt(), url.searchParams.get('path') ?? '')
           const type = imageTypes[extname(file).toLowerCase()]
@@ -245,7 +278,7 @@ export function makeHandler(target, origin, token, profile = null) {
     if (!permittedToken(authorization,token)) return failure(401,'请从本次启动给出的房间地址打开。')
     if (!['GET','POST'].includes(method)) return failure(405,'不支持的操作。')
     try {
-      if (method === 'GET') return {status:200,type:'application/json',body:JSON.stringify(await rooms.snapshot())}
+      if (method === 'GET') return {status:200,type:'application/json',body:JSON.stringify(await shown())}
       if (callerOrigin !== origin || contentType?.split(';')[0].trim() !== 'application/json') return failure(403,'只接受来自本房间的 JSON。')
       if (Buffer.byteLength(body) > limit) return failure(413,'命令过长。')
       let cmd
@@ -262,6 +295,9 @@ export function makeHandler(target, origin, token, profile = null) {
       else if (cmd.type === 'combosave') rooms.profile.saveCombo({ ...cmd.combo, id: cmd.combo.id || newId() })
       else if (cmd.type === 'combodelete') rooms.profile.deleteCombo(cmd.id)
       else if (cmd.type === 'schedulesave') await rooms.current().dispatch({ ...cmd, schedule: { ...cmd.schedule, id: cmd.schedule.id || newId() } })
+      // A new webhook trigger gets its address here; the page never chooses the secret.
+      else if (cmd.type === 'triggersave') await rooms.current().dispatch({ ...cmd, trigger: { ...cmd.trigger, id: cmd.trigger.id || newId(),
+        ...(cmd.trigger.kind === 'webhook' ? { secret: newSecret() } : { secret: undefined }) } })
       else if (cmd.type === 'scene') {
         // The browser names a scene; the room receives the stored scene itself.
         const scene = rooms.profile.scene(cmd.id)
@@ -269,7 +305,7 @@ export function makeHandler(target, origin, token, profile = null) {
         await rooms.current().dispatch({ type:'scene', revision:cmd.revision, scene })
       }
       else await rooms.current().dispatch(cmd)
-      return {status:200,type:'application/json',body:JSON.stringify(await rooms.snapshot())}
+      return {status:200,type:'application/json',body:JSON.stringify(await shown())}
     } catch (e) {
       const code=e.status ?? e.statusCode
       return Number.isInteger(code) && code>=400 && code<=599 ? failure(code,e.message) : failure(500,'本地账本操作未确认。请刷新核对，勿重复提交。')
@@ -297,7 +333,8 @@ async function listenForRoom(open, profile = null) {
     try {
       let size=0
       const chunks=[]
-      const most = req.url?.startsWith('/api/avatar') ? 4 * 1024 * 1024 : req.url?.startsWith('/api/attachment') ? uploadLimit + 1024 : limit
+      const most = req.url?.startsWith('/api/avatar') ? 4 * 1024 * 1024 : req.url?.startsWith('/api/attachment') ? uploadLimit + 1024
+        : req.url?.startsWith('/api/file') ? 3 * 1024 * 1024 : limit
       for await (const chunk of req) {
         size+=chunk.length
         if (size>most) return send(failure(413,'内容过大。'))

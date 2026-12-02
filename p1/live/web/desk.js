@@ -8,7 +8,7 @@ export function initDesk(app) {
   const { byId, elt, option, button, mutate, request, notify, nameOf } = app
   const native = window.webkit?.messageHandlers?.airoom ?? null
   let foldersDirty = false, contextDirty = false, previewDirty = false, scheduleEditing = null
-  let filesFolder = 0, filesPath = '', fileOpen = null
+  let filesFolder = 0, filesPath = '', fileOpen = null, fileEdit = null
   let shellTimer = null, gitLoaded = false
 
   // Theme: follow the system, light or dark; remembered on this computer.
@@ -165,6 +165,7 @@ export function initDesk(app) {
     for (let i = 0; i < 7; i++) byId('schedule-day-' + i).checked = Boolean(item?.days?.includes(i))
     byId('schedule-minutes').value = item?.minutes ?? 60
     byId('schedule-at').value = item?.at ? new Date(new Date(item.at).getTime() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16) : ''
+    byId('schedule-catchup').checked = item?.catchUp === true
     byId('schedule-cancel').hidden = !scheduleEditing
     byId('schedule-save').textContent = scheduleEditing ? '保存修改' : '保存定时'
     syncSchedule()
@@ -176,7 +177,7 @@ export function initDesk(app) {
       const text = elt('span', '', (item.enabled ? '' : '（停用）') + (item.name || item.text.slice(0, 30)))
       const times = data.scheduleTimes?.[item.id] ?? {}
       text.append(elt('small', '', describe(item) + ' · ' + ({ scene: '按当前情景', chat: '大家同时回' }[item.target] ?? '仅 ' + nameOf(item.target)) +
-        ' · 上次 ' + when(times.lastRun) + ' · 下次 ' + when(times.next)))
+        (item.catchUp ? ' · 错过后补发' : '') + ' · 上次 ' + when(times.lastRun) + ' · 下次 ' + when(times.next)))
       row.append(text, button('small', '现在发', () => mutate({ type: 'schedulerun', id: item.id }, null, true)),
         button('small', item.enabled ? '停用' : '启用', () => mutate({ type: 'schedulesave', schedule: { ...item, enabled: !item.enabled } })),
         button('small', '编辑', () => editSchedule(item)), button('small', '删除', () => mutate({ type: 'scheduledelete', id: item.id })))
@@ -191,6 +192,7 @@ export function initDesk(app) {
     if (!text) { byId('schedule-note').textContent = '先写好到点要发的内容。'; return }
     const existing = (app.snapshot?.schedules ?? []).find(item => item.id === scheduleEditing)
     const schedule = { id: scheduleEditing ?? '', name: byId('schedule-name').value.trim(), text, target: byId('schedule-target').value, kind, enabled: existing?.enabled ?? true,
+      catchUp: byId('schedule-catchup').checked,
       ...(kind === 'daily' ? { time: byId('schedule-time').value, days: [...Array(7).keys()].filter(i => byId('schedule-day-' + i).checked) }
         : kind === 'interval' ? { minutes: Number(byId('schedule-minutes').value) } : { at: byId('schedule-at').value ? new Date(byId('schedule-at').value).toISOString() : '' }) }
     mutate({ type: 'schedulesave', schedule }, () => { editSchedule(null); byId('schedule-note').textContent = '' }, false, message => { byId('schedule-note').textContent = message; return true })
@@ -219,15 +221,62 @@ export function initDesk(app) {
     } catch (error) { byId('files-note').textContent = error.message; byId('files-tree').replaceChildren() }
   }
   const size = bytes => bytes == null ? '' : bytes < 1024 ? bytes + ' B' : bytes < 1048576 ? (bytes / 1024).toFixed(1) + ' KB' : (bytes / 1048576).toFixed(1) + ' MB'
+  // Editing a text file here: what was opened is remembered, so saving over a change made meanwhile (by a
+  // seat, or in another program) is refused unless Yan says so.
+  const stopEdit = () => { fileEdit = null; byId('file-edit-bar').hidden = true; byId('file-force').hidden = true; byId('file-edit-note').textContent = '' }
+  async function saveEdit(force) {
+    if (!fileEdit) return
+    const { folder, path, stamp, area } = fileEdit
+    try {
+      await request('/api/file?folder=' + folder + '&path=' + encodeURIComponent(path), { method: 'POST', json: { text: area.value, stamp, force } })
+      stopEdit()
+      notify('已保存 ' + path + '。')
+      await openFile(folder, path)
+    } catch (error) {
+      byId('file-edit-note').textContent = error.message
+      byId('file-force').hidden = !/又被改过/.test(error.message)
+    }
+  }
+  byId('file-edit').addEventListener('click', () => {
+    if (!fileOpen?.text || fileEdit) return
+    const area = elt('textarea', 'file-editor')
+    area.value = fileOpen.text.value
+    area.spellcheck = false
+    area.setAttribute('aria-label', '编辑 ' + fileOpen.path)
+    fileEdit = { folder: fileOpen.folder, path: fileOpen.path, stamp: fileOpen.text.stamp, area }
+    byId('file-body').replaceChildren(area)
+    byId('file-edit-bar').hidden = false
+    byId('file-edit').hidden = true
+    area.focus()
+    area.addEventListener('keydown', event => { if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') { event.preventDefault(); saveEdit(false) } })
+  })
+  byId('file-save').addEventListener('click', () => saveEdit(false))
+  byId('file-force').addEventListener('click', () => saveEdit(true))
+  byId('file-cancel').addEventListener('click', () => { const open = fileOpen; stopEdit(); if (open) openFile(open.folder, open.path) })
+  byId('file-new').addEventListener('click', async () => {
+    const name = (prompt('新文件的名字（建在当前这一层）：', '') ?? '').trim()
+    if (!name) return
+    const path = (filesPath ? filesPath + '/' : '') + name
+    try {
+      await request('/api/file?folder=' + filesFolder + '&path=' + encodeURIComponent(path), { method: 'POST', json: { text: '', create: true } })
+      await openFolder(filesFolder, filesPath)
+      await openFile(filesFolder, path)
+      byId('file-edit').click()
+    } catch (error) { byId('files-note').textContent = error.message }
+  })
   async function openFile(index, path) {
+    stopEdit()
     fileOpen = { folder: index, path }
     byId('file-view').hidden = false
+    byId('file-edit').hidden = true
     byId('file-title').textContent = path.split('/').pop()
     const body = byId('file-body')
     body.replaceChildren(elt('p', 'hint', '正在读取…'))
     try {
       const file = await request('/api/file?folder=' + index + '&path=' + encodeURIComponent(path))
       byId('file-meta').textContent = path + ' · ' + size(file.size) + (file.truncated ? ' · 只显示前 1 MB' : '')
+      // Only whole text files can be edited here; a file shown in part would be cut short by saving it.
+      if (file.kind === 'text' && !file.truncated) { fileOpen.text = { value: file.text, stamp: file.stamp }; byId('file-edit').hidden = false }
       if (file.kind === 'text') {
         const box = elt('div', 'preview-text')
         box.append(...file.text.split('\n').map(line => elt('div', '', line || ' ')))
@@ -362,7 +411,7 @@ export function initDesk(app) {
       if (!previewDirty) { byId('preview-command').value = data.preview?.command ?? ''; byId('preview-url').value = data.preview?.url ?? '' }
       if (search.value.trim()) filterRoom()
     },
-    roomChanged() { byId('files-tree').replaceChildren(); byId('file-view').hidden = true; fileOpen = null; gitLoaded = false; foldersDirty = contextDirty = previewDirty = false },
+    roomChanged() { stopEdit(); byId('files-tree').replaceChildren(); byId('file-view').hidden = true; fileOpen = null; gitLoaded = false; foldersDirty = contextDirty = previewDirty = false },
     lock(locked) {
       for (const id of ['workspace-save', 'workspace-default', 'folder-pick', 'isolation', 'context-save', 'schedule-save']) byId(id).disabled = locked
     },
