@@ -51,6 +51,7 @@ export function attachmentSection(attachments) {
   const parts = attachments.map(item => {
     if (item.missing) return '- ' + item.name + '（文件已不在了）'
     if (item.sent) return '- ' + item.name + '（' + (item.image ? '图片' : 'PDF') + '，已随这条消息一起发给你）'
+    if (item.view) return '- ' + item.name + '（' + item.kind + '，放在 ' + item.view + '。消息里只能带文字，请用 view_file 打开这个路径来看；这一轮允许你打开它）'
     if (typeof item.text === 'string') return '【附件：' + (item.ref ?? item.name) + '】\n```\n' + item.text + '\n```' + (item.truncated ? '\n（文件较长，只附了开头部分）' : '')
     return '- ' + item.name + '（' + (item.image ? '图片' : '文件') + '，你这里看不到内容；保存在 ' + item.path + '）'
   })

@@ -5,10 +5,10 @@
 // model before it has read any message; nothing is sent unless that model equals the manual choice.
 import { execFile, spawn } from 'node:child_process'
 import { appendFileSync, constants } from 'node:fs'
-import { access, lstat, mkdir, mkdtemp, readdir, readlink, rm, symlink, unlink, writeFile } from 'node:fs/promises'
+import { access, copyFile, lstat, mkdir, mkdtemp, readdir, readlink, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir, userInfo } from 'node:os'
-import { isAbsolute, join, normalize } from 'node:path'
+import { basename, isAbsolute, join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { compose } from '../prompt.mjs'
 
@@ -94,9 +94,9 @@ export const launchArguments = ({ selection, useCredits = false, conversationId,
 // Headless agy denies, before running it, any tool that needs a permission not allowed here; the private
 // home has no allow-rules of its own. Only Pacer's progress report is allowed.
 const pacerAllow = Object.freeze(['mcp(codex-pacer_pacer_progress/report_progress)'])
-// One text block per message (agy refuses anything else); the image list stays empty.
-export const userMessage = (text, images = []) => JSON.stringify({ event: 'user', message: { role: 'user', content: [
-  ...images.map(image => ({ type: 'image', source: { type: 'base64', media_type: image.type, data: image.data } })), { type: 'text', text }] } }) + '\n'
+// One text block per message: agy refuses anything else ("must contain exactly 1 text content block"), so the
+// message is text only. Pictures and PDFs reach Neon through agy's own view_file tool instead (see showable).
+export const userMessage = text => JSON.stringify({ event: 'user', message: { role: 'user', content: [{ type: 'text', text }] } }) + '\n'
 
 const blocked = (code, reason, facts = {}) => ({ provider: 'neon', state: 'blocked', code, reason, facts })
 // system_message is the zero-length note agy inserts after the user's message when it continues a conversation.
@@ -104,6 +104,8 @@ const plainSteps = ['user_input', 'agent_response', 'finish', 'system_message']
 // agy reports each tool as a step of type "tool". Only file tools are let through, and only inside the room's folder.
 const readTools = ['read_file', 'view_file', 'view_file_outline', 'list_dir', 'list_directory', 'find_by_name', 'grep_search', 'search_files']
 const writeTools = ['write_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'edit_file', 'create_file']
+// The tools agy opens a picture or a PDF with; the model then sees the file itself, not a description of it.
+const viewTools = ['view_file', 'read_file']
 const toolsFor = level => level === 'read' ? readTools : level === 'write' ? [...readTools, ...writeTools]
   : level === 'ask' ? [...readTools, ...writeTools, 'run_command'] : []
 const verbFor = name => writeTools.includes(name) ? '写入' : name === 'read_file' || name === 'view_file' || name === 'view_file_outline' ? '读取' : '查看'
@@ -288,28 +290,55 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
     return {
       provider: 'neon', taskId, opId, model: selection.model, effort: selection.effort, nativeSessionId: conversationId,
       selectionEvidence: { model: 'session', effort: 'session' }, resumed: facts.resumed,
-      execute: ({ text, handoffs, context, onText, onStopped, mentions, askedBy, roles, memory, review, persona, names, approve, onSteerReady, signal,
+      execute: async ({ text, handoffs, context, onText, onStopped, mentions, askedBy, roles, memory, review, persona, names, approve, onSteerReady, signal,
         attachments = [], plan = false, revised }) => {
         const reply = { taskId, opId, nativeSessionId: conversationId }
         if (used) return { ...reply, stopped: '同一许可不能发送两次' }
         used = true
-        // agy's headless input takes exactly one text block (its own error says so), so images and PDFs are
-        // named with where they are; text files go in the text. Verified with a real turn (#426-#430).
-        const images = []
-        const listed = attachments.map(item => item.image ? { ...item, image: true } : item.pdf ? { ...item, pdf: undefined } : item)
-        return runTurn({ link, conversationId, prompt: compose({ seat: 'neon', scope, text, handoffs, context, fresh: !facts.resumed, access: files, mentions, askedBy, roles, memory, review, persona, names,
-          attachments: listed, plan, revised }), images, signal, facts, onText, files,
-          approve, onSteerReady, onStopped, ...extra }).then(turn => turn.ok
-          ? { ...reply, model: selection.model, effort: selection.effort, text: turn.text, route: turn.route, activity: turn.activity,
-            selectionEvidence: { model: 'session', effort: 'session' }, ...(turn.steerMissed?.length ? { steerMissed: turn.steerMissed } : {}) }
-          : { ...reply, stopped: turn.reason, route: turn.route, activity: turn.activity, ...(turn.steerMissed?.length ? { steerMissed: turn.steerMissed } : {}) })
+        const shown = await showable(attachments)
+        try {
+          const turn = await runTurn({ link, conversationId, prompt: compose({ seat: 'neon', scope, text, handoffs, context, fresh: !facts.resumed, access: files, mentions, askedBy, roles, memory, review, persona, names,
+            attachments: shown.listed, plan, revised }), signal, facts, onText, files, viewing: shown.paths,
+            approve, onSteerReady, onStopped, ...extra })
+          return turn.ok
+            ? { ...reply, model: selection.model, effort: selection.effort, text: turn.text, route: turn.route, activity: turn.activity,
+              selectionEvidence: { model: 'session', effort: 'session' }, ...(turn.steerMissed?.length ? { steerMissed: turn.steerMissed } : {}) }
+            : { ...reply, stopped: turn.reason, route: turn.route, activity: turn.activity, ...(turn.steerMissed?.length ? { steerMissed: turn.steerMissed } : {}) }
+        } finally { await shown.cleanup() }
       },
     }
   }
 
-  function runTurn({ link, conversationId, prompt, images = [], signal, facts, onText, files = { level: 'text' }, approve, onSteerReady, onStopped,
+  // agy's headless input takes exactly one text block, but its own view_file tool shows the model a picture or a
+  // PDF as it is. Each one attached to this turn is copied into a folder of this turn under the seat's working
+  // folder (agy's workspace), and the turn lets Neon open exactly those copies, whatever its file access; the
+  // folder is removed when the turn ends. Text files go in the text; anything else is named with where it is.
+  async function showable(attachments) {
+    const plain = item => ({ ...item, image: item.image ? true : undefined, pdf: undefined })
+    const picks = attachments.filter(item => (item.image || item.pdf) && typeof item.path === 'string')
+    if (!picks.length) return { listed: attachments.map(plain), paths: [], cleanup: async () => {} }
+    const inbox = join(cwd, 'inbox')
+    await mkdir(inbox, { recursive: true, mode: 0o700 })
+    const folder = await mkdtemp(join(inbox, 'turn-'))
+    const copies = new Map()
+    for (const [index, item] of picks.entries()) {
+      const target = join(folder, (index + 1) + '-' + (basename(String(item.name ?? '')).replace(/[\x00-\x1f\x7f]/g, '') || 'file'))
+      try { await copyFile(item.path, target); copies.set(item, target) } catch {}
+    }
+    return {
+      listed: attachments.map(item => copies.has(item)
+        ? { name: item.name, type: item.type, size: item.size, view: copies.get(item), kind: item.image ? '图片' : 'PDF' } : plain(item)),
+      paths: [...copies.values()],
+      cleanup: () => rm(folder, { recursive: true, force: true }).catch(() => {}),
+    }
+  }
+
+  function runTurn({ link, conversationId, prompt, signal, facts, onText, files = { level: 'text' }, viewing = [], approve, onSteerReady, onStopped,
     gate, home, reading, model }) {
     const withinRoom = path => (files.folders?.length ? files.folders : files.workspace ? [files.workspace] : []).some(folder => within(path, folder))
+    // Opening one of this turn's attached pictures or PDFs (and nothing else) with view_file or read_file.
+    const viewsAttachment = (name, paths) => viewTools.includes(name) && paths?.length > 0 &&
+      paths.every(path => isAbsolute(path) && viewing.includes(normalize(path)))
     return new Promise(resolve => {
       let settled = false, liveStep = null, liveText = '', timer
       const activity = []
@@ -334,6 +363,7 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
         if (name === 'call_mcp_tool') {
           return args.ToolName === 'report_progress' && /pacer/i.test(String(args.ServerName ?? '')) ? { decision: 'allow' } : deny(name, '只放行 Pacer 的进度上报')
         }
+        if (viewsAttachment(name, toolPaths({ parameters: args }))) return { decision: 'allow' }
         if (files.level === 'text') return deny(name, '这一席只回文字')
         const paths = toolPaths({ parameters: args }) ?? []
         const inside = Boolean(files.workspace) && paths.every(path => withinRoom(path)) &&
@@ -435,6 +465,12 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
             if (body.state === 'ERROR') activity.push('报告进度（Pacer）失败')
             return
           }
+          if (body.step_type === 'tool' && viewsAttachment(body.tool_name, toolPaths(body.tool_info))) {
+            const names = toolPaths(body.tool_info).map(path => basename(path).replace(/^\d+-/, '')).join('、')
+            if (body.state === 'DONE') activity.push(('查看附件 ' + names).slice(0, 300))
+            if (body.state === 'ERROR') activity.push(('失败：查看附件 ' + names).slice(0, 300))
+            return
+          }
           if (body.step_type === 'tool' && tools.includes(body.tool_name) && !refused.get(body.tool_name)) {
             const paths = toolPaths(body.tool_info)
             if (!paths || paths.some(path => !withinRoom(path))) return finish('基米氖试图访问工作文件夹以外的位置（' + body.tool_name + '）')
@@ -477,7 +513,7 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
       if (signal?.aborted) return cancel()
       signal?.addEventListener('abort', cancel, { once: true })
       if (link.closed) return finish('官方 agy 进程中断，远端结果未知')
-      link.write(userMessage(prompt, images))
+      link.write(userMessage(prompt))
     })
   }
   // The models this Google login offers, as listed by `agy models`. Only IDs that carry their reasoning

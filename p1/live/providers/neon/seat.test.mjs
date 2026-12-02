@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
-import { mkdtemp, readFile, readdir, readlink, rm, symlink } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { cleanEnvironment, createNeonSeat, launchArguments, preparePrivateHome, quotaFrom, userMessage, validSelection } from './seat.mjs'
@@ -38,7 +38,7 @@ function fakeAgy(changes = {}) {
         if (changes.hang) continue
         const step = body => send({ event: 'step_update', step_update: { conversation_id: changes.otherConversation ?? conversation, ...body } })
         step({ step_index: 0, state: 'DONE', step_type: 'user_input' })
-        for (const extra of changes.steps ?? []) step(extra)
+        for (const extra of changes.stepsFor?.(log.inputs.at(-1)) ?? changes.steps ?? []) step(extra)
         step({ step_index: 1, state: 'ACTIVE', step_type: 'agent_response', text_delta: '收' })
         step({ step_index: 1, state: 'ACTIVE', step_type: 'agent_response', text_delta: '到' })
         step({ step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: '\n' })
@@ -333,4 +333,56 @@ test('at the ask level an edit or command that ran without an approval in this t
   const result = await permit.execute({ text: '测试', handoffs: [], approve: async () => true })
   await report.dispose()
   assert.match(result.stopped, /未经批准执行了 run_command/)
+})
+
+test('a picture or PDF attached to the turn is opened with agy\'s view_file, whatever the access; nothing else is', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'airoom-neon-attach-'))
+  t.after(() => rm(dir, { force: true, recursive: true }))
+  const picture = join(dir, '设计稿.png')
+  const paper = join(dir, '说明.pdf')
+  await writeFile(picture, Buffer.from('89504e47', 'hex'))
+  await writeFile(paper, '%PDF-1.4\n')
+  const attachments = [
+    { name: '设计稿.png', type: 'image/png', size: 4, path: picture, image: { type: 'image/png', data: 'iVBORw==' } },
+    { name: '说明.pdf', type: 'application/pdf', size: 9, path: paper, pdf: { data: 'JVBERg==' } },
+    { name: 'notes.txt', type: 'text/plain', size: 2, path: join(dir, 'notes.txt'), text: 'hi', truncated: false }]
+  const shownIn = input => [...input.message.content[0].text.matchAll(/放在 (.+?)。消息里/g)].map(match => match[1])
+
+  // Text only: the copies may be opened, the originals and anything else may not.
+  const double = fakeAgy({ hang: true })
+  const { seat, cwd } = await seatWith(t, double)
+  const report = await seat.probe({ selection })
+  const env = double.log.spawns.at(-1).options.env
+  const permit = await report.authorize({ taskId: 'T', opId: 'T/neon', selection })
+  const controller = new AbortController()
+  const running = permit.execute({ text: '看看附件', handoffs: [], signal: controller.signal, attachments })
+  for (let i = 0; i < 200 && !double.log.inputs.length; i++) await new Promise(resolve => setTimeout(resolve, 10))
+  const content = double.log.inputs[0].message.content
+  assert.deepEqual(content.map(block => block.type), ['text'])
+  const shown = shownIn(double.log.inputs[0])
+  assert.equal(shown.length, 2)
+  assert.ok(shown.every(path => path.startsWith(join(cwd, 'inbox') + '/')))
+  assert.equal(await readFile(shown[0], 'hex'), '89504e47')
+  assert.match(content[0].text, /设计稿\.png（图片，放在 [\s\S]*说明\.pdf（PDF，放在 [\s\S]*【附件：notes\.txt】/)
+  const answers = []
+  for (const call of [{ name: 'view_file', args: { AbsolutePath: shown[0] } }, { name: 'read_file', args: { AbsolutePath: shown[1] } },
+    { name: 'view_file', args: { AbsolutePath: picture } }, { name: 'view_file', args: { AbsolutePath: shown[0] + '/../../x' } },
+    { name: 'write_to_file', args: { TargetFile: shown[0] } }, { name: 'list_dir', args: { DirectoryPath: join(cwd, 'inbox') } }]) {
+    answers.push((await hook(env, 'tool', { toolCall: call })).decision)
+  }
+  assert.deepEqual(answers, ['allow', 'allow', 'deny', 'deny', 'deny', 'deny'])
+  controller.abort()
+  await running
+  await report.dispose()
+  assert.deepEqual(await readdir(join(cwd, 'inbox')), [], 'the copies are removed when the turn ends')
+
+  // A view_file step on one of them is part of the reply, not a forbidden tool.
+  const viewed = fakeAgy({ stepsFor: input => [{ step_index: 1, state: 'DONE', step_type: 'tool', tool_name: 'view_file',
+    tool_info: JSON.stringify({ name: 'view_file', parameters: { AbsolutePath: shownIn(input)[0] } }) }] })
+  const second = await seatWith(t, viewed)
+  const report2 = await second.seat.probe({ selection })
+  const result = await (await report2.authorize({ taskId: 'T', opId: 'T/neon', selection })).execute({ text: '看看附件', handoffs: [], attachments })
+  await report2.dispose()
+  assert.equal(result.text, '收到', result.stopped)
+  assert.ok(result.activity.includes('查看附件 设计稿.png'))
 })

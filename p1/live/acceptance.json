@@ -89,8 +89,8 @@
   "through_the_room": {
    "claude": 25,
    "codex": 21,
-   "neon": 24,
-   "total": 70,
+   "neon": 25,
+   "total": 71,
    "ledger": "p1/live/state/room.sqlite, room 测试记录 (not in git)",
    "note": "Claude includes two routing calls and one room-summary call on claude-haiku-5-5 (low)."
   },
@@ -300,12 +300,17 @@
   {
    "what": "Picture attachment to each seat",
    "ledger": "#418-#430",
-   "result": "Claude (image block) and Codex (local image) read the words on the picture; Neon failed because agy headless input takes exactly one text block, so Neon now gets the file name only"
+   "result": "Claude (image block) and Codex (local image) read the words on the picture; Neon failed because agy headless input takes exactly one text block (fixed in #433-#437)"
   },
   {
    "what": "Room summary by the small model",
    "ledger": "#431",
    "result": "claude-haiku-5-5 folded the record up to #411 into the sectioned summary"
+  },
+  {
+   "what": "Picture and PDF to Neon through agy's own view_file",
+   "ledger": "#433-#437",
+   "result": "Neon opened the per-turn copies with view_file and read the words on both; no credits, model unchanged"
   }
  ],
  "evidence": "p1/live/real-evidence.json",
@@ -315,7 +320,6 @@
   "Neon's mid-reply words arrive only before its next model call; a single-call reply gets them as the next message.",
   "Voice input has not been tried with a real voice; on-device zh-CN recognition is available on this Mac.",
   "The preview frame in the app and creating a pull request were not tried for real.",
-  "Neon cannot see picture or PDF attachments (agy headless input takes one text block).",
   "Options for each item are in docs/OPEN-ISSUES.md."
  ]
 }
