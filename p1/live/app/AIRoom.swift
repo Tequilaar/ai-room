@@ -52,11 +52,29 @@ final class RoomApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
     return .terminateNow
   }
 
+  private func isRoomFolder(_ url: URL) -> Bool {
+    FileManager.default.fileExists(atPath: url.appendingPathComponent("start.mjs").path) &&
+      FileManager.default.fileExists(atPath: url.appendingPathComponent("room.mjs").path)
+  }
+
+  // The folder holding start.mjs: from the environment, a folder picked earlier, or the one recorded at build time.
+  // If none is there any more (the project moved), ask once and remember the answer.
   private func projectFolder() -> URL? {
     let configured = Bundle.main.object(forInfoDictionaryKey: "AIRoomLiveFolder") as? String
-    let candidates = [ProcessInfo.processInfo.environment["AIROOM_LIVE_FOLDER"], configured].compactMap { $0 }
-    return candidates.map { URL(fileURLWithPath: $0) }
-      .first { FileManager.default.fileExists(atPath: $0.appendingPathComponent("start.mjs").path) }
+    let remembered = UserDefaults.standard.string(forKey: "AIRoomLiveFolder")
+    let candidates = [ProcessInfo.processInfo.environment["AIROOM_LIVE_FOLDER"], remembered, configured].compactMap { $0 }
+    if let found = candidates.map({ URL(fileURLWithPath: $0) }).first(where: isRoomFolder) { return found }
+    if ProcessInfo.processInfo.environment["AIROOM_SNAPSHOT"] != nil { return nil }
+    let panel = NSOpenPanel()
+    panel.message = "找不到 AI Room。请选择项目里的 p1/live 文件夹（里面有 start.mjs）。"
+    panel.canChooseFiles = false
+    panel.canChooseDirectories = true
+    panel.allowsMultipleSelection = false
+    guard panel.runModal() == .OK, let url = panel.url else { return nil }
+    let folder = isRoomFolder(url) ? url : url.appendingPathComponent("p1/live")
+    guard isRoomFolder(folder) else { return nil }
+    UserDefaults.standard.set(folder.path, forKey: "AIRoomLiveFolder")
+    return folder
   }
 
   private func nodeBinary() -> String? {
@@ -112,6 +130,20 @@ final class RoomApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
     parts?.fragment = nil
     origin = parts?.url
     web.load(URLRequest(url: entry))
+  }
+
+  // Self-check: AIROOM_SNAPSHOT=/path.png opens the room, saves what the window shows, and quits.
+  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    guard origin != nil, let path = ProcessInfo.processInfo.environment["AIROOM_SNAPSHOT"] else { return }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+      webView.takeSnapshot(with: nil) { image, _ in
+        if let image, let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff),
+           let png = bitmap.representation(using: .png, properties: [:]) {
+          try? png.write(to: URL(fileURLWithPath: path))
+        }
+        NSApp.terminate(nil)
+      }
+    }
   }
 
   private func showMessage(_ title: String, detail: String) {

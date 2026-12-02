@@ -2,8 +2,6 @@ import { renderMarkdown } from './markdown.js'
 
 const seats = ['neon', 'claude', 'codex']
 const names = { yan: 'Yan', neon: '基米氖', claude: 'Claude', codex: 'Codex', system: '系统' }
-const letters = { yan: 'Y', neon: '氖', claude: 'C', codex: 'X' }
-const roles = { yan: '房间使用者', neon: '整理需求', claude: '执行', codex: '验收' }
 const states = {
   ready: '就绪', running: '运行中', blocked: '已阻断', interrupted_needs_review: '结果待核对',
   completed: '已完成', aborted: '已中止', unavailable: '不可用', unverified: '尚未核实',
@@ -14,7 +12,16 @@ const kinds = {
   credits: '额度设置', auto: '主动发言设置', skipped: '本轮未参与', session: '会话', dispatch: '派发',
   queued: '排队', unqueued: '取消排队', notice: '房间提示', access: '权限设置', workspace: '工作文件夹', mentions: '互相点名设置', intent: '派发意图', receipt: '回执', artifact: '产物', handoff: '交接',
   blocked: '已阻断', interrupted: '中断', recovered: '恢复核对', resume: '核对后继续', pause: '暂停派发', abort: '中止',
-  complete: '完成', completed: '完成', decision: '决定', task_started: '任务开始'
+  complete: '完成', completed: '完成', decision: '决定', task_started: '任务开始',
+  roles: '分工设置', router: '分派设置', routed: '自动分派'
+}
+// Conversation records get a full body; the room's own bookkeeping is one line each.
+const talk = new Set(['original', 'message', 'artifact', 'queued'])
+const alerts = new Set(['blocked', 'interrupted', 'notice', 'routed', 'recovered'])
+const tabs = ['seats', 'roles', 'room', 'detail']
+const store = {
+  get(key) { try { return localStorage.getItem(key) } catch { return null } },
+  set(key, value) { try { localStorage.setItem(key, value) } catch { /* Storage is optional. */ } },
 }
 const closed = new Set(['completed', 'aborted'])
 const active = new Set(['ready', 'running'])
@@ -34,6 +41,8 @@ const accessLabels = { text: '只回文字', read: '可读工作文件夹', writ
 const seatFields = new Map()
 const rosterLines = new Map()
 let snapshot = null
+let rolesDirty = false
+let routerDirty = false
 let inspectedSeq = null
 let busy = false
 let reading = false
@@ -92,25 +101,49 @@ function fieldLabel(seat, field, title) {
   return [label, input]
 }
 
+function showTab(name) {
+  for (const tab of tabs) {
+    byId('tab-' + tab).setAttribute('aria-selected', String(tab === name))
+    byId('panel-' + tab).hidden = tab !== name
+  }
+}
+
+const roleName = seat => {
+  const part = snapshot?.roles?.parts?.[seat]
+  if (!part) return ''
+  return snapshot.roles.order.includes(seat) ? part.split('：')[0] : '不在接力中'
+}
+
 function initSeats() {
-  for (const seat of ['yan', ...seats]) {
+  for (const seat of seats) {
     const row = elt('li')
-    const avatar = elt('span', 'avatar ' + seat, letters[seat])
-    avatar.setAttribute('aria-hidden', 'true')
-    const info = elt('div', 'roster-text')
-    const detail = elt('small', '', roles[seat])
-    info.append(elt('b', '', names[seat]), detail)
-    row.append(avatar, info)
+    const button = elt('button', 'seat-row')
+    button.type = 'button'
+    button.dataset.seat = seat
+    button.setAttribute('aria-label', names[seat] + ' 席位设置')
+    const line = elt('span', 'seat-line')
+    const state = elt('span', 'seat-state', '…')
+    line.append(elt('span', 'seat-dot'), elt('b', '', names[seat]), state)
+    const role = elt('span', 'seat-sub')
+    const model = elt('span', 'seat-sub mono')
+    const quota = elt('span', 'seat-sub')
+    button.append(line, role, model, quota)
+    button.addEventListener('click', () => {
+      showTab('seats')
+      byId('settings-' + seat).scrollIntoView({ block: 'start' })
+    })
+    row.append(button)
     byId('roster').append(row)
-    rosterLines.set(seat, detail)
+    rosterLines.set(seat, { state, role, model, quota })
   }
   for (const seat of seats) {
     const form = elt('form', 'seat-form')
     form.id = 'settings-' + seat
+    form.dataset.seat = seat
     const heading = elt('h3', '', names[seat])
     const selected = elt('small')
     selected.id = 'selected-' + seat
-    const provider = elt('small')
+    const provider = elt('small', 'provider')
     provider.id = 'provider-' + seat
     const [modelLabel, model] = fieldLabel(seat, 'model-text', '完整型号')
     const [effortLabel, effort] = fieldLabel(seat, 'effort-text', '推理档位')
@@ -121,21 +154,21 @@ function initSeats() {
     effortLabel.append(effortPick)
     const catalogLine = elt('div', 'seat-foot catalog-line')
     const catalogNote = elt('small')
-    const reload = elt('button', 'quiet small', '重新读取型号')
+    const reload = elt('button', 'small', '重新读取型号')
     reload.type = 'button'
     reload.id = 'catalog-' + seat
     reload.addEventListener('click', () => loadCatalog(seat, true))
     catalogLine.append(catalogNote, reload)
     const quota = elt('small', 'quota')
     quota.id = 'quota-' + seat
-    const save = elt('button', 'quiet', '保存选择')
+    const save = elt('button', '', '保存选择')
     save.type = 'submit'
     save.id = 'save-' + seat
     save.disabled = true
     save.setAttribute('aria-label', '保存' + names[seat] + '选择')
     const foot = elt('div', 'seat-foot')
     foot.append(effortLabel, save)
-    const creditsLine = elt('label', 'credits-line')
+    const creditsLine = elt('label', 'check')
     const credits = elt('input')
     credits.type = 'checkbox'
     credits.id = 'credits-' + seat
@@ -146,7 +179,7 @@ function initSeats() {
     const sessionLine = elt('div', 'seat-foot')
     const session = elt('small')
     session.id = 'session-' + seat
-    const fresh = elt('button', 'quiet', '开新会话')
+    const fresh = elt('button', 'small', '开新会话')
     fresh.type = 'button'
     fresh.id = 'fresh-' + seat
     fresh.disabled = true
@@ -161,14 +194,14 @@ function initSeats() {
     accessPick.append(...Object.entries(accessLabels).map(([value, text]) => option(value, text)))
     accessPick.addEventListener('change', () => mutate({ type: 'access', seat, level: accessPick.value }))
     accessLabel.append(accessPick)
-    const autoLine = elt('label', 'credits-line')
+    const autoLine = elt('label', 'check')
     const autoBox = elt('input')
     autoBox.type = 'checkbox'
     autoBox.id = 'auto-' + seat
     autoBox.disabled = true
     autoBox.setAttribute('aria-label', names[seat] + ' 群聊发言时主动参与')
     autoLine.append(autoBox, elt('span', '', '群聊发言时主动参与'))
-    form.append(heading, selected, provider, quota, modelLabel, foot, catalogLine, accessLabel, sessionLine, autoLine, elt('small', '', autoNote), creditsLine, creditsNote)
+    form.append(heading, provider, selected, quota, modelLabel, foot, catalogLine, accessLabel, sessionLine, autoLine, elt('small', '', autoNote), creditsLine, creditsNote)
     byId('settings').append(form)
     const fields = { model, effort, modelPick, effortPick, catalogNote, reload, quota, auto: autoBox, access: accessPick, useList: false,
       selected, provider, save, credits, session, fresh, dirty: false }
@@ -279,10 +312,20 @@ function updateButtons() {
   const halted = hasOpenTask && !working
   byId('recipient').disabled = locked
   // While a task runs, a new request waits in line; a stopped task is closed by the new request.
-  const target = single ? '@' + names[recipient] + ' 单席召请' : '@基米氖 开始接力'
-  byId('start').textContent = working ? '排队：' + target : halted && !(task.state === 'blocked' && !task.opId && single && recipient !== task.seat)
-    ? target + '（取代当前任务）' : target
-  byId('start').disabled = locked || blank || (!single && recipient !== 'relay')
+  const routing = Boolean(snapshot?.routing)
+  if (recipient === 'route') {
+    byId('start').textContent = routing ? '正在分派上一条…' : '自动分派' + (working ? '（结果排队）' : halted ? '（取代当前任务）' : '')
+  } else {
+    const first = (snapshot?.roles?.order ?? seats)[0]
+    const target = single ? '@' + names[recipient] + ' 单席召请' : '@' + names[first] + ' 开始接力'
+    byId('start').textContent = working ? '排队：' + target : halted && !(task.state === 'blocked' && !task.opId && single && recipient !== task.seat)
+      ? target + '（取代当前任务）' : target
+  }
+  byId('start').disabled = locked || blank || (!single && recipient !== 'relay' && recipient !== 'route') || (recipient === 'route' && routing)
+  for (const field of byId('roles-form').elements) field.disabled = locked
+  for (const field of byId('router-form').elements) field.disabled = locked
+  byId('roles-save').disabled = locked || !rolesDirty
+  byId('router-save').disabled = locked || !routerDirty
   byId('note').disabled = locked || blank
   const autoSeats = seats.filter(seat => snapshot?.auto?.[seat])
   byId('note').textContent = !autoSeats.length || halted ? '发言' : (working ? '发言（讨论排队）· ' : '发言 · ') + autoSeats.map(seat => names[seat]).join('、') + ' 可回应'
@@ -330,6 +373,13 @@ function showTask(task) {
   reason.hidden = !reason.textContent
 }
 
+function showRouting(data) {
+  const box = byId('routing')
+  const about = data.routing && data.events.find(event => event.event_id === data.routing.eventId)
+  box.hidden = !data.routing
+  box.textContent = data.routing ? '正在自动分派' + (about ? ' #' + about.seq : '') + '（' + names[data.routing.seat] + ' 判断）' : ''
+}
+
 function renderInspector(event) {
   const target = byId('inspection-body')
   target.replaceChildren()
@@ -345,7 +395,7 @@ function renderInspector(event) {
   for (const ref of new Set([...(event.refs ?? []), ...(event.handoff_refs ?? [])])) {
     const source = snapshot.events.find(e => e.event_id === ref)
     if (!source) continue
-    const link = elt('button', 'quiet ref', '查看依据 #' + source.seq + ' · ' + (kinds[source.kind] ?? source.kind))
+    const link = elt('button', 'small ref', '查看依据 #' + source.seq + ' · ' + (kinds[source.kind] ?? source.kind))
     link.type = 'button'
     link.addEventListener('click', () => {
       const row = byId('events').querySelector('[data-seq="' + source.seq + '"]')
@@ -391,7 +441,7 @@ function eventBody(event) {
 function showRooms(data) {
   const list = byId('room-list')
   const rooms = data.rooms?.list ?? []
-  list.closest('aside').querySelector('h2').hidden = list.hidden = byId('new-room').hidden = !rooms.length
+  list.closest('.rail-block').hidden = !rooms.length
   list.replaceChildren(...rooms.map(room => {
     const item = elt('li')
     const button = elt('button', 'room-button', room.name)
@@ -402,7 +452,8 @@ function showRooms(data) {
     return item
   }))
   const here = rooms.find(room => room.id === data.rooms?.current)
-  byId('room-title').textContent = here ? here.name : '四席协作房间'
+  byId('room-title').textContent = here ? here.name : 'AI Room'
+  document.title = here ? here.name + ' · AI Room' : 'AI Room'
 }
 
 function showQueue(data) {
@@ -413,7 +464,7 @@ function showQueue(data) {
     const item = elt('li')
     const who = entry.request.type === 'ask' ? '@' + names[entry.request.seat] : entry.request.type === 'round' ? '讨论' : '三席接力'
     const from = entry.mentionedBy ? '（' + names[entry.mentionedBy.seat] + ' 点名）' : ''
-    const cancel = elt('button', 'quiet small', '取消')
+    const cancel = elt('button', 'small', '取消')
     cancel.type = 'button'
     cancel.addEventListener('click', () => mutate({ type: 'unqueue', id: entry.id }))
     item.append(elt('span', '', (i + 1) + '. ' + who + from + '：' + entry.request.text.slice(0, 80)), cancel)
@@ -440,9 +491,10 @@ function renderEvents(events) {
   if (!events.some(event => event.seq === inspectedSeq)) inspectedSeq = last?.seq ?? null
   const rows = document.createDocumentFragment()
   for (const event of events) {
-    const item = elt('li', 'event-item')
+    const sys = !talk.has(event.kind)
+    const item = elt('li', 'event-item' + (sys ? ' sys' : '') + (alerts.has(event.kind) ? ' alert' : ''))
     item.dataset.kind = event.kind
-    item.dataset.actor = event.actor ?? ''
+    item.dataset.actor = event.actor ?? event.seat ?? ''
     const action = elt('button', 'event')
     action.type = 'button'
     action.dataset.seq = event.seq
@@ -450,23 +502,66 @@ function renderEvents(events) {
     action.setAttribute('aria-pressed', String(inspectedSeq === event.seq))
     const head = elt('span', 'event-head')
     const label = event.kind === 'original' && event.fromQueue ? '开始排队的请求'
+      : event.kind === 'original' && event.fromMessage ? '自动分派'
       : event.kind === 'original' && event.scope === 'round' ? '群聊发言'
       : event.kind === 'original' && event.mentionedBy ? names[event.mentionedBy.seat] + ' 点名 ' + names[event.seat]
       : event.kind === 'original' && event.scope === 'single' ? '点名 ' + names[event.seat]
+      : event.kind === 'original' ? '接力 · ' + (event.order ?? seats).map(seat => names[seat]).join(' → ')
       : event.kind === 'queued' ? '排队' + (event.request?.type === 'ask' ? ' · @' + names[event.request.seat] : event.request?.type === 'round' ? ' · 讨论' : ' · 接力')
       : event.kind === 'artifact' ? '回复' : kinds[event.kind] ?? event.kind
-    head.append(elt('span', 'seq', '#' + event.seq), elt('b', '', label),
-      elt('span', 'event-role', names[event.actor ?? event.seat] ?? event.actor ?? event.seat ?? ''))
+    head.append(elt('span', 'seq', '#' + event.seq), elt('span', 'event-role', names[event.actor ?? event.seat] ?? event.actor ?? event.seat ?? ''),
+      elt('b', '', label))
+    if (sys) head.append(elt('span', 'event-text', event.text ?? ''))
     if (event.at) head.append(elt('span', 'event-time', clock(event.at)))
     action.append(head)
-    item.append(action, eventBody(event))
+    item.append(action)
+    if (!sys) item.append(eventBody(event))
     rows.append(item)
   }
   list.replaceChildren(rows)
   byId('empty-events').hidden = events.length !== 0
-  byId('empty-events').textContent = '此房间还没有群聊记录。'
+  byId('empty-events').textContent = '此房间还没有记录。'
   byId('event-count').textContent = events.length + ' 条'
   renderInspector(events.find(event => event.seq === inspectedSeq))
+}
+
+// Fill the hand-off settings from the room unless the person is editing them.
+function fillRoles(data) {
+  const presets = data.presets ?? {}
+  const pick = byId('roles-preset')
+  pick.replaceChildren(...Object.entries(presets).map(([id, preset]) => option(id, preset.label)), option('custom', '自定义'))
+  const roles = data.roles
+  if (!roles) return
+  pick.value = presets[roles.preset] ? roles.preset : 'custom'
+  setOrder(roles.order)
+  for (const seat of seats) byId('part-' + seat).value = roles.parts[seat] ?? ''
+  byId('roles-note').textContent = '当前：' + roles.order.map(seat => names[seat]).join(' → ')
+}
+
+function setOrder(order) {
+  for (let i = 1; i <= 3; i++) {
+    const select = byId('order-' + i)
+    select.replaceChildren(...(i === 3 ? [option('', '—')] : []), ...seats.map(seat => option(seat, names[seat])))
+    select.value = order[i - 1] ?? ''
+  }
+}
+
+function fillRouter(data, keep = false) {
+  const router = data.router
+  if (!router) return
+  const seat = keep ? byId('router-seat').value : router.seat
+  if (!keep) {
+    byId('router-seat').value = router.seat
+    byId('router-model').value = router.model
+    byId('router-effort').value = router.effort
+  }
+  const items = data.catalogs?.[seat]?.items ?? []
+  byId('router-models').replaceChildren(...items.map(item => option(item.model, item.label ?? item.model)))
+  const model = items.find(item => item.model === byId('router-model').value)
+  byId('router-efforts').replaceChildren(...(model?.efforts ?? []).map(effort => option(effort, effort)))
+  const known = !items.length || Boolean(model)
+  byId('router-note').textContent = '当前：' + names[router.seat] + ' · ' + router.model + ' · ' + router.effort +
+    (known ? '' : '。这个型号不在该席的目录里，分派时会被该席的检查拦下。')
 }
 
 function validate(data) {
@@ -487,14 +582,17 @@ function apply(data, force = false) {
     inspectedSeq = null
     for (const f of seatFields.values()) f.dirty = false
     byId('workspace-path').dataset.dirty = ''
+    rolesDirty = routerDirty = false
   }
+  const thread = byId('thread')
+  const stick = !snapshot || thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80
   if (snapshot && data.revision < snapshot.revision) return
   const changed = !snapshot || snapshot.revision !== data.revision || force
   snapshot = data
   const simulated = data.mode === 'protocol-fixture'
   byId('mode').textContent = simulated ? '协议夹具 · 模拟接力' : '本机真实接入入口'
-  byId('mode').dataset.mode = data.mode
-  byId('mode-note').textContent = simulated ? '本次接力使用合成回执，不调用真实供应商。' : '各席位按当前接入状态派发。手选型号和档位后，仍需通过该席位的检验。'
+  byId('mode').dataset.mode = byId('mode-dot').dataset.mode = data.mode
+  byId('mode-note').textContent = simulated ? '合成回执，不调用真实供应商' : '各席直接调用本机官方客户端，发送前逐席检查'
   for (const seat of seats) {
     const profile = data.providers[seat]
     const selection = data.selections[seat]
@@ -521,7 +619,12 @@ function apply(data, force = false) {
     f.catalogNote.textContent = catalog?.error ? '型号目录：' + catalog.error + '（可手动输入）'
       : catalog ? '型号目录：' + catalog.items.length + ' 个，' + clock(catalog.at) + ' 读取' : '正在读取型号目录…'
     f.session.textContent = data.sessions?.[seat]?.continues ? '下次点名：接续上一轮会话，只补发未读发言' : '下次点名：开新会话，附上最近的房间记录'
-    rosterLines.get(seat).textContent = roles[seat] + ' · ' + (label ?? '状态未知')
+    const roster = rosterLines.get(seat)
+    roster.state.textContent = label ?? '状态未知'
+    roster.state.dataset.state = profile.state
+    roster.role.textContent = roleName(seat)
+    roster.model.textContent = choiceLabel(selection)
+    roster.quota.textContent = data.quotas?.[seat]?.quota ? '额度 ' + data.quotas[seat].quota : ''
     if (!f.dirty) {
       f.model.value = selection?.model ?? ''
       f.effort.value = selection?.effort ?? ''
@@ -530,16 +633,22 @@ function apply(data, force = false) {
     if (!catalog && !catalogRequested.has(seat)) queueMicrotask(() => loadCatalog(seat))
   }
   showTask(data.task)
+  showRouting(data)
   if (changed) renderEvents(data.events)
   showLive(data)
+  if (stick) thread.scrollTop = thread.scrollHeight
   showRooms(data)
   showQueue(data)
+  if (!rolesDirty) fillRoles(data)
+  fillRouter(data, routerDirty)
+  const order = data.roles?.order ?? seats
+  byId('recipient').querySelector('option[value=relay]').textContent = '接力 · ' + order.map(seat => names[seat]).join(' → ')
   byId('mentions').checked = data.mentions === true
   const path = byId('workspace-path')
   if (!path.dataset.dirty) path.value = data.workspaceInUse ?? ''
   byId('workspace-note').textContent = data.workspaceIsDefault ? '当前用的是这个房间的默认文件夹' : '当前用的是你指定的文件夹'
   clearTimeout(poll)
-  if (data.task && active.has(data.task.state) && !document.hidden) {
+  if (((data.task && active.has(data.task.state)) || data.routing) && !document.hidden) {
     poll = setTimeout(() => refresh(false), data.live ? 600 : 900)
   }
 }
@@ -619,15 +728,68 @@ async function mutate(command, success) {
 initSeats()
 byId('refresh').addEventListener('click', () => refresh(true))
 byId('task-text').addEventListener('input', updateButtons)
-byId('recipient').addEventListener('change', updateButtons)
+byId('recipient').addEventListener('change', () => {
+  store.set('ai-room:recipient', byId('recipient').value)
+  updateButtons()
+})
+{
+  const saved = store.get('ai-room:recipient')
+  if (saved && byId('recipient').querySelector('option[value="' + saved + '"]')) byId('recipient').value = saved
+}
+byId('task-text').addEventListener('keydown', event => {
+  if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey) || event.isComposing) return
+  event.preventDefault()
+  postText(event.shiftKey ? 'note' : 'start')
+})
+for (const tab of tabs) byId('tab-' + tab).addEventListener('click', () => showTab(tab))
+byId('compact').checked = store.get('ai-room:compact') === '1'
+byId('thread').classList.toggle('compact', byId('compact').checked)
+byId('compact').addEventListener('change', () => {
+  byId('thread').classList.toggle('compact', byId('compact').checked)
+  store.set('ai-room:compact', byId('compact').checked ? '1' : '0')
+})
+byId('roles-preset').addEventListener('change', () => {
+  const preset = snapshot?.presets?.[byId('roles-preset').value]
+  if (preset) {
+    setOrder(preset.order)
+    for (const seat of seats) byId('part-' + seat).value = preset.parts[seat] ?? ''
+  }
+  rolesDirty = true
+  updateButtons()
+})
+byId('roles-form').addEventListener('input', event => {
+  if (event.target === byId('roles-preset')) return
+  byId('roles-preset').value = 'custom'
+  rolesDirty = true
+  updateButtons()
+})
+byId('roles-form').addEventListener('submit', event => {
+  event.preventDefault()
+  const order = [1, 2, 3].map(i => byId('order-' + i).value).filter(Boolean)
+  const parts = Object.fromEntries(seats.map(seat => [seat, byId('part-' + seat).value.replace(/\s+/g, ' ').trim()]))
+  if (new Set(order).size !== order.length || order.length < 2) { byId('roles-note').textContent = '接力顺序需要 2 到 3 个不同的席位。'; return }
+  if (seats.some(seat => !parts[seat])) { byId('roles-note').textContent = '每席都要写一句职责。'; return }
+  mutate({ type: 'roles', preset: byId('roles-preset').value, order, parts }, () => { rolesDirty = false })
+})
+byId('router-form').addEventListener('input', event => {
+  routerDirty = true
+  if (event.target === byId('router-seat') && snapshot) fillRouter(snapshot, true)
+  updateButtons()
+})
+byId('router-form').addEventListener('submit', event => {
+  event.preventDefault()
+  const model = byId('router-model').value.trim(), effort = byId('router-effort').value.trim()
+  if (!model || !effort) { byId('router-note').textContent = '请填写型号和档位。'; return }
+  mutate({ type: 'router', seat: byId('router-seat').value, model, effort }, () => { routerDirty = false })
+})
 function postText(type) {
   const draft = byId('task-text')
   const original = draft.value
   if (byId(type).disabled) return
   const recipient = byId('recipient').value
-  if (type === 'start' && recipient !== 'relay' && !seats.includes(recipient)) return
-  const command = type === 'start' && seats.includes(recipient)
-    ? { type: 'ask', seat: recipient, text: original } : { type, text: original }
+  if (type === 'start' && !['relay', 'route', ...seats].includes(recipient)) return
+  const command = type === 'start' && seats.includes(recipient) ? { type: 'ask', seat: recipient, text: original }
+    : type === 'start' && recipient === 'route' ? { type: 'route', text: original } : { type, text: original }
   mutate(command, () => {
     if (draft.value === original) draft.value = ''
   })
@@ -659,6 +821,7 @@ byId('events').addEventListener('click', action => {
   const button = action.target.closest('li')?.querySelector('button[data-seq]')
   if (!button || !snapshot) return
   inspectedSeq = Number(button.dataset.seq)
+  showTab('detail')
   for (const b of byId('events').querySelectorAll('button[data-seq]')) {
     b.setAttribute('aria-pressed', String(b === button))
   }

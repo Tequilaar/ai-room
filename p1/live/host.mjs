@@ -50,6 +50,7 @@ const commands = {
   auto: ['type','revision','seat','enabled'], catalog: ['type','revision','seat','refresh'],
   access: ['type','revision','seat','level'], workspace: ['type','revision','path'], mentions: ['type','revision','enabled'],
   next: ['type','revision'], unqueue: ['type','revision','id'], newroom: ['type','revision','name'], openroom: ['type','revision','id'],
+  roles: ['type','revision','preset','order','parts'], router: ['type','revision','seat','model','effort'], route: ['type','revision','text'],
 }
 const shortText = (value, max) => typeof value === 'string' && value.length <= max && !/[\x00-\x1f\x7f]/.test(value)
 export function checkCommand(cmd) {
@@ -65,6 +66,10 @@ export function checkCommand(cmd) {
   if (cmd.type === 'workspace') return shortText(cmd.path, 1024)
   if (cmd.type === 'unqueue' || cmd.type === 'openroom') return shortText(cmd.id, 64) && cmd.id.length > 0
   if (cmd.type === 'newroom') return shortText(cmd.name, 40) && cmd.name.trim().length > 0
+  if (cmd.type === 'roles') return shortText(cmd.preset, 40) && Array.isArray(cmd.order) && cmd.order.length <= 3 &&
+    cmd.order.every(seat => ['neon','claude','codex'].includes(seat)) && cmd.parts && typeof cmd.parts === 'object' && !Array.isArray(cmd.parts) &&
+    Object.entries(cmd.parts).every(([seat, part]) => ['neon','claude','codex'].includes(seat) && shortText(part, 200))
+  if (cmd.type === 'router') return [cmd.model, cmd.effort].every(value => shortText(value, 160) && value.trim().length > 0)
   if (cmd.type === 'select') return [cmd.model,cmd.effort].every(v=>typeof v==='string' && v.trim().length && v.length<=160 && !/[\x00-\x1f\x7f]/.test(v))
   return !allowed.includes('text') || (typeof cmd.text === 'string' && cmd.text.trim().length > 0 && Buffer.byteLength(cmd.text) <= 48 * 1024)
 }

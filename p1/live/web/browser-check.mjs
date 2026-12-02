@@ -18,6 +18,8 @@ const seats = ['neon', 'claude', 'codex']
 const original = '  核对合成原文 <stage> 与 “引号”。\n第二行含保留空格。  '
 // One room record: its header button and its body. Clicking anywhere on it selects it.
 const eventButton = (page, kind) => page.locator('#events li[data-kind="' + kind + '"]')
+// The right column shows one tab at a time: 席位, 分工, 房间 or 详情.
+const tab = (page, name) => page.locator('#tab-' + name).click()
 
 async function openBrowser(profile) {
   const macChrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
@@ -41,6 +43,7 @@ async function visit(page, entry, mode) {
 // With a model catalogue the seat shows lists; without one (the offline production room) it falls back to text fields.
 async function choose(page, seat) {
   const { model, effort } = fixtureSelections[seat]
+  await tab(page, 'seats')
   await expect(page.locator('#catalog-' + seat)).toBeEnabled()
   if (await page.locator('#model-' + seat).isVisible()) {
     await page.locator('#model-' + seat).selectOption(model)
@@ -93,7 +96,8 @@ async function withSurface(server, profile, body) {
             catalog: ['refresh','revision','seat','type'], auto: ['enabled','revision','seat','type'],
             credits: ['allow','revision','seat','type'], reset: ['revision','seat','type'],
             access: ['level','revision','seat','type'], workspace: ['path','revision','type'], mentions: ['enabled','revision','type'],
-            next: ['revision','type'], unqueue: ['id','revision','type'], newroom: ['name','revision','type'], openroom: ['id','revision','type']
+            next: ['revision','type'], unqueue: ['id','revision','type'], newroom: ['name','revision','type'], openroom: ['id','revision','type'],
+            roles: ['order','parts','preset','revision','type'], router: ['effort','model','revision','seat','type'], route: ['revision','text','type']
           }[command.type]
           if (!fields || Object.keys(command).sort().join(',') !== fields.join(',') ||
               !Number.isSafeInteger(command.revision)) violations.push('unexpected command fields')
@@ -178,6 +182,7 @@ async function checkRelay(directory, profile) {
     await expect(eventButton(page,'receipt')).toHaveCount(3)
     // Replies are shown as Markdown: the synthetic reply starts with a level-two heading.
     await expect(page.locator('#events li[data-kind=artifact] .md-h2')).toHaveText(['需求清单','执行稿','验收报告'])
+    await tab(page,'seats')
     for (const seat of seats) await expect(page.locator('#model-' + seat)).toBeVisible()
     for (let i=0; i<seats.length; i++) {
       await eventButton(page,'artifact').nth(i).click()
@@ -300,6 +305,7 @@ async function checkRound(directory, profile) {
   await withSurface(server,profile,async (page,calls) => {
     await visit(page,server.entry,'protocol-fixture')
     await chooseAll(page)
+    await tab(page,'seats')
     await page.locator('#auto-claude').check()
     await expect(page.locator('#auto-claude')).toBeChecked()
     await page.locator('#auto-codex').check()
@@ -325,6 +331,7 @@ async function checkRooms(directory, profile) {
     await choose(page,'claude')
     await page.locator('#access-claude').selectOption('write')
     await expect(page.locator('#events li[data-kind=access]')).toContainText('读取和修改工作文件夹')
+    await tab(page,'room')
     await page.locator('#mentions').check()
     await expect(page.locator('#events li[data-kind=mentions]')).toHaveCount(1)
     await page.locator('#workspace-path').fill('/etc')
@@ -385,9 +392,49 @@ async function checkQueue(directory, profile) {
   })
 }
 
+// Hand-off presets, a custom order, and a message the small model routes to one seat.
+async function checkRoles(directory, profile) {
+  const fixture = createRelayFixture()
+  const asked = []
+  fixture.providers.claude.route = async input => { asked.push(input.text); return { text: '{"action":"single","seat":"codex","reason":"需要验收"}' } }
+  const room = await openRoom({ directory, mode: 'protocol-fixture', providers: fixture.providers })
+  const server = await serveBrowserRoom(room)
+  await withSurface(server,profile,async (page,calls) => {
+    await visit(page,server.entry,'protocol-fixture')
+    await chooseAll(page)
+    await tab(page,'roles')
+    await expect(page.locator('#roles-preset')).toHaveValue('plan-build-review')
+    await page.locator('#roles-preset').selectOption('pair')
+    await expect(page.locator('#order-3')).toHaveValue('')
+    await page.locator('#roles-save').click()
+    await expect(page.locator('#events li[data-kind=roles]')).toContainText('Claude（执行） → Codex（审查）')
+    await expect(page.locator('#recipient option[value=relay]')).toHaveText('接力 · Claude → Codex')
+    await page.locator('#part-codex').fill('验收：逐条核对')
+    await expect(page.locator('#roles-preset')).toHaveValue('custom')
+    await page.locator('#roles-save').click()
+    await expect(page.locator('#events li[data-kind=roles]')).toHaveCount(2)
+    const { model, effort } = fixtureSelections.claude
+    await page.locator('#router-model').fill(model)
+    await page.locator('#router-effort').fill(effort)
+    await page.locator('#router-save').click()
+    await expect(page.locator('#events li[data-kind=router]')).toHaveCount(1)
+    await page.locator('#recipient').selectOption('route')
+    await expect(page.locator('#start')).toHaveText('自动分派')
+    await page.locator('#task-text').fill('帮我核对一下这份清单')
+    await page.locator('#task-text').press('ControlOrMeta+Enter')
+    await expect(page.locator('#events li[data-kind=routed]')).toContainText('交给 Codex')
+    await expect(page.locator('#task-status')).toHaveAttribute('data-state','completed')
+    await expect(page.locator('#events li[data-kind=original] .event-head b').last()).toHaveText('自动分派')
+    await room.whenIdle()
+    assert.deepEqual(fixture.trace.map(record => record.seat),['codex'])
+    assert.match(asked[0], /codex（Codex）：验收：逐条核对/)
+    assert.deepEqual(uiPosts(calls),['select','select','select','roles','roles','router','route'])
+  })
+}
+
 const root = await mkdtemp(join(tmpdir(),'airoom-browser-check-'))
 try {
-  for (const [label,check] of [['local',checkLocal],['relay',checkRelay],['reopen',checkReopen],['pause',checkPause],['single-seat',checkSingleSeat],['round',checkRound],['rooms',checkRooms],['queue',checkQueue]]) {
+  for (const [label,check] of [['local',checkLocal],['relay',checkRelay],['reopen',checkReopen],['pause',checkPause],['single-seat',checkSingleSeat],['round',checkRound],['rooms',checkRooms],['queue',checkQueue],['roles',checkRoles]]) {
     const directory = join(root,label)
     await mkdir(directory)
     await check(directory,join(root,'profile-' + label))

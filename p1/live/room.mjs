@@ -10,7 +10,29 @@ const bySeat = (value) => Object.fromEntries(seats.map(seat => [seat, value]))
 // Otherwise the three-seat relay.
 const followingSeat = task => task.scope === 'single' ? undefined
   : task.scope === 'round' ? task.members[task.members.indexOf(task.seat) + 1]
-  : seats[seats.indexOf(task.seat) + 1]
+  : (task.order ?? seats)[(task.order ?? seats).indexOf(task.seat) + 1]
+
+// Who does what in a relay. Each preset follows a pairing people commonly use with these three agents;
+// the order is the relay order and every seat's part is editable.
+export const rolePresets = Object.freeze({
+  'plan-build-review': { label: '需求 → 执行 → 验收', order: ['neon', 'claude', 'codex'],
+    parts: { neon: '整理需求：把任务原文整理成清晰的要求清单，不要替后面的席位完成任务', claude: '执行：根据任务原文和前面整理出的要求，完成任务本身', codex: '验收：逐条核对前面的产物是否满足任务原文和要求，指出问题并给出结论' } },
+  'architect-build-review': { label: '架构 → 实现 → 审查', order: ['claude', 'codex', 'neon'],
+    parts: { claude: '架构：给出方案、拆分步骤和关键取舍，不写完整实现', codex: '实现：按前面的方案完成实现，说明改了什么', neon: '审查：从需求、边界情况和可维护性审查实现，列出必须修改的问题' } },
+  'build-cross-review': { label: '实现 → 交叉审查', order: ['codex', 'claude', 'neon'],
+    parts: { codex: '实现：直接完成任务', claude: '代码审查：找出缺陷、风险和遗漏，按严重程度排列', neon: '补漏：补充测试思路和文档要点，给出最终结论' } },
+  'research-write-check': { label: '调研 → 写作 → 核对', order: ['neon', 'claude', 'codex'],
+    parts: { neon: '调研：收集和整理与任务相关的事实、资料与不同观点，注明不确定之处', claude: '写作：基于调研写出成稿', codex: '核对：检查事实、数字和逻辑是否站得住，列出需要改的地方' } },
+  'design-build-test': { label: '设计 → 实现 → 测试', order: ['neon', 'claude', 'codex'],
+    parts: { neon: '设计：给出界面、交互或结构设计，说明理由', claude: '实现：按设计完成实现', codex: '测试：设计测试用例并逐项检查实现，给出是否通过' } },
+  'pair': { label: '两席：执行 → 审查', order: ['claude', 'codex'],
+    parts: { claude: '执行：完成任务本身', codex: '审查：检查前面的结果并指出问题', neon: '（不参与接力）' } },
+})
+export const defaultRoles = Object.freeze({ preset: 'plan-build-review', order: rolePresets['plan-build-review'].order, parts: rolePresets['plan-build-review'].parts })
+const validOrder = order => Array.isArray(order) && order.length >= 2 && order.length <= 3 && new Set(order).size === order.length && order.every(seat => seats.includes(seat))
+const validParts = parts => parts && seats.every(seat => typeof parts[seat] === 'string' && parts[seat].trim() && parts[seat].length <= 200)
+// The small model that routes a message nobody was named in.
+export const defaultRouter = Object.freeze({ seat: 'claude', model: 'claude-haiku-5-5', effort: 'low' })
 // In a discussion round a seat may answer only PASS: it has nothing to add.
 export const isPass = text => typeof text === 'string' && /^[\s`*"'“”「」【】（）()]*pass[\s`*"'“”「」【】（）().。!！]*$/i.test(text)
 // What a seat may do besides answering in text, inside the room's working folder.
@@ -113,6 +135,14 @@ function apply(view, event, mode) {
   } else if (kind === 'workspace') {
     if (taskId !== null || !textValue(event.path) || !event.path.startsWith('/')) throw error('工作文件夹记录无效。', 503)
     view.workspace = event.byDefault ? null : event.path
+  } else if (kind === 'roles') {
+    if (taskId !== null || !validOrder(event.order) || !validParts(event.parts)) throw error('分工记录无效。', 503)
+    view.roles = { preset: typeof event.preset === 'string' ? event.preset : 'custom', order: [...event.order], parts: { ...event.parts } }
+  } else if (kind === 'router') {
+    if (taskId !== null || !seats.includes(event.seat) || !textValue(event.model) || !textValue(event.effort)) throw error('自动分派设置记录无效。', 503)
+    view.router = { seat: event.seat, model: event.model, effort: event.effort }
+  } else if (kind === 'routed') {
+    if (taskId !== null) throw error('分派记录无效。', 503)
   } else if (kind === 'mentions') {
     if (taskId !== null || typeof event.enabled !== 'boolean') throw error('互相点名设置记录无效。', 503)
     view.mentions = event.enabled
@@ -149,10 +179,11 @@ function apply(view, event, mode) {
     const separateAsk = single && canAskAnotherSeat(previous,seat) && event.afterBlockedTask === previous.id
     if ((active(previous) && !separateAsk) || (event.afterBlockedTask && !separateAsk) ||
         !textValue(taskId) || (single ? !seats.includes(seat) : round ? !validMembers(event.members, seat)
-          : event.scope !== undefined || seat !== seats[0])) {
+          : event.scope !== undefined || seat !== (event.order ?? seats)[0] || (event.order !== undefined && !validOrder(event.order)))) {
       throw error('账本任务顺序无效。', 503)
     }
     view.task = { id: taskId, state: 'ready', seat, opId: null, reason: '', ...(single ? {scope:'single'} : {}),
+      ...(!single && !round && event.order ? {order:[...event.order]} : {}),
       ...(round ? {scope:'round', members:[...event.members]} : {}), hop: event.hop ?? 0,
       ...(event.mentionedBy ? {mentionedBy:{ seat:event.mentionedBy.seat, eventId:event.mentionedBy.eventId }} : {}),
       ...(separateAsk && previous.scope !== 'single' ? {returnTo:previous} : {}) }
@@ -259,7 +290,7 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
   if (!['local', 'protocol-fixture'].includes(mode)) throw error('不支持的房间模式。', 400)
   const db = openLedger(directory, mode)
   let view = { selections: bySeat(null), credits: bySeat(false), auto: bySeat(false), access: bySeat('text'),
-    workspace: null, mentions: false, queue: [], events: [], task: null }
+    workspace: null, mentions: false, roles: structuredClone(defaultRoles), router: { ...defaultRouter }, queue: [], events: [], task: null }
   const defaultWorkspace = join(directory, 'workspace')
   let closing = false
   let fault = false
@@ -291,6 +322,7 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
   function commit(...changes) {
     const next = { selections: structuredClone(view.selections), credits: structuredClone(view.credits),
       auto: structuredClone(view.auto), access: structuredClone(view.access), workspace: view.workspace, mentions: view.mentions,
+      roles: structuredClone(view.roles), router: { ...view.router },
       queue: structuredClone(view.queue), task: structuredClone(view.task), events: view.events.slice() }
     const batch = []
     for (const change of changes) {
@@ -299,7 +331,7 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
         seat: next.task?.seat ?? null, opId: next.task?.opId ?? null, ...change }
       event.at ??= new Date().toISOString()
       event.actor = ['queued','original'].includes(event.kind) && event.mentionedBy ? event.mentionedBy.seat
-        : ['message','original','selection','credits','auto','access','workspace','mentions','resume','abort','queued'].includes(event.kind) ||
+        : ['message','original','selection','credits','auto','access','workspace','mentions','roles','router','resume','abort','queued'].includes(event.kind) ||
           (event.kind === 'session' && !event.auto) || (event.kind === 'unqueued' && event.byYan) ? 'yan'
         : ['artifact','handoff'].includes(event.kind) ? event.seat : 'system'
       event.task_id = event.taskId
@@ -328,6 +360,8 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
     }
   }
 
+  // Automatic routing in progress: the message it is about, and how to wait for or stop it.
+  let routing = null, routingWork = null, routingController = null
   function interrupt(reason) {
     const task = view.task
     if (!fault && task && ['ready','running'].includes(task.state)) {
@@ -335,6 +369,7 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
         '上阶段记录已保留。核对原文和交接后可继续尚未派发的席位。') })
     }
     controller?.abort()
+    routingController?.abort()
   }
   // An old process may have died after intent or after committing a handoff.
   // Restoring never schedules a worker.
@@ -363,6 +398,7 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
     for (const e of view.events) {
       if (e.seq <= afterSeq || e.taskId === taskId) continue
       if (e.kind === 'message') all.push({ author:'yan', text:e.text })
+      else if (e.kind === 'original' && e.fromMessage) continue
       else if (e.kind === 'original') all.push({ author:'yan', ...(e.scope === 'round' ? {} : { to:e.scope === 'single' ? e.seat : 'relay' }), text:e.text })
       else if (e.kind === 'artifact' && !e.passed && e.seat !== skipOwnRepliesOf) all.push({ author:e.seat, text:e.text })
     }
@@ -393,7 +429,8 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
       catalogs: Object.fromEntries(seats.map(seat => [seat, structuredClone(catalogs.get(seat) ?? null)])),
       quotas: Object.fromEntries(seats.map(seat => [seat, structuredClone(quotas.get(seat) ?? null)])),
       live: live && view.task?.opId === live.opId ? { ...live } : null,
-      workspaceInUse: view.workspace ?? defaultWorkspace, workspaceIsDefault: !view.workspace }
+      workspaceInUse: view.workspace ?? defaultWorkspace, workspaceIsDefault: !view.workspace,
+      routing: routing ? { ...routing } : null, presets: rolePresets }
   }
 
   // Model lists come from the official clients themselves; reading one sends no model request.
@@ -509,6 +546,7 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
     try {
       result = await cancellable(() => execute({ taskId, opId, text:original.text, handoffs, selection: structuredClone(selection),
         scope:view.task.scope ?? 'relay', ...(context ? {context} : {}), access,
+        roles: view.task.scope ? undefined : { order: view.task.order ?? seats, parts: view.roles.parts },
         mentions: view.mentions && ['single','round'].includes(view.task.scope) && (view.task.hop ?? 0) < mentionLimit,
         ...(view.task.mentionedBy ? {askedBy:view.task.mentionedBy.seat} : {}), onText, signal,
         // After a pause or abort, the seat reports whether its CLI confirmed that the turn stopped.
@@ -565,7 +603,7 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
       attachments:[{id:artifactId + '/text',name:seat+'.txt',text:result.text}] },
       { ...output, ...(route ? {route} : {}), kind:'receipt', text:'已按操作编号与原生会话登记回执；型号与档位的读数来源分别保存。', refs:[dispatchId,artifactId] },
       nextSeat ? { kind:'handoff', opId, toSeat:nextSeat, text:'已把结果交给下一席。', refs:[receiptId], handoff_refs:[artifactId] } :
-        { kind:'complete', opId, text:view.task.scope === 'single' ? '已收到指定席位的回执。' : round ? '本轮讨论结束。' : '三席回执已收齐。',
+        { kind:'complete', opId, text:view.task.scope === 'single' ? '已收到指定席位的回执。' : round ? '本轮讨论结束。' : '接力回执已收齐。',
           refs:[receiptId], handoff_refs:[artifactId] })
   }
 
@@ -594,7 +632,7 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
       else if (!closing && !fault && !active(view.task) && view.queue.length) startNext()
     })
   }
-  async function whenIdle() { while (pending) await pending }
+  async function whenIdle() { while (pending || routingWork) await (pending ?? routingWork) }
 
   // Requests that arrive while a task runs wait in line. A task that stopped (blocked, or waiting for a
   // review of an unknown result) is closed by a new request; nothing it already sent is ever resent.
@@ -613,9 +651,11 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
     }
     begin(req, { hop, mentionedBy })
   }
-  function begin(req, { hop = 0, mentionedBy, fromQueue } = {}) {
+  function begin(req, { hop = 0, mentionedBy, fromQueue, fromMessage } = {}) {
+    const order = req.type === 'start' ? view.roles.order : null
     commit({ kind:'original', opId:null, taskId:randomUUID(), text:req.text,
-      seat: req.type === 'ask' ? req.seat : req.type === 'round' ? req.members[0] : seats[0],
+      seat: req.type === 'ask' ? req.seat : req.type === 'round' ? req.members[0] : order[0],
+      ...(order ? {order} : {}), ...(fromMessage ? {fromMessage} : {}),
       ...(req.type === 'ask' ? {scope:'single'} : req.type === 'round' ? {scope:'round', members:req.members} : {}),
       ...(hop ? {hop} : {}), ...(mentionedBy ? {mentionedBy} : {}), ...(fromQueue ? {fromQueue} : {}) })
     schedule()
@@ -658,6 +698,64 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
       commit({ kind:'queued', taskId:null, seat:null, opId:null, front:true, hop, mentionedBy:{ seat:by.seat, eventId:by.event_id },
         request:{ type:'ask', seat, text:names[by.seat] + ' 在房间里点名你：' + line }, text:names[by.seat] + ' 点名 ' + names[seat] })
     }
+  }
+
+  // Asks the chosen small model, through the normal seat path, who should take a message.
+  // Nothing is sent to the seats until the answer is read; any failure leaves the message as a plain remark.
+  function routeMessage(message) {
+    routingController = new AbortController()
+    routingWork = decide(message, routingController).finally(() => { routing = null; routingWork = null; routingController = null })
+  }
+  async function decide(message, controller) {
+    const router = { ...view.router }
+    const provider = providers[router.seat]
+    const options = seats.map(seat => '- ' + seat + '（' + names[seat] + '）：' + view.roles.parts[seat]).join('\n')
+    const relay = view.roles.order.map(seat => names[seat]).join(' → ')
+    const prompt = ['你是 AI Room 的分派员，只负责判断这条消息该交给谁，不回答消息本身。', '席位和职责：\n' + options,
+      '三席接力的顺序是：' + relay + '。', 'Yan 的消息：\n' + message.text,
+      '只输出一行 JSON，不要任何别的文字。格式之一：{"action":"single","seat":"neon|claude|codex","reason":"一句话"}、{"action":"relay","reason":"一句话"}、{"action":"none","reason":"一句话"}。只是闲聊或告知、不需要任何席位回应时用 none；需要多步、多种能力配合时用 relay；其余选最合适的一席。'].join('\n\n')
+    routing = { eventId: message.event_id, seat: router.seat }
+    let decision = null, failure = null
+    try {
+      const report = await inspected(provider, router.seat, { model: router.model, effort: router.effort }, mode === 'local' ? controller.signal : undefined, false, null, { level: 'text' })
+      if (report.state !== 'ready') failure = report.reason || '分派席位未就绪'
+      else {
+        const authorize = report.authorize ?? provider.authorize?.bind(provider)
+        const permit = mode === 'protocol-fixture' ? { execute: provider.route?.bind(provider) ?? provider.execute.bind(provider) }
+          : await authorize?.({ taskId:'route', opId:'route/' + message.event_id, selection:{ model:router.model, effort:router.effort }, scope:'single' })
+        if (!permit?.execute) failure = '分派席位没有给出发送许可'
+        else {
+          const result = await permit.execute({ taskId:'route', opId:'route/' + message.event_id, text:prompt, handoffs:[], scope:'single',
+            selection:{ model:router.model, effort:router.effort }, signal:controller.signal })
+          const json = typeof result?.text === 'string' ? /\{[\s\S]*\}/.exec(result.text)?.[0] : null
+          try { decision = json ? JSON.parse(json) : null } catch { decision = null }
+          if (!decision) failure = result?.stopped ?? '分派结果无法识别'
+        }
+        await report.dispose?.()
+      }
+    } catch { failure = '分派过程中断' }
+    routing = null
+    if (closing || fault) return
+    if (controller.signal.aborted) failure = '分派被中止'
+    const valid = decision && !controller.signal.aborted && (decision.action === 'relay' || decision.action === 'none' || (decision.action === 'single' && seats.includes(decision.seat)))
+    const reason = typeof decision?.reason === 'string' ? decision.reason.slice(0, 200) : ''
+    const by = names[router.seat] + ' ' + router.model
+    if (!valid) {
+      commit({ kind:'routed', taskId:null, seat:null, opId:null, about:message.event_id, by:router, decision:null,
+        text:'自动分派没有完成（' + (failure ?? '结果无效') + '），这条消息按普通发言保留。' })
+      return
+    }
+    const target = decision.action === 'single' ? '交给 ' + names[decision.seat] : decision.action === 'relay' ? '交给三席接力（' + view.roles.order.map(seat => names[seat]).join(' → ') + '）' : '不需要席位回应'
+    commit({ kind:'routed', taskId:null, seat:null, opId:null, about:message.event_id, by:router, decision:{ action:decision.action, ...(decision.seat ? {seat:decision.seat} : {}), reason },
+      text:'自动分派（' + by + '）：' + target + (reason ? '。' + reason : '') })
+    if (decision.action === 'none') return
+    const req = decision.action === 'single' ? { type:'ask', seat:decision.seat, text:message.text } : { type:'start', text:message.text }
+    if (view.task && ['ready','running'].includes(view.task.state)) {
+      commit({ kind:'queued', taskId:null, seat:null, opId:null, request:req, hop:0, text:req.text })
+      return
+    }
+    if (active(view.task)) commit({ kind:'abort', text:'已由新的请求取代。' + (view.task.opId ? '原提交远端结果未确认，不会重发。' : '') })
+    begin(req, { fromMessage:message.event_id })
   }
 
   function checkWorkspace(path) {
@@ -765,6 +863,28 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
           commit({ kind:'workspace', taskId:null, seat:null, opId:null, path:path ?? defaultWorkspace, ...(path ? {} : {byDefault:true}),
             text:'工作文件夹：' + (path ?? defaultWorkspace) })
         }
+        break
+      }
+      case 'roles': {
+        const preset = rolePresets[cmd.preset]
+        const order = cmd.order ?? preset?.order
+        const parts = { ...(preset?.parts ?? view.roles.parts), ...(cmd.parts ?? {}) }
+        if ((!preset && cmd.preset !== 'custom') || !validOrder(order) || !validParts(parts)) throw error('请提供有效的分工：2 到 3 席的接力顺序，每席一句职责（200 字以内）。',400)
+        commit({ kind:'roles', taskId:null, seat:null, opId:null, preset:cmd.preset, order, parts,
+          text:'接力分工：' + order.map(seat => names[seat] + '（' + parts[seat].split('：')[0] + '）').join(' → ') })
+        break
+      }
+      case 'router':
+        if (!seats.includes(cmd.seat) || !textValue(cmd.model) || !textValue(cmd.effort)) throw error('请提供有效的分派席位、型号和档位。',400)
+        commit({ kind:'router', taskId:null, seat:null, opId:null, ...{ seat:cmd.seat }, model:cmd.model, effort:cmd.effort,
+          text:'自动分派用 ' + names[cmd.seat] + ' 的 ' + cmd.model + ' / ' + cmd.effort + ' 判断。' })
+        break
+      case 'route': {
+        // The message is kept first; the small model then decides who, if anyone, takes it.
+        if (!textValue(cmd.text)) throw error('请输入内容。',400)
+        if (routing) throw error('上一条消息还在自动分派，请稍候。')
+        commit({ kind:'message', taskId:null, seat:null, opId:null, text:cmd.text })
+        routeMessage(view.events.at(-1))
         break
       }
       case 'mentions':

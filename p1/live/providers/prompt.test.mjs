@@ -29,6 +29,12 @@ test('file access and seat-to-seat mentions are explained; a mention-originated 
   assert.match(compose({ seat: 'neon', scope: 'round', text: 'x', access: { level: 'write', workspace: '/w' } }), /读取和修改工作文件夹 \/w[\s\S]*只回复 PASS/)
 })
 
+test('a relay follows the room\'s roles: order and each seat\'s part', () => {
+  const roles = { order: ['claude', 'codex', 'neon'], parts: { claude: '架构：给出方案', codex: '实现：写代码', neon: '审查：找问题' } }
+  const text = compose({ seat: 'codex', scope: 'relay', text: '做个工具', roles })
+  assert.match(text, /^这是 AI Room 里的一次接力：Claude（架构） → Codex（实现） → 基米氖（审查）。\n\n你是其中的 Codex 席，负责实现：写代码。/)
+})
+
 test('in a relay each seat is told its own part and receives the earlier work under the original text', () => {
   const first = compose({ seat: 'neon', scope: 'relay', text: '写通知', handoffs: [] })
   assert.match(first, /你是其中的 基米氖 席，负责整理需求/)

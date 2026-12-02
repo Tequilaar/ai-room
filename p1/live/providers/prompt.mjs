@@ -31,7 +31,7 @@ export const mentionNote = '如果需要别的席位接手，可以在单独一�
 export const passInstruction = '你没有被单独点名。只在你能补充新东西时发言：回答还没人答好的问题、纠正错误、补上别人漏掉的要点，' +
   '或者 Yan 明显在问你。发言要简短，像群聊。如果没有要补充的，只回复 PASS（四个大写字母，不加任何其它内容）。不要为了附和而发言。'
 
-export function compose({ seat, scope, text, handoffs = [], context, fresh = true, access, mentions = false, askedBy }) {
+export function compose({ seat, scope, text, handoffs = [], context, fresh = true, access, mentions = false, askedBy, roles }) {
   const earlier = handoffs.map(item => '【' + nameOf(item.seat) + ' 的产物】\n' + item.text).join('\n\n')
   const room = unread(context, fresh)
   const notes = [accessNote(access), mentions && scope !== 'relay' ? mentionNote : null].filter(Boolean)
@@ -48,9 +48,12 @@ export function compose({ seat, scope, text, handoffs = [], context, fresh = tru
       '现在 ' + nameOf(askedBy ?? 'yan') + ' 点名你。请回复下面这条：', text,
       ...(earlier ? ['以下是同一任务里前面席位交来的内容：\n\n' + earlier] : [])].join('\n\n')
   }
+  // The room's current roles decide the order and each seat's part; the built-in ones are the default.
+  const order = roles?.order ?? ['neon', 'claude', 'codex']
+  const part = name => roles?.parts?.[name] ?? seats[name].part
   return [
-    '这是 AI Room 里的一次三席接力：基米氖整理需求 → Claude 执行 → Codex 验收。',
-    '你是其中的 ' + seats[seat].name + ' 席，负责' + seats[seat].part + '。只完成你这一席的部分。',
+    '这是 AI Room 里的一次接力：' + order.map(name => nameOf(name) + '（' + part(name).split('：')[0] + '）').join(' → ') + '。',
+    '你是其中的 ' + seats[seat].name + ' 席，负责' + part(seat) + '。只完成你这一席的部分。',
     ...notes,
     ...(room ? [room] : []),
     '【任务原文】\n' + text,

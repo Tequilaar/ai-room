@@ -4,6 +4,7 @@
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { defaultRoles, defaultRouter } from './room.mjs'
 
 const error = (message, status = 409) => Object.assign(new Error(message), { status, statusCode: status })
 const validName = name => typeof name === 'string' && name.trim().length > 0 && name.trim().length <= 40 && !/[\x00-\x1f\x7f]/.test(name)
@@ -38,6 +39,12 @@ async function inherit(from, to) {
     if (state.access?.[seat] && state.access[seat] !== 'text') await act({ type: 'access', seat, level: state.access[seat] })
   }
   if (state.mentions) await act({ type: 'mentions', enabled: true })
+  const seats = ['neon', 'claude', 'codex']
+  const changedRoles = state.roles && (state.roles.preset !== defaultRoles.preset || state.roles.order.join() !== defaultRoles.order.join() ||
+    seats.some(seat => state.roles.parts[seat] !== defaultRoles.parts[seat]))
+  const changedRouter = state.router && ['seat', 'model', 'effort'].some(key => state.router[key] !== defaultRouter[key])
+  if (changedRoles) await act({ type: 'roles', preset: state.roles.preset, order: state.roles.order, parts: state.roles.parts })
+  if (changedRouter) await act({ type: 'router', seat: state.router.seat, model: state.router.model, effort: state.router.effort })
 }
 
 export async function openRoomSet({ directory, open }) {

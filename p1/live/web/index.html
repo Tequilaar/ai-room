@@ -4,64 +4,110 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <title>AI Room · 四席协作房间</title>
+  <title>AI Room</title>
   <link rel="stylesheet" href="./room.css">
   <script type="module" src="./room.js"></script>
 </head>
 <body>
-  <header class="window-bar">
-    <div class="brand"><span class="room-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>AI Room</div>
-    <div class="bar-content"><span>协作房间</span><button type="button" class="quiet" id="refresh">刷新状态</button></div>
+  <header class="topbar">
+    <div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>AI Room</div>
+    <div class="topbar-state"><span class="dot" id="mode-dot" aria-hidden="true"></span><strong id="mode" role="status">读取中</strong><span class="mode-note" id="mode-note"></span></div>
+    <button type="button" class="ghost" id="refresh">刷新状态</button>
   </header>
   <main class="room">
-    <aside class="rail" aria-label="房间席位">
-      <h2>房间</h2>
-      <ul class="room-list" id="room-list"></ul>
-      <form class="new-room" id="new-room"><input id="new-room-name" maxlength="40" placeholder="新房间名称" aria-label="新房间名称" autocomplete="off"><button type="submit" class="quiet small" id="new-room-save">新建</button></form>
-      <h2>房间成员</h2>
-      <ul class="roster" id="roster"></ul>
-      <div class="rail-mode"><span class="eyebrow">运行模式</span><strong id="mode" role="status">读取中</strong></div>
+    <aside class="rail" aria-label="房间与席位">
+      <section class="rail-block">
+        <h2>房间</h2>
+        <ul class="room-list" id="room-list"></ul>
+        <form class="new-room" id="new-room"><input id="new-room-name" maxlength="40" placeholder="新房间名称" aria-label="新房间名称" autocomplete="off"><button type="submit" class="small" id="new-room-save">新建</button></form>
+      </section>
+      <section class="rail-block">
+        <h2>席位</h2>
+        <ul class="roster" id="roster"></ul>
+      </section>
+      <p class="rail-foot">⌘↩ 发送 · ⇧⌘↩ 只发言</p>
     </aside>
+
     <section class="conversation" aria-labelledby="room-title">
-      <h1 id="room-title">四席协作房间</h1>
-      <p class="mode-note" id="mode-note"></p>
-      <p id="notice" role="alert" hidden></p>
-      <section class="task-panel" aria-label="当前任务">
-        <div class="section-head"><h2>当前任务</h2><span class="badge" id="task-status" role="status">读取中</span></div>
-        <div id="task-detail"></div><p id="task-reason" hidden></p>
-        <div class="task-actions"><button type="button" class="quiet" id="pause" hidden>暂停派发</button><button type="button" class="quiet" id="continue" hidden>核对后继续</button><button type="button" class="danger" id="abort" hidden>中止任务</button><button type="button" class="quiet" id="next" hidden>开始排队的下一条</button></div>
+      <div class="conv-head">
+        <h1 id="room-title">房间</h1>
+        <span class="count" id="event-count">—</span>
+        <label class="toggle"><input type="checkbox" id="compact"><span>收起系统记录</span></label>
+      </div>
+      <section class="taskbar" aria-label="当前任务">
+        <span class="chip" id="task-status" role="status">读取中</span>
+        <span class="task-detail mono" id="task-detail"></span>
+        <span class="routing" id="routing" hidden></span>
+        <div class="task-actions"><button type="button" id="pause" hidden>暂停派发</button><button type="button" id="continue" hidden>核对后继续</button><button type="button" class="danger" id="abort" hidden>中止任务</button><button type="button" id="next" hidden>开始排队的下一条</button></div>
+        <p id="task-reason" hidden></p>
         <ol class="queue" id="queue" aria-label="排队中的请求" hidden></ol>
       </section>
-      <section class="thread" aria-labelledby="thread-title">
-        <div class="section-head"><h2 id="thread-title">群聊记录</h2><span class="count" id="event-count">—</span></div>
+      <p id="notice" role="alert" hidden></p>
+      <section class="thread" id="thread" aria-label="群聊记录">
         <p class="empty" id="empty-events">正在读取记录…</p>
         <ol id="events" aria-label="按发生顺序排列的房间事件"></ol>
         <div id="live" class="live" role="status" aria-live="polite" hidden></div>
       </section>
       <form class="composer" id="start-form">
-        <label for="task-text">群聊输入</label>
+        <label for="task-text" class="sr">群聊输入</label>
         <textarea id="task-text" rows="3" placeholder="输入发言或任务原文" required></textarea>
         <div class="composer-foot">
-          <label for="recipient" class="recipient-label">召请对象
+          <label for="recipient" class="recipient-label"><span>发给</span>
             <select id="recipient" disabled>
-              <option value="relay">三席接力 · 基米氖 → Claude → Codex</option>
+              <option value="route">自动分派 · 小模型判断交给谁</option>
+              <option value="relay" selected>接力 · 基米氖 → Claude → Codex</option>
               <option value="neon">仅基米氖</option><option value="claude">仅 Claude</option><option value="codex">仅 Codex</option>
             </select>
           </label>
-          <div class="composer-actions"><button id="note" type="submit" class="quiet" disabled>发言</button><button id="start" type="button" class="primary" disabled>@基米氖 开始接力</button></div>
+          <div class="composer-actions"><button id="note" type="submit" disabled>发言</button><button id="start" type="button" class="primary" disabled>@基米氖 开始接力</button></div>
         </div>
       </form>
     </section>
+
     <aside class="inspector" aria-label="设置与事件详情">
-      <section class="room-settings"><h2>房间设置</h2>
-        <form id="workspace-form"><label for="workspace-path">工作文件夹（可读写文件的席位只在这里动手）</label>
-          <input id="workspace-path" autocomplete="off" spellcheck="false">
-          <div class="seat-foot"><small id="workspace-note"></small><span><button type="button" class="quiet small" id="workspace-default">用默认</button> <button type="submit" class="quiet small" id="workspace-save">保存</button></span></div></form>
-        <label class="credits-line"><input type="checkbox" id="mentions" aria-label="允许席位互相点名"><span>允许席位互相点名（每条链最多 3 跳）</span></label>
-        <small class="hint">开：某席回复里单独一行以 @席位 开头时，房间会把那一行转交给对方，并排在队首。</small>
+      <nav class="tabs" role="tablist" aria-label="右栏">
+        <button type="button" role="tab" id="tab-seats" aria-controls="panel-seats" aria-selected="true">席位</button>
+        <button type="button" role="tab" id="tab-roles" aria-controls="panel-roles" aria-selected="false">分工</button>
+        <button type="button" role="tab" id="tab-room" aria-controls="panel-room" aria-selected="false">房间</button>
+        <button type="button" role="tab" id="tab-detail" aria-controls="panel-detail" aria-selected="false">详情</button>
+      </nav>
+      <section class="panel" id="panel-seats" role="tabpanel" aria-labelledby="tab-seats">
+        <p class="hint">每席沿用上次保存的型号和档位，换了才会变。</p>
+        <div id="settings"></div>
       </section>
-      <section><h2>席位设置</h2><p class="hint">每席沿用上次保存的型号和档位。</p><div id="settings"></div></section>
-      <section id="inspection" aria-labelledby="inspection-title"><h2 id="inspection-title">事件详情</h2><div id="inspection-body"><p class="hint">选择一条群聊记录查看原文与交接。</p></div></section>
+      <section class="panel" id="panel-roles" role="tabpanel" aria-labelledby="tab-roles" hidden>
+        <form id="roles-form" class="block">
+          <h3>接力分工</h3>
+          <label>预设<select id="roles-preset" aria-label="分工预设"></select></label>
+          <div class="order-line" role="group" aria-label="接力顺序"><span>顺序</span>
+            <select id="order-1" aria-label="第一棒"></select><i>→</i><select id="order-2" aria-label="第二棒"></select><i>→</i><select id="order-3" aria-label="第三棒"></select></div>
+          <label><span>基米氖负责</span><textarea id="part-neon" rows="2" maxlength="200"></textarea></label>
+          <label><span>Claude 负责</span><textarea id="part-claude" rows="2" maxlength="200"></textarea></label>
+          <label><span>Codex 负责</span><textarea id="part-codex" rows="2" maxlength="200"></textarea></label>
+          <div class="row"><small id="roles-note"></small><button type="submit" id="roles-save">保存分工</button></div>
+        </form>
+        <form id="router-form" class="block">
+          <h3>自动分派</h3>
+          <p class="hint">“发给”选自动分派时，先由这个小模型判断交给哪一席、接力还是不需要回应，再照常派发。每条消息会多用这一席一次额度。</p>
+          <label>判断用的席位<select id="router-seat" aria-label="分派席位"><option value="claude">Claude</option><option value="codex">Codex</option><option value="neon">基米氖</option></select></label>
+          <label>型号<input id="router-model" list="router-models" autocomplete="off" spellcheck="false" aria-label="分派型号"></label>
+          <label>档位<input id="router-effort" list="router-efforts" autocomplete="off" spellcheck="false" aria-label="分派档位"></label>
+          <datalist id="router-models"></datalist><datalist id="router-efforts"></datalist>
+          <div class="row"><small id="router-note"></small><button type="submit" id="router-save">保存</button></div>
+        </form>
+      </section>
+      <section class="panel" id="panel-room" role="tabpanel" aria-labelledby="tab-room" hidden>
+        <form id="workspace-form" class="block"><h3>工作文件夹</h3>
+          <label for="workspace-path">可读写文件的席位只在这里动手</label>
+          <input id="workspace-path" autocomplete="off" spellcheck="false">
+          <div class="row"><small id="workspace-note"></small><span><button type="button" class="small" id="workspace-default">用默认</button> <button type="submit" class="small" id="workspace-save">保存</button></span></div></form>
+        <div class="block"><h3>互相点名</h3>
+          <label class="check"><input type="checkbox" id="mentions" aria-label="允许席位互相点名"><span>允许席位互相点名（每条链最多 3 跳）</span></label>
+          <p class="hint">开：某席回复里单独一行以 @席位 开头时，房间把那一行转交给对方，排在队首。</p></div>
+      </section>
+      <section class="panel" id="panel-detail" role="tabpanel" aria-labelledby="tab-detail" hidden>
+        <div id="inspection-body"><p class="hint">选择一条记录查看原文与交接。</p></div>
+      </section>
     </aside>
   </main>
   <noscript>需要启用 JavaScript 才能读取本机房间。</noscript>

@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { DatabaseSync } from 'node:sqlite'
 import { openRoom } from './room.mjs'
+import { createRelayFixture, fixtureSelections } from './wire-test/relay-fixture.mjs'
 
 const seats = ['neon','claude','codex']
 const selection = seat => ({model: 'test-' + seat, effort:'test-high'})
@@ -941,4 +942,60 @@ test('file access is set per seat, handed to the seat with the room folder, reco
   await assert.rejects(command(room,{type:'workspace',path:join(directory,'missing')}),/找不到/)
   await command(room,{type:'workspace',path:''})
   assert.equal((await room.snapshot()).revision,state.revision)
+})
+
+// ---- roles and routing ----
+test('roles set the relay order and each seat\'s part; presets fill both and every part can be edited',async t=>{
+  const directory=await temporary(t)
+  const {providers,turns}=scripted({})
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  await choose(room)
+  assert.equal((await room.snapshot()).roles.preset,'plan-build-review')
+  await assert.rejects(command(room,{type:'roles',preset:'nope',order:['claude','codex'],parts:{}}),/有效的分工/)
+  await assert.rejects(command(room,{type:'roles',preset:'custom',order:['claude'],parts:{}}),/有效的分工/)
+  await command(room,{type:'roles',preset:'architect-build-review',order:['claude','codex','neon'],parts:{codex:'实现：用 TypeScript 写'}})
+  const state=await room.snapshot()
+  assert.deepEqual(state.roles.order,['claude','codex','neon'])
+  assert.equal(state.roles.parts.codex,'实现：用 TypeScript 写')
+  assert.match(state.events.at(-1).text,/Claude（架构） → Codex（实现） → 基米氖（审查）/)
+  await command(room,{type:'start',text:'做个小工具'}); await room.whenIdle()
+  assert.deepEqual(turns.map(t=>t.seat),['claude','codex','neon'])
+  const done=await room.snapshot()
+  assert.deepEqual(done.events.find(e=>e.kind==='original' && e.text==='做个小工具').order,['claude','codex','neon'])
+  assert.equal(done.task.state,'completed')
+  await command(room,{type:'roles',preset:'pair',order:['claude','codex'],parts:{}})
+  await command(room,{type:'start',text:'两席'}); await room.whenIdle()
+  assert.deepEqual(turns.slice(3).map(t=>t.seat),['claude','codex'])
+})
+test('a routed message is kept first, then handed to the seat or relay the small model picks; failures leave it as a remark',async t=>{
+  const directory=await temporary(t)
+  const fixture=createRelayFixture()
+  let answer='{"action":"single","seat":"codex","reason":"需要验收"}'
+  const prompts=[]
+  fixture.providers.claude.route=async input=>{prompts.push(input.text);return {text:answer}}
+  const room=await openRoom({directory,mode:'protocol-fixture',providers:fixture.providers})
+  t.after(()=>room.close())
+  for (const [seat,choice] of Object.entries(fixtureSelections)) await command(room,{type:'select',seat,...choice})
+  await command(room,{type:'router',seat:'claude',model:fixtureSelections.claude.model,effort:fixtureSelections.claude.effort})
+  const route=async text=>{await command(room,{type:'route',text}); while((await room.snapshot()).routing) await new Promise(r=>setTimeout(r,5)); await room.whenIdle(); return room.snapshot()}
+  let state=await route('帮我核对一下这份清单')
+  const kinds=state.events.slice(-7).map(e=>e.kind)
+  assert.deepEqual(kinds.slice(0,3),['message','routed','original'])
+  assert.match(state.events.find(e=>e.kind==='routed').text,/交给 Codex。需要验收/)
+  const original=state.events.find(e=>e.kind==='original')
+  assert.deepEqual([original.seat,original.scope,original.fromMessage],['codex','single',state.events.find(e=>e.kind==='message').event_id])
+  assert.equal(state.task.state,'completed')
+  assert.match(prompts[0],/codex（Codex）：验收/)
+  answer='{"action":"relay","reason":"多步"}'
+  state=await route('做一个完整的方案')
+  assert.equal(state.events.findLast(e=>e.kind==='original').order.join(','),'neon,claude,codex')
+  answer='{"action":"none","reason":"只是告知"}'
+  state=await route('我下午不在')
+  assert.equal(state.events.at(-1).kind,'routed')
+  answer='不是 JSON'
+  state=await route('随便说说')
+  assert.match(state.events.at(-1).text,/没有完成（分派结果无法识别），这条消息按普通发言保留/)
+  const plain=(await room.snapshot()).events.filter(e=>e.kind==='original').length
+  assert.equal(plain,2)
 })

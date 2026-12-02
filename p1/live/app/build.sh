@@ -41,3 +41,10 @@ PLIST
 plutil -replace AIRoomLiveFolder -string "$live" "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
 echo "$app"
+# ./build.sh --install also puts a copy in ~/Applications, where Launchpad and Spotlight find it.
+if [[ "${1:-}" == "--install" ]]; then
+  mkdir -p "$HOME/Applications"
+  rm -rf "$HOME/Applications/AI Room.app"
+  cp -R "$app" "$HOME/Applications/AI Room.app"
+  echo "$HOME/Applications/AI Room.app"
+fi
