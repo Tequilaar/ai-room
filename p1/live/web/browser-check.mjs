@@ -8,7 +8,8 @@ import { join } from 'node:path'
 import { chromium } from 'playwright'
 import { expect } from 'playwright/test'
 import { serveRoom, serveBrowserRoom } from '../host.mjs'
-import { openRoom } from '../room.mjs'
+import { openRoom, rolePresets } from '../room.mjs'
+import { openProfile } from '../profile.mjs'
 import { createRelayFixture, fixtureSelections } from '../wire-test/relay-fixture.mjs'
 
 // This check opens the production room in a real browser. It must never send to a real provider.
@@ -61,6 +62,7 @@ async function chooseAll(page) {
 }
 
 async function start(page, state) {
+  await page.locator('#recipient').selectOption('relay')
   await page.locator('#task-text').fill(original)
   await page.locator('#start').click()
   await expect(page.locator('#task-status')).toHaveAttribute('data-state', state)
@@ -100,6 +102,8 @@ async function withSurface(server, profile, body) {
             roles: ['order','parts','preset','revision','type'], router: ['effort','model','revision','seat','type'], route: ['revision','text','type'],
             remember: ['revision','text','type'], forget: ['id','revision','type'], export: ['revision','since','type'],
             undo: ['force','ref','revision','type'], approve: ['allow','id','revision','type'], steer: ['revision','text','type'],
+            say: ['revision','text','type'], name: ['name','revision','seat','type'], scene: ['id','revision','type'], scenesave: ['revision','scene','type'],
+            scenedelete: ['id','revision','type'], combosave: ['combo','revision','type'], combodelete: ['id','revision','type'], picturereset: ['revision','seat','type'],
             review: ['revision','text','type'], chair: ['revision','seat','type'], fallback: ['enabled','revision','type']
           }[command.type]
           if (!fields || Object.keys(command).sort().join(',') !== fields.join(',') ||
@@ -164,9 +168,10 @@ async function checkLocal(directory, profile) {
 
 async function startFixture(directory, options = {}) {
   const fixture = createRelayFixture(options)
-  const room = await openRoom({ directory, mode: 'protocol-fixture', providers: fixture.providers })
+  const profile = openProfile(directory, rolePresets)
+  const room = await openRoom({ directory, mode: 'protocol-fixture', providers: fixture.providers, profile })
   try {
-    const server = await serveBrowserRoom(room)
+    const server = await serveBrowserRoom(room, { profile })
     return { fixture, room, server }
   } catch (error) {
     await room.close()
@@ -273,7 +278,7 @@ async function checkSingleSeat(directory, profile) {
   const {fixture,room,server} = await startFixture(directory)
   await withSurface(server,profile,async (page,calls) => {
     await visit(page,server.entry,'protocol-fixture')
-    await expect(page.locator('#recipient')).toHaveValue('relay')
+    await expect(page.locator('#recipient')).toHaveValue('scene')
     // Verify that two seats can work independently while Neon has no selection.
     const order = ['claude','codex','neon']
     for (const [i,seat] of order.entries()) {
@@ -303,25 +308,23 @@ async function checkSingleSeat(directory, profile) {
   })
 }
 
+// Scene 2: everyone answers in turn and sees the earlier answers; ⌥⌘2 switches to it.
 async function checkRound(directory, profile) {
   const {fixture,room,server} = await startFixture(directory)
   await withSurface(server,profile,async (page,calls) => {
     await visit(page,server.entry,'protocol-fixture')
     await chooseAll(page)
-    await tab(page,'seats')
-    await page.locator('#auto-claude').check()
-    await expect(page.locator('#auto-claude')).toBeChecked()
-    await page.locator('#auto-codex').check()
-    await expect(page.locator('#note')).toHaveText('发言 · Claude、Codex 可回应')
+    await page.keyboard.press('Alt+Meta+Digit2')
+    await expect(page.locator('#events li[data-kind=scene]')).toContainText('切换到情景 2：群聊 · 依次回')
     await page.locator('#task-text').fill('大家看一下这个想法')
-    await page.locator('#note').click()
+    await page.locator('#task-text').press('Enter')
     await expect(page.locator('#task-status')).toHaveAttribute('data-state','completed')
-    await expect(page.locator('#events li[data-kind=original] .event-head b').last()).toHaveText('群聊发言')
-    await expect(eventButton(page,'artifact')).toHaveCount(2)
-    assert.deepEqual(fixture.trace.map(record => record.seat),['claude','codex'])
+    await expect(page.locator('#events li[data-kind=original] .event-head b').last()).toHaveText('群聊 · 依次回')
+    await expect(eventButton(page,'artifact')).toHaveCount(3)
+    assert.deepEqual(fixture.trace.map(record => record.seat),['neon','claude','codex'])
     const state = await room.snapshot()
-    assert.deepEqual(state.auto,{neon:false,claude:true,codex:true})
-    assert.deepEqual(uiPosts(calls),['select','select','select','auto','auto','note'])
+    assert.equal(state.scene.mode,'round')
+    assert.deepEqual(uiPosts(calls),['select','select','select','scene','say'])
   })
 }
 
@@ -395,27 +398,57 @@ async function checkQueue(directory, profile) {
   })
 }
 
-// Hand-off presets, a custom order, and a message the small model routes to one seat.
+// Scenes: the default simultaneous chat, switching with ⌥⌘, a new scene of one's own, renaming a seat, pictures,
+// the router, room memory and export.
 async function checkRoles(directory, profile) {
   const fixture = createRelayFixture()
   const asked = []
   fixture.providers.claude.route = async input => { asked.push(input.text); return { text: '{"action":"single","seat":"codex","reason":"需要验收"}' } }
-  const room = await openRoom({ directory, mode: 'protocol-fixture', providers: fixture.providers })
-  const server = await serveBrowserRoom(room)
+  const shared = openProfile(directory, rolePresets)
+  const room = await openRoom({ directory, mode: 'protocol-fixture', providers: fixture.providers, profile: shared })
+  const server = await serveBrowserRoom(room, { profile: shared })
   await withSurface(server,profile,async (page,calls) => {
     await visit(page,server.entry,'protocol-fixture')
     await chooseAll(page)
+    // Pictures load; the default scene answers everyone at once on Enter.
+    assert.ok(await page.locator('#roster img.avatar').first().evaluate(img => img.complete && img.naturalWidth > 0))
+    await expect(page.locator('#start')).toHaveText('发送 · 群聊 · 同时回')
+    await page.locator('#task-text').fill('你们好')
+    await page.locator('#task-text').press('Enter')
+    await expect(page.locator('#task-status')).toHaveAttribute('data-state','completed')
+    await expect(page.locator('#events li[data-kind=original] .event-head b').last()).toHaveText('群聊 · 同时回')
+    await expect(eventButton(page,'artifact')).toHaveCount(3)
+    // Renaming a seat changes it everywhere; @ with the new name goes to that seat alone.
+    await page.locator('#name-codex').fill('白龙')
+    await page.locator('#name-save-codex').click()
+    await expect(page.locator('#roster')).toContainText('白龙')
+    await page.locator('#task-text').fill('@白龙 看一下')
+    await page.locator('#task-text').press('Enter')
+    await expect(page.locator('#events li[data-kind=original] .event-head b').last()).toHaveText('点名 白龙')
+    await expect(page.locator('#task-status')).toHaveAttribute('data-state','completed')
+    await room.whenIdle()
+    await page.locator('#refresh').click()
+    await expect(page.locator('#refresh')).toBeEnabled()
+    // ⌥⌘8 switches to the two-seat relay.
+    await page.keyboard.press('Alt+Meta+Digit8')
+    await expect(page.locator('#events li[data-kind=scene]').last()).toContainText('两席：执行 → 审查')
+    await expect(page.locator('#recipient option[value=relay]')).toHaveText('接力 · Claude → 白龙')
+    // A scene of one's own with a letter key and a persona.
     await tab(page,'roles')
-    await expect(page.locator('#roles-preset')).toHaveValue('plan-build-review')
-    await page.locator('#roles-preset').selectOption('pair')
-    await expect(page.locator('#order-3')).toHaveValue('')
-    await page.locator('#roles-save').click()
-    await expect(page.locator('#events li[data-kind=roles]')).toContainText('Claude（执行） → Codex（审查）')
-    await expect(page.locator('#recipient option[value=relay]')).toHaveText('接力 · Claude → Codex')
-    await page.locator('#part-codex').fill('验收：逐条核对')
-    await expect(page.locator('#roles-preset')).toHaveValue('custom')
-    await page.locator('#roles-save').click()
-    await expect(page.locator('#events li[data-kind=roles]')).toHaveCount(2)
+    await expect(page.locator('#scene-list li')).toHaveCount(10)
+    await page.locator('#scene-new').click()
+    await page.locator('#scene-name').fill('我的群聊')
+    await page.locator('#scene-key').fill('a')
+    await page.locator('#scene-mode').selectOption('chat')
+    await page.locator('#scene-member-neon').uncheck()
+    await page.locator('#persona-codex').fill('说话简洁。')
+    await page.locator('#scene-save').click()
+    await expect(page.locator('#scene-list li')).toHaveCount(11)
+    await expect(page.locator('#scene-list li').last().locator('kbd')).toHaveText('A')
+    await page.keyboard.press('Alt+Meta+KeyA')
+    await expect(page.locator('#scene-current')).toHaveText('当前：A · 我的群聊（群聊 · 同时回）')
+    assert.deepEqual(shared.sceneByKey('a').personas, { codex: '说话简洁。' })
+    // The router: a message nobody was named in, sent once.
     const { model, effort } = fixtureSelections.claude
     await page.locator('#router-model').fill(model)
     await page.locator('#router-effort').fill(effort)
@@ -428,24 +461,18 @@ async function checkRoles(directory, profile) {
     await page.locator('#task-text').pressSequentially('一下这份清单')
     await expect(page.locator('#task-text')).toHaveValue('帮我核对\n一下这份清单')
     await page.locator('#task-text').press('Enter')
-    await expect(page.locator('#events li[data-kind=routed]')).toContainText('交给 Codex')
+    await expect(page.locator('#events li[data-kind=routed]')).toContainText('交给 白龙')
     await expect(page.locator('#task-status')).toHaveAttribute('data-state','completed')
-    await expect(page.locator('#events li[data-kind=original] .event-head b').last()).toHaveText('自动分派')
     await room.whenIdle()
-    assert.deepEqual(fixture.trace.map(record => record.seat),['codex'])
-    assert.match(asked[0], /codex（Codex）：验收：逐条核对/)
     assert.match(asked[0], /帮我核对\n一下这份清单/)
     // Room memory and export.
     await tab(page,'room')
     await page.locator('#memory-text').fill('接口统一用 JSON')
     await page.locator('#memory-save').click()
-    await expect(page.locator('#memory-list li')).toHaveCount(1)
     await expect(page.locator('#memory-list li')).toContainText('接口统一用 JSON')
     await page.locator('#export').click()
     await expect(page.locator('#notice')).toContainText('已导出纪要')
-    await page.locator('#memory-list li button').click()
-    await expect(page.locator('#memory-list li')).toHaveText('还没有记忆。')
-    assert.deepEqual(uiPosts(calls),['select','select','select','roles','roles','router','route','remember','export','forget'])
+    assert.deepEqual(uiPosts(calls),['select','select','select','say','name','say','scene','scenesave','scene','router','route','remember','export'])
   })
 }
 

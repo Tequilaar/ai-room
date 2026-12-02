@@ -25,7 +25,7 @@
         <h2>席位</h2>
         <ul class="roster" id="roster"></ul>
       </section>
-      <p class="rail-foot">↩ 发送 · ⌥↩ 换行 · ⇧⌘↩ 只发言</p>
+      <p class="rail-foot">↩ 发送 · ⌥↩ 换行 · ⇧⌘↩ 只记录 · ⌥⌘+序号 切换情景</p>
     </aside>
 
     <section class="conversation" aria-labelledby="room-title">
@@ -57,8 +57,9 @@
           <label for="recipient" class="recipient-label"><span>发给</span>
             <select id="recipient" disabled>
               <option value="route">自动分派 · 小模型判断交给谁</option>
+              <option value="scene" selected>按当前情景</option>
               <option value="review">评审 · 各自回答 → 匿名互评 → 主席汇总</option>
-              <option value="relay" selected>接力 · 基米氖 → Claude → Codex</option>
+              <option value="relay">接力 · 基米氖 → Claude → Codex</option>
               <option value="neon">仅基米氖</option><option value="claude">仅 Claude</option><option value="codex">仅 Codex</option>
             </select>
           </label>
@@ -70,7 +71,7 @@
     <aside class="inspector" aria-label="设置与事件详情">
       <nav class="tabs" role="tablist" aria-label="右栏">
         <button type="button" role="tab" id="tab-seats" aria-controls="panel-seats" aria-selected="true">席位</button>
-        <button type="button" role="tab" id="tab-roles" aria-controls="panel-roles" aria-selected="false">分工</button>
+        <button type="button" role="tab" id="tab-roles" aria-controls="panel-roles" aria-selected="false">情景</button>
         <button type="button" role="tab" id="tab-room" aria-controls="panel-room" aria-selected="false">房间</button>
         <button type="button" role="tab" id="tab-detail" aria-controls="panel-detail" aria-selected="false">详情</button>
       </nav>
@@ -79,15 +80,34 @@
         <div id="settings"></div>
       </section>
       <section class="panel" id="panel-roles" role="tabpanel" aria-labelledby="tab-roles" hidden>
-        <form id="roles-form" class="block">
-          <h3>接力分工</h3>
-          <label>预设<select id="roles-preset" aria-label="分工预设"></select></label>
-          <div class="order-line" role="group" aria-label="接力顺序"><span>顺序</span>
+        <div class="block" id="scene-block"><h3>情景</h3>
+          <p class="hint">按 ⌥⌘ + 序号切换。情景决定你发出去的话怎么回：群聊（同时回或依次回）、接力、评审或自动分派，以及每席的职责、人设和型号。</p>
+          <p class="scene-current" id="scene-current" role="status"></p>
+          <ul class="scene-list" id="scene-list"></ul>
+          <div class="row"><small id="scene-note"></small><button type="button" class="small" id="scene-new">新建情景</button></div>
+        </div>
+        <form id="scene-form" class="block" hidden>
+          <h3 id="scene-form-title">编辑情景</h3>
+          <div class="pair"><label>名称<input id="scene-name" maxlength="30" autocomplete="off"></label><label class="key">序号<input id="scene-key" maxlength="1" autocomplete="off" aria-label="情景序号（一个数字或字母）"></label></div>
+          <label>怎么回<select id="scene-mode"><option value="chat">群聊 · 同时回</option><option value="round">群聊 · 依次回</option><option value="relay">接力</option><option value="review">评审</option><option value="route">自动分派</option></select></label>
+          <div class="checks" id="scene-members-line"><span>参与的席位</span><label class="check"><input type="checkbox" id="scene-member-neon"><span data-name="neon">基米氖</span></label><label class="check"><input type="checkbox" id="scene-member-claude"><span data-name="claude">Claude</span></label><label class="check"><input type="checkbox" id="scene-member-codex"><span data-name="codex">Codex</span></label></div>
+          <div class="order-line" id="scene-order-line" role="group" aria-label="接力顺序"><span>接力顺序</span>
             <select id="order-1" aria-label="第一棒"></select><i>→</i><select id="order-2" aria-label="第二棒"></select><i>→</i><select id="order-3" aria-label="第三棒"></select></div>
-          <label><span>基米氖负责</span><textarea id="part-neon" rows="2" maxlength="200"></textarea></label>
-          <label><span>Claude 负责</span><textarea id="part-claude" rows="2" maxlength="200"></textarea></label>
-          <label><span>Codex 负责</span><textarea id="part-codex" rows="2" maxlength="200"></textarea></label>
-          <div class="row"><small id="roles-note"></small><button type="submit" id="roles-save">保存分工</button></div>
+          <div class="scene-seat" data-seat="neon"><b data-name="neon">基米氖</b>
+            <label>职责<textarea id="part-neon" rows="2" maxlength="200"></textarea></label>
+            <label>人设<textarea id="persona-neon" rows="2" maxlength="1000" placeholder="比如：说话简洁，偏向挑毛病"></textarea></label>
+            <div class="pair"><label>型号<select id="scene-model-neon"></select></label><label>档位<select id="scene-effort-neon"></select></label></div></div>
+          <div class="scene-seat" data-seat="claude"><b data-name="claude">Claude</b>
+            <label>职责<textarea id="part-claude" rows="2" maxlength="200"></textarea></label>
+            <label>人设<textarea id="persona-claude" rows="2" maxlength="1000" placeholder="比如：说话简洁，偏向挑毛病"></textarea></label>
+            <div class="pair"><label>型号<select id="scene-model-claude"></select></label><label>档位<select id="scene-effort-claude"></select></label></div></div>
+          <div class="scene-seat" data-seat="codex"><b data-name="codex">Codex</b>
+            <label>职责<textarea id="part-codex" rows="2" maxlength="200"></textarea></label>
+            <label>人设<textarea id="persona-codex" rows="2" maxlength="1000" placeholder="比如：说话简洁，偏向挑毛病"></textarea></label>
+            <div class="pair"><label>型号<select id="scene-model-codex"></select></label><label>档位<select id="scene-effort-codex"></select></label></div></div>
+          <div class="combo-line"><label>型号组合<select id="combo-pick"><option value="">选一组填进上面</option></select></label><button type="button" class="small" id="combo-delete">删除这组</button></div>
+          <div class="combo-line"><label>把上面的型号存为组合<input id="combo-name" maxlength="30" placeholder="比如：省钱、全力" autocomplete="off"></label><button type="button" class="small" id="combo-save">存组合</button></div>
+          <div class="row"><small id="scene-form-note"></small><span><button type="button" class="small" id="scene-cancel">取消</button> <button type="submit" id="scene-save">保存情景</button></span></div>
         </form>
         <div class="block"><h3>评审</h3>
           <p class="hint">“发给”选评审时，选好型号的各席先各自回答（互相看不到），再匿名互评并排名，最后由主席汇总。三席时一共 7 次调用。</p>

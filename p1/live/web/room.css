@@ -214,3 +214,33 @@ button.ref { justify-self: start }
 .approval .what code { font: 11.5px var(--mono); background: var(--panel); border: 1px solid var(--soft); border-radius: 3px; padding: 0 4px }
 .approval .seat-dot { align-self: center }
 .approval button.allow { background: var(--ink); color: #fff; border-color: var(--ink) }
+/* Seat pictures */
+img.avatar { border-radius: 50%; object-fit: cover; object-position: center 18%; background: var(--sunk); border: 1px solid var(--line); flex: none }
+.seat-line img.avatar { width: 30px; height: 30px; border-color: var(--seat, var(--line)) }
+.seat-sub { padding-left: 37px }
+.seat-form h3 { font-size: 13px; gap: 9px }
+.seat-form h3::before { display: none }
+.seat-form h3 img.avatar { width: 40px; height: 40px; border: 2px solid var(--seat, var(--line)) }
+.identity { display: flex; gap: 4px; align-items: center }
+.identity input { flex: 1; font-size: 12px; padding: 3px 6px }
+.event-head img.avatar { width: 20px; height: 20px; align-self: center }
+.live-item + .live-item { margin-top: 8px; padding-top: 8px; border-top: 1px dashed #c9d3df }
+.live-item .event-head img.avatar { width: 18px; height: 18px }
+/* Scenes */
+.scene-current { font-size: 12px; font-weight: 600 }
+.scene-list { list-style: none; padding: 0; display: grid; gap: 2px }
+.scene-row { display: flex; align-items: center; gap: 6px; padding: 4px 6px; border-radius: 4px; font-size: 12px }
+.scene-row.current { background: #eef3fa; box-shadow: inset 3px 0 0 var(--blue) }
+.scene-row kbd { font: 11px var(--mono); min-width: 20px; text-align: center; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 3px; padding: 0 4px; background: var(--panel) }
+.scene-label { flex: 1; min-width: 0; overflow-wrap: anywhere }
+.scene-label small { display: block; color: var(--muted); font-size: 10.5px }
+.scene-row button { padding: 1px 6px }
+.pair { display: flex; gap: 8px }
+.pair > label { flex: 1 }
+.pair > label.key { flex: 0 0 64px }
+.checks { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; font-size: 11px; color: var(--muted) }
+.scene-seat { border-top: 1px solid var(--soft); padding-top: 6px; display: grid; gap: 5px }
+.scene-seat > b { font-size: 12px }
+.combo-line { display: flex; gap: 6px; align-items: end }
+.combo-line label { flex: 1 }
+#scene-form textarea { font-size: 12px }

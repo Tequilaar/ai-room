@@ -1,7 +1,21 @@
 import { renderMarkdown } from './markdown.js'
 
 const seats = ['neon', 'claude', 'codex']
-const names = { yan: 'Yan', neon: '基米氖', claude: 'Claude', codex: 'Codex', system: '系统' }
+const defaultNames = { yan: 'Yan', neon: '基米氖', claude: 'Claude', codex: 'Codex', system: '系统' }
+// Display names Yan chose for the seats (shared by every room); the built-in names are the fallback.
+const nameOf = id => snapshot?.profile?.names?.[id] ?? defaultNames[id] ?? id
+let pictureVersion = Date.now()
+function avatar(seat, size = 28) {
+  const img = elt('img', 'avatar')
+  img.src = '/avatars/' + seat + '?v=' + pictureVersion
+  img.alt = ''
+  img.width = img.height = size
+  img.dataset.seat = seat
+  return img
+}
+function refreshAvatars() {
+  for (const img of document.querySelectorAll('img.avatar[data-seat]')) img.src = '/avatars/' + img.dataset.seat + '?v=' + pictureVersion
+}
 const states = {
   ready: '就绪', running: '运行中', blocked: '已阻断', interrupted_needs_review: '结果待核对',
   completed: '已完成', aborted: '已中止', unavailable: '不可用', unverified: '尚未核实',
@@ -13,7 +27,7 @@ const kinds = {
   queued: '排队', unqueued: '取消排队', notice: '房间提示', access: '权限设置', workspace: '工作文件夹', mentions: '互相点名设置', intent: '派发意图', receipt: '回执', artifact: '产物', handoff: '交接',
   blocked: '已阻断', interrupted: '中断', recovered: '恢复核对', resume: '核对后继续', pause: '暂停派发', abort: '中止',
   complete: '完成', completed: '完成', decision: '决定', task_started: '任务开始',
-  roles: '分工设置', router: '分派设置', routed: '自动分派', memory: '房间记忆', exported: '导出纪要', undone: '撤销改动',
+  roles: '分工设置', router: '分派设置', scene: '切换情景', routed: '自动分派', memory: '房间记忆', exported: '导出纪要', undone: '撤销改动',
   approval: '请求批准', approval_result: '批准结果', steered: '中途补充', handover: '额度转交', substituted: '换人接替', fallback: '转交设置', chair: '评审主席'
 }
 // Conversation records get a full body; the room's own bookkeeping is one line each.
@@ -45,7 +59,8 @@ const askingSeats = ['neon', 'claude', 'codex']
 const seatFields = new Map()
 const rosterLines = new Map()
 let snapshot = null
-let rolesDirty = false
+let editing = null
+const sceneModes = { chat: '群聊 · 同时回', round: '群聊 · 依次回', relay: '接力', review: '评审', route: '自动分派' }
 let routerDirty = false
 let inspectedSeq = null
 let busy = false
@@ -100,7 +115,7 @@ function fieldLabel(seat, field, title) {
   input.spellcheck = false
   input.autocomplete = 'off'
   input.disabled = true
-  input.setAttribute('aria-label', names[seat] + ' ' + title)
+  input.setAttribute('aria-label', nameOf(seat) + ' ' + title)
   label.append(input)
   return [label, input]
 }
@@ -124,10 +139,11 @@ function initSeats() {
     const button = elt('button', 'seat-row')
     button.type = 'button'
     button.dataset.seat = seat
-    button.setAttribute('aria-label', names[seat] + ' 席位设置')
+    button.setAttribute('aria-label', nameOf(seat) + ' 席位设置')
     const line = elt('span', 'seat-line')
     const state = elt('span', 'seat-state', '…')
-    line.append(elt('span', 'seat-dot'), elt('b', '', names[seat]), state)
+    const name = elt('b', '', nameOf(seat))
+    line.append(avatar(seat, 30), name, state)
     const role = elt('span', 'seat-sub')
     const model = elt('span', 'seat-sub mono')
     const quota = elt('span', 'seat-sub')
@@ -138,13 +154,42 @@ function initSeats() {
     })
     row.append(button)
     byId('roster').append(row)
-    rosterLines.set(seat, { state, role, model, quota })
+    rosterLines.set(seat, { state, role, model, quota, name })
   }
   for (const seat of seats) {
     const form = elt('form', 'seat-form')
     form.id = 'settings-' + seat
     form.dataset.seat = seat
-    const heading = elt('h3', '', names[seat])
+    const heading = elt('h3')
+    const headingName = elt('span', '', nameOf(seat))
+    heading.append(avatar(seat, 40), headingName)
+    // Name and picture: shared by every room, not part of any scene.
+    const identity = elt('div', 'identity')
+    const nameInput = elt('input')
+    nameInput.id = 'name-' + seat
+    nameInput.maxLength = 20
+    nameInput.placeholder = defaultNames[seat]
+    nameInput.setAttribute('aria-label', defaultNames[seat] + ' 的显示名')
+    const nameSave = elt('button', 'small', '改名')
+    nameSave.type = 'button'
+    nameSave.id = 'name-save-' + seat
+    nameSave.addEventListener('click', () => mutate({ type: 'name', seat, name: nameInput.value.trim() }, () => { nameInput.dataset.dirty = '' }))
+    nameInput.addEventListener('input', () => { nameInput.dataset.dirty = '1'; updateButtons() })
+    const file = elt('input')
+    file.type = 'file'
+    file.accept = 'image/png,image/jpeg,image/webp'
+    file.id = 'picture-' + seat
+    file.hidden = true
+    file.addEventListener('change', () => { if (file.files?.[0]) uploadPicture(seat, file.files[0]); file.value = '' })
+    const pick = elt('button', 'small', '换头像')
+    pick.type = 'button'
+    pick.id = 'picture-pick-' + seat
+    pick.addEventListener('click', () => file.click())
+    const reset = elt('button', 'small', '默认头像')
+    reset.type = 'button'
+    reset.id = 'picture-reset-' + seat
+    reset.addEventListener('click', () => mutate({ type: 'picturereset', seat }, () => { pictureVersion = Date.now() }))
+    identity.append(nameInput, nameSave, pick, reset, file)
     const selected = elt('small')
     selected.id = 'selected-' + seat
     const provider = elt('small', 'provider')
@@ -169,7 +214,7 @@ function initSeats() {
     save.type = 'submit'
     save.id = 'save-' + seat
     save.disabled = true
-    save.setAttribute('aria-label', '保存' + names[seat] + '选择')
+    save.setAttribute('aria-label', '保存' + nameOf(seat) + '选择')
     const foot = elt('div', 'seat-foot')
     foot.append(effortLabel, save)
     const creditsLine = elt('label', 'check')
@@ -177,7 +222,7 @@ function initSeats() {
     credits.type = 'checkbox'
     credits.id = 'credits-' + seat
     credits.disabled = true
-    credits.setAttribute('aria-label', names[seat] + ' 订阅额度用完后使用 credits')
+    credits.setAttribute('aria-label', nameOf(seat) + ' 订阅额度用完后使用 credits')
     creditsLine.append(credits, elt('span', '', '订阅额度用完后使用 credits'))
     const creditsNote = elt('small', '', creditNotes[seat])
     const sessionLine = elt('div', 'seat-foot')
@@ -187,14 +232,14 @@ function initSeats() {
     fresh.type = 'button'
     fresh.id = 'fresh-' + seat
     fresh.disabled = true
-    fresh.setAttribute('aria-label', '让' + names[seat] + '下次开新会话')
+    fresh.setAttribute('aria-label', '让' + nameOf(seat) + '下次开新会话')
     fresh.addEventListener('click', () => mutate({ type: 'reset', seat }))
     sessionLine.append(session, fresh)
     const accessLabel = elt('label', '', '能做什么')
     const accessPick = elt('select')
     accessPick.id = 'access-' + seat
     accessPick.disabled = true
-    accessPick.setAttribute('aria-label', names[seat] + ' 能做什么')
+    accessPick.setAttribute('aria-label', nameOf(seat) + ' 能做什么')
     accessPick.append(...Object.entries(accessLabels).filter(([value]) => value !== 'ask' || askingSeats.includes(seat)).map(([value, text]) => option(value, text)))
     accessPick.addEventListener('change', () => mutate({ type: 'access', seat, level: accessPick.value }))
     accessLabel.append(accessPick)
@@ -203,11 +248,15 @@ function initSeats() {
     autoBox.type = 'checkbox'
     autoBox.id = 'auto-' + seat
     autoBox.disabled = true
-    autoBox.setAttribute('aria-label', names[seat] + ' 群聊发言时主动参与')
+    autoBox.setAttribute('aria-label', nameOf(seat) + ' 群聊发言时主动参与')
     autoLine.append(autoBox, elt('span', '', '群聊发言时主动参与'))
-    form.append(heading, provider, selected, quota, modelLabel, foot, catalogLine, accessLabel, sessionLine, autoLine, elt('small', '', autoNote), creditsLine, creditsNote)
+    form.append(heading, identity, provider, selected, quota, modelLabel, foot, catalogLine, accessLabel, sessionLine, autoLine, elt('small', '', autoNote), creditsLine, creditsNote)
     byId('settings').append(form)
+    // Who answers is now set by the scene; the old per-seat switch stays for the terminal only.
+    autoLine.hidden = true
+    autoLine.nextElementSibling && (autoLine.nextElementSibling.hidden = true)
     const fields = { model, effort, modelPick, effortPick, catalogNote, reload, quota, auto: autoBox, access: accessPick, useList: false,
+      headingName, nameInput, nameSave, pick, reset,
       selected, provider, save, credits, session, fresh, dirty: false }
     autoBox.addEventListener('change', () => mutate({ type: 'auto', seat, enabled: autoBox.checked }))
     modelPick.addEventListener('change', () => fillEfforts(seat, modelPick.value, effortPick.value))
@@ -233,7 +282,7 @@ function pickList(seat, field, title) {
   const select = elt('select')
   select.id = field + '-' + seat
   select.disabled = true
-  select.setAttribute('aria-label', names[seat] + ' ' + title)
+  select.setAttribute('aria-label', nameOf(seat) + ' ' + title)
   return select
 }
 
@@ -316,32 +365,43 @@ function updateButtons() {
   byId('recipient').disabled = locked
   // While a task runs, a new request waits in line; a stopped task is closed by the new request.
   const routing = Boolean(snapshot?.routing)
-  if (recipient === 'review') {
+  if (recipient === 'scene') {
+    const scene = snapshot?.scene
+    const what = scene ? scene.name : '群聊'
+    byId('start').textContent = working ? '排队：' + what : halted ? '发送 · ' + what + '（取代当前任务）' : '发送 · ' + what
+  } else if (recipient === 'review') {
     byId('start').textContent = working ? '排队：开始评审' : halted ? '开始评审（取代当前任务）' : '开始评审'
   } else if (recipient === 'route') {
     byId('start').textContent = routing ? '正在分派上一条…' : '自动分派' + (working ? '（结果排队）' : halted ? '（取代当前任务）' : '')
   } else {
     const first = (snapshot?.roles?.order ?? seats)[0]
-    const target = single ? '@' + names[recipient] + ' 单席召请' : '@' + names[first] + ' 开始接力'
+    const target = single ? '@' + nameOf(recipient) + ' 单席召请' : '@' + nameOf(first) + ' 开始接力'
     byId('start').textContent = working ? '排队：' + target : halted && !(task.state === 'blocked' && !task.opId && single && recipient !== task.seat)
       ? target + '（取代当前任务）' : target
   }
-  byId('start').disabled = locked || blank || (!single && !['relay', 'route', 'review'].includes(recipient)) || (recipient === 'route' && routing)
+  byId('start').disabled = locked || blank || (!single && !['scene', 'relay', 'route', 'review'].includes(recipient)) ||
+    ((recipient === 'route' || (recipient === 'scene' && snapshot?.scene?.mode === 'route')) && routing)
   byId('review-chair').disabled = locked
-  for (const field of byId('roles-form').elements) field.disabled = locked
+  for (const field of byId('scene-form').elements) field.disabled = locked
+  for (const el of byId('scene-list').querySelectorAll('button')) el.disabled = locked
+  byId('scene-new').disabled = locked || !snapshot?.profile
   for (const field of byId('router-form').elements) field.disabled = locked
-  byId('roles-save').disabled = locked || !rolesDirty
+  for (const f of seatFields.values()) {
+    f.nameSave.disabled = locked || !snapshot?.profile || !f.nameInput.dataset.dirty
+    f.pick.disabled = f.reset.disabled = locked || !snapshot?.profile
+  }
   byId('export').disabled = byId('export-new').disabled = locked || !snapshot?.events?.length
   byId('memory-save').disabled = locked || !byId('memory-text').value.trim()
   for (const button of byId('memory-list').querySelectorAll('button')) button.disabled = locked
   byId('router-save').disabled = locked || !routerDirty
   byId('note').disabled = locked || blank
-  const live = snapshot?.live
-  byId('steer').hidden = !live
-  byId('steer').disabled = locked || blank || !live
-  if (live) byId('steer').textContent = live.canSteer ? '中途补充给 ' + names[live.seat] : '补充给 ' + names[live.seat] + '（这一轮后发出）'
+  const lives = snapshot?.lives?.length ? snapshot.lives : snapshot?.live ? [snapshot.live] : []
+  byId('steer').hidden = !lives.length
+  byId('steer').disabled = locked || blank || !lives.length
+  if (lives.length === 1) byId('steer').textContent = lives[0].canSteer ? '中途补充给 ' + nameOf(lives[0].seat) : '补充给 ' + nameOf(lives[0].seat) + '（这一轮后发出）'
+  else if (lives.length) byId('steer').textContent = '中途补充给正在回复的 ' + lives.length + ' 席'
   const autoSeats = seats.filter(seat => snapshot?.auto?.[seat])
-  byId('note').textContent = !autoSeats.length || halted ? '发言' : (working ? '发言（讨论排队）· ' : '发言 · ') + autoSeats.map(seat => names[seat]).join('、') + ' 可回应'
+  byId('note').textContent = !autoSeats.length || halted ? '只记录' : (working ? '发言（讨论排队）· ' : '发言 · ') + autoSeats.map(seat => nameOf(seat)).join('、') + ' 可回应'
   byId('next').hidden = hasOpenTask || !snapshot?.queue?.length
   byId('next').disabled = locked
   byId('new-room-save').disabled = locked || working || !byId('new-room-name').value.trim()
@@ -377,7 +437,7 @@ function showTask(task) {
   status.textContent = task ? (states[task.state] ?? task.state) : '待开始'
   status.dataset.state = task?.state ?? 'idle'
   status.dataset.tone = task && stopped.has(task.state) ? 'stopped' : 'normal'
-  byId('task-detail').textContent = task ? [task.id, names[task.seat]].filter(Boolean).join(' · ') : '当前没有任务。'
+  byId('task-detail').textContent = task ? [task.id, nameOf(task.seat)].filter(Boolean).join(' · ') : '当前没有任务。'
   const reason = byId('task-reason')
   reason.textContent = task?.reason || ''
   if (task?.state === 'interrupted_needs_review' && task.opId) {
@@ -390,7 +450,7 @@ function showRouting(data) {
   const box = byId('routing')
   const about = data.routing && data.events.find(event => event.event_id === data.routing.eventId)
   box.hidden = !data.routing
-  box.textContent = data.routing ? '正在自动分派' + (about ? ' #' + about.seq : '') + '（' + names[data.routing.seat] + ' 判断）' : ''
+  box.textContent = data.routing ? '正在自动分派' + (about ? ' #' + about.seq : '') + '（' + nameOf(data.routing.seat) + ' 判断）' : ''
 }
 
 function renderInspector(event) {
@@ -401,7 +461,7 @@ function renderInspector(event) {
     return
   }
   const meta = elt('dl')
-  for (const [label, value] of [['序号', event.seq], ['事件', kinds[event.kind] ?? event.kind], ['作者', names[event.actor] ?? event.actor], ['席位', names[event.seat] ?? event.seat], ['接收席位', names[event.toSeat]], ['型号 / 档位', event.selection && choiceLabel(event.selection)], ['任务', event.taskId], ['操作', event.opId]]) {
+  for (const [label, value] of [['序号', event.seq], ['事件', kinds[event.kind] ?? event.kind], ['作者', nameOf(event.actor) ?? event.actor], ['席位', nameOf(event.seat) ?? event.seat], ['接收席位', nameOf(event.toSeat)], ['型号 / 档位', event.selection && choiceLabel(event.selection)], ['任务', event.taskId], ['操作', event.opId]]) {
     if (value !== null && value !== undefined) meta.append(elt('dt', '', label), elt('dd', 'mono', String(value)))
   }
   target.append(meta, elt('pre', 'raw', event.text ?? ''))
@@ -502,7 +562,7 @@ function showMemory(data) {
   list.replaceChildren(...(items.length ? items.map(item => {
     const row = elt('li')
     const text = elt('span', '', item.note)
-    text.append(' ', elt('small', '', '（' + (names[item.by] ?? item.by) + '，#' + item.seq + '）'))
+    text.append(' ', elt('small', '', '（' + (nameOf(item.by) ?? item.by) + '，#' + item.seq + '）'))
     const drop = elt('button', 'small', '删除')
     drop.type = 'button'
     drop.setAttribute('aria-label', '删除记忆：' + item.note)
@@ -518,9 +578,9 @@ function showQueue(data) {
   list.hidden = !queue.length
   list.replaceChildren(...queue.map((entry, i) => {
     const item = elt('li')
-    const who = entry.request.type === 'ask' ? '@' + names[entry.request.seat] : entry.request.type === 'round' ? '讨论'
+    const who = entry.request.type === 'ask' ? '@' + nameOf(entry.request.seat) : entry.request.type === 'round' ? '讨论'
       : entry.request.type === 'review' ? '评审 · ' + reviewStages[entry.request.stage] : '接力'
-    const from = entry.mentionedBy ? '（' + names[entry.mentionedBy.seat] + ' 点名）' : ''
+    const from = entry.mentionedBy ? '（' + nameOf(entry.mentionedBy.seat) + ' 点名）' : ''
     const cancel = elt('button', 'small', '取消')
     cancel.type = 'button'
     cancel.addEventListener('click', () => mutate({ type: 'unqueue', id: entry.id }))
@@ -538,7 +598,7 @@ function showApprovals(data) {
     const row = elt('div', 'approval')
     row.dataset.seat = item.seat
     const what = elt('span', 'what')
-    what.append(elt('b', '', names[item.seat] + (item.kind === 'command' ? ' 想运行命令：' : ' 想改动文件：')), elt('code', '', item.summary))
+    what.append(elt('b', '', nameOf(item.seat) + (item.kind === 'command' ? ' 想运行命令：' : ' 想改动文件：')), elt('code', '', item.summary))
     const allow = elt('button', 'small allow', '允许')
     const deny = elt('button', 'small', '拒绝')
     for (const [button, value] of [[allow, true], [deny, false]]) {
@@ -554,15 +614,19 @@ function showApprovals(data) {
 
 function showLive(data) {
   const box = byId('live')
-  const live = data.live
-  if (!live) { box.hidden = true; box.replaceChildren(); return }
-  const head = elt('span', 'event-head')
-  head.append(elt('b', '', '正在回复'), elt('span', 'event-role', names[live.seat] ?? live.seat))
-  const body = elt('div', 'event-body md')
-  if (live.text) body.append(renderMarkdown(document, live.text))
-  else body.append(elt('span', 'hint', '等待第一段文字…'))
-  box.replaceChildren(head, body)
-  box.hidden = false
+  const lives = data.lives?.length ? data.lives : data.live ? [data.live] : []
+  box.hidden = !lives.length
+  box.replaceChildren(...lives.map(live => {
+    const item = elt('div', 'live-item')
+    item.dataset.actor = live.seat
+    const head = elt('span', 'event-head')
+    head.append(avatar(live.seat, 18), elt('span', 'event-role', nameOf(live.seat)), elt('b', '', '正在回复'))
+    const body = elt('div', 'event-body md')
+    if (live.text) body.append(renderMarkdown(document, live.text))
+    else body.append(elt('span', 'hint', '等待第一段文字…'))
+    item.append(head, body)
+    return item
+  }))
 }
 
 function renderEvents(events) {
@@ -584,14 +648,16 @@ function renderEvents(events) {
     const label = event.kind === 'original' && event.scope === 'review' ? '评审 · ' + reviewStages[event.stage]
       : event.kind === 'original' && event.fromQueue ? '开始排队的请求'
       : event.kind === 'original' && event.fromMessage ? '自动分派'
-      : event.kind === 'original' && event.scope === 'round' ? '群聊发言'
-      : event.kind === 'original' && event.mentionedBy ? names[event.mentionedBy.seat] + ' 点名 ' + names[event.seat]
-      : event.kind === 'original' && event.scope === 'single' ? '点名 ' + names[event.seat]
-      : event.kind === 'original' ? '接力 · ' + (event.order ?? seats).map(seat => names[seat]).join(' → ')
-      : event.kind === 'queued' ? '排队' + (event.request?.type === 'ask' ? ' · @' + names[event.request.seat] : event.request?.type === 'round' ? ' · 讨论'
+      : event.kind === 'original' && event.scope === 'chat' ? '群聊 · 同时回'
+      : event.kind === 'original' && event.scope === 'round' ? (event.chat ? '群聊 · 依次回' : '群聊发言')
+      : event.kind === 'original' && event.mentionedBy ? nameOf(event.mentionedBy.seat) + ' 点名 ' + nameOf(event.seat)
+      : event.kind === 'original' && event.scope === 'single' ? '点名 ' + nameOf(event.seat)
+      : event.kind === 'original' ? '接力 · ' + (event.order ?? seats).map(seat => nameOf(seat)).join(' → ')
+      : event.kind === 'queued' ? '排队' + (event.request?.type === 'ask' ? ' · @' + nameOf(event.request.seat) : event.request?.type === 'round' ? ' · 讨论'
         : event.request?.type === 'review' ? ' · 评审' : ' · 接力')
       : event.kind === 'artifact' ? '回复' : kinds[event.kind] ?? event.kind
-    head.append(elt('span', 'seq', '#' + event.seq), elt('span', 'event-role', names[event.actor ?? event.seat] ?? event.actor ?? event.seat ?? ''),
+    const who = event.actor ?? event.seat
+    head.append(elt('span', 'seq', '#' + event.seq), ...(!sys && seats.includes(who) ? [avatar(who, 20)] : []), elt('span', 'event-role', nameOf(who) ?? who ?? ''),
       elt('b', '', label))
     if (sys) head.append(elt('span', 'event-text', event.text ?? ''))
     if (event.at) head.append(elt('span', 'event-time', clock(event.at)))
@@ -608,23 +674,115 @@ function renderEvents(events) {
   renderInspector(events.find(event => event.seq === inspectedSeq))
 }
 
-// Fill the hand-off settings from the room unless the person is editing them.
-function fillRoles(data) {
-  const presets = data.presets ?? {}
-  const pick = byId('roles-preset')
-  pick.replaceChildren(...Object.entries(presets).map(([id, preset]) => option(id, preset.label)), option('custom', '自定义'))
-  const roles = data.roles
-  if (!roles) return
-  pick.value = presets[roles.preset] ? roles.preset : 'custom'
-  setOrder(roles.order)
-  for (const seat of seats) byId('part-' + seat).value = roles.parts[seat] ?? ''
-  byId('roles-note').textContent = '当前：' + roles.order.map(seat => names[seat]).join(' → ')
+function button(className, text, onClick) {
+  const el = elt('button', className, text)
+  el.type = 'button'
+  el.addEventListener('click', onClick)
+  return el
+}
+
+// Scenes: the list with their keys, the current one marked, and the editor.
+function renderScenes(data) {
+  const scenes = data.profile?.scenes ?? []
+  const current = data.scene
+  byId('scene-block').hidden = !data.profile
+  const describe = scene => scene.name === sceneModes[scene.mode] ? scene.name : scene.name + '（' + sceneModes[scene.mode] + '）'
+  byId('scene-current').textContent = current ? '当前：' + (current.key ? current.key.toUpperCase() + ' · ' : '') + describe(current) : ''
+  byId('scene-list').replaceChildren(...scenes.map(scene => {
+    const row = elt('li', 'scene-row' + (current?.id === scene.id ? ' current' : ''))
+    row.dataset.id = scene.id
+    const label = elt('span', 'scene-label', scene.name)
+    if (scene.name !== sceneModes[scene.mode]) label.append(elt('small', '', sceneModes[scene.mode]))
+    row.append(elt('kbd', '', scene.key ? scene.key.toUpperCase() : '·'), label,
+      button('small use', '使用', () => mutate({ type: 'scene', id: scene.id })),
+      button('small', '编辑', () => openEditor(scene)),
+      button('small', '删除', () => mutate({ type: 'scenedelete', id: scene.id })))
+    return row
+  }))
+  const pick = byId('combo-pick')
+  const value = pick.value
+  pick.replaceChildren(option('', '选一组填进上面'), ...(data.profile?.combos ?? []).map(combo => option(combo.id, combo.name)))
+  pick.value = [...pick.options].some(item => item.value === value) ? value : ''
+  for (const el of document.querySelectorAll('[data-name]')) el.textContent = nameOf(el.dataset.name)
+}
+
+function openEditor(scene) {
+  editing = scene.id ?? ''
+  byId('scene-form').hidden = false
+  byId('scene-form-title').textContent = editing ? '编辑情景：' + scene.name : '新建情景'
+  byId('scene-name').value = scene.name ?? ''
+  byId('scene-key').value = scene.key ?? ''
+  byId('scene-mode').value = scene.mode
+  for (const seat of seats) {
+    byId('scene-member-' + seat).checked = scene.members.includes(seat)
+    byId('part-' + seat).value = scene.parts[seat] ?? ''
+    byId('persona-' + seat).value = scene.personas?.[seat] ?? ''
+    fillSceneModel(seat, scene.models?.[seat])
+  }
+  setOrder(scene.order)
+  syncEditor()
+  byId('scene-form-note').textContent = ''
+  byId('scene-form').scrollIntoView({ block: 'nearest' })
+  updateButtons()
+}
+function closeEditor() {
+  editing = null
+  byId('scene-form').hidden = true
+  updateButtons()
+}
+function syncEditor() {
+  const mode = byId('scene-mode').value
+  byId('scene-order-line').hidden = mode !== 'relay'
+  byId('scene-members-line').hidden = mode === 'relay' || mode === 'route'
+}
+function fillSceneModel(seat, choice) {
+  const items = snapshot?.catalogs?.[seat]?.items ?? []
+  const pick = byId('scene-model-' + seat)
+  const options = [option('', '沿用当前选择')]
+  if (choice?.model && !items.some(item => item.model === choice.model)) options.push(option(choice.model, choice.model))
+  for (const item of items) options.push(option(item.model, item.label === item.model ? item.model : item.label + ' · ' + item.model))
+  pick.replaceChildren(...options)
+  pick.value = choice?.model ?? ''
+  fillSceneEffort(seat, choice?.effort)
+}
+function fillSceneEffort(seat, preferred) {
+  const model = byId('scene-model-' + seat).value
+  const item = (snapshot?.catalogs?.[seat]?.items ?? []).find(entry => entry.model === model)
+  const efforts = item?.efforts ?? (preferred ? [preferred] : [])
+  const select = byId('scene-effort-' + seat)
+  select.replaceChildren(...(model && efforts.length ? efforts.map(effort => option(effort, effort)) : [option('', '—')]))
+  select.value = model ? [preferred, item?.defaultEffort, efforts[0]].find(effort => effort && efforts.includes(effort)) ?? '' : ''
+}
+function editorModels() {
+  const models = {}
+  for (const seat of seats) {
+    const model = byId('scene-model-' + seat).value, effort = byId('scene-effort-' + seat).value
+    if (model && effort) models[seat] = { model, effort }
+  }
+  return models
+}
+function readEditor() {
+  const mode = byId('scene-mode').value
+  const members = seats.filter(seat => byId('scene-member-' + seat).checked)
+  const order = [1, 2, 3].map(i => byId('order-' + i).value).filter(Boolean)
+  const parts = Object.fromEntries(seats.map(seat => [seat, byId('part-' + seat).value.replace(/\s+/g, ' ').trim() || '一起聊天']))
+  const personas = Object.fromEntries(seats.map(seat => [seat, byId('persona-' + seat).value.trim()]).filter(([, text]) => text))
+  const models = editorModels()
+  const key = byId('scene-key').value.trim().toLowerCase()
+  if (!byId('scene-name').value.trim()) return '请给情景起个名字。'
+  if (key && !/^[0-9a-z]$/.test(key)) return '序号只能是一个数字或字母。'
+  if (mode === 'relay' && (new Set(order).size !== order.length || order.length < 2)) return '接力顺序需要 2 到 3 个不同的席位。'
+  if ((mode === 'chat' || mode === 'round') && !members.length) return '至少选一个参与的席位。'
+  if (mode === 'review' && members.length < 2) return '评审至少要两个席位。'
+  return { id: editing ?? '', key, name: byId('scene-name').value.trim(), mode,
+    members: mode === 'relay' ? order : mode === 'route' ? seats : members, order: order.length >= 2 ? order : seats, parts, personas,
+    models: Object.keys(models).length ? models : null }
 }
 
 function setOrder(order) {
   for (let i = 1; i <= 3; i++) {
     const select = byId('order-' + i)
-    select.replaceChildren(...(i === 3 ? [option('', '—')] : []), ...seats.map(seat => option(seat, names[seat])))
+    select.replaceChildren(...(i === 3 ? [option('', '—')] : []), ...seats.map(seat => option(seat, nameOf(seat))))
     select.value = order[i - 1] ?? ''
   }
 }
@@ -643,7 +801,7 @@ function fillRouter(data, keep = false) {
   const model = items.find(item => item.model === byId('router-model').value)
   byId('router-efforts').replaceChildren(...(model?.efforts ?? []).map(effort => option(effort, effort)))
   const known = !items.length || Boolean(model)
-  byId('router-note').textContent = '当前：' + names[router.seat] + ' · ' + router.model + ' · ' + router.effort +
+  byId('router-note').textContent = '当前：' + nameOf(router.seat) + ' · ' + router.model + ' · ' + router.effort +
     (known ? '' : '。这个型号不在该席的目录里，分派时会被该席的检查拦下。')
 }
 
@@ -665,7 +823,7 @@ function apply(data, force = false) {
     inspectedSeq = null
     for (const f of seatFields.values()) f.dirty = false
     byId('workspace-path').dataset.dirty = ''
-    rolesDirty = routerDirty = false
+    routerDirty = false
   }
   const thread = byId('thread')
   const stick = !snapshot || thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80
@@ -703,6 +861,9 @@ function apply(data, force = false) {
       : catalog ? '型号目录：' + catalog.items.length + ' 个，' + clock(catalog.at) + ' 读取' : '正在读取型号目录…'
     f.session.textContent = data.sessions?.[seat]?.continues ? '下次点名：接续上一轮会话，只补发未读发言' : '下次点名：开新会话，附上最近的房间记录'
     const roster = rosterLines.get(seat)
+    roster.name.textContent = nameOf(seat)
+    f.headingName.textContent = nameOf(seat)
+    if (!f.nameInput.dataset.dirty) f.nameInput.value = data.profile?.names?.[seat] ?? ''
     roster.state.textContent = label ?? '状态未知'
     roster.state.dataset.state = profile.state
     roster.role.textContent = roleName(seat)
@@ -724,10 +885,10 @@ function apply(data, force = false) {
   showRooms(data)
   showQueue(data)
   showMemory(data)
-  if (!rolesDirty) fillRoles(data)
+  renderScenes(data)
   fillRouter(data, routerDirty)
   const order = data.roles?.order ?? seats
-  byId('recipient').querySelector('option[value=relay]').textContent = '接力 · ' + order.map(seat => names[seat]).join(' → ')
+  byId('recipient').querySelector('option[value=relay]').textContent = '接力 · ' + order.map(seat => nameOf(seat)).join(' → ')
   byId('mentions').checked = data.mentions === true
   byId('fallback').checked = data.fallback === true
   byId('review-chair').value = data.chair ?? ''
@@ -787,6 +948,24 @@ async function refresh(explicit) {
   }
 }
 
+// Pictures go up as the raw image; the room answers with its new state.
+async function uploadPicture(seat, file) {
+  if (!token || !snapshot || busy) return
+  if (file.size > 3 * 1024 * 1024) { notify('头像不能超过 3 MB。'); return }
+  busy = true
+  updateButtons()
+  try {
+    const response = await fetch('/api/avatar?seat=' + seat, { method: 'POST', credentials: 'omit', cache: 'no-store', redirect: 'error',
+      headers: { 'Content-Type': file.type, Authorization: 'Bearer ' + token }, body: file })
+    const payload = await readResponse(response)
+    pictureVersion = Date.now()
+    apply(payload, true)
+    refreshAvatars()
+    notify('')
+  } catch (error) { notify(error.message || '头像没有上传成功。') }
+  finally { busy = false; updateButtons() }
+}
+
 async function mutate(command, success, announce = false, refused) {
   if (!token || !snapshot || busy || needRefresh) return
   busy = true
@@ -802,6 +981,7 @@ async function mutate(command, success, announce = false, refused) {
     validate(payload)
     success?.()
     apply(payload, true)
+    if (command.type === 'picturereset') refreshAvatars()
     notify(announce ? payload.events.at(-1)?.text ?? '' : '')
   } catch (error) {
     if (token && refused?.(error.message ?? '')) { notify(error.message); return }
@@ -859,28 +1039,41 @@ byId('memory-form').addEventListener('submit', event => {
   const text = byId('memory-text').value.trim()
   if (text) mutate({ type: 'remember', text }, () => { byId('memory-text').value = '' })
 })
-byId('roles-preset').addEventListener('change', () => {
-  const preset = snapshot?.presets?.[byId('roles-preset').value]
-  if (preset) {
-    setOrder(preset.order)
-    for (const seat of seats) byId('part-' + seat).value = preset.parts[seat] ?? ''
-  }
-  rolesDirty = true
-  updateButtons()
+byId('scene-new').addEventListener('click', () => {
+  const base = snapshot?.scene
+  if (base) openEditor({ ...base, id: '', key: '', name: base.name + ' 副本' })
 })
-byId('roles-form').addEventListener('input', event => {
-  if (event.target === byId('roles-preset')) return
-  byId('roles-preset').value = 'custom'
-  rolesDirty = true
-  updateButtons()
-})
-byId('roles-form').addEventListener('submit', event => {
+byId('scene-cancel').addEventListener('click', closeEditor)
+byId('scene-mode').addEventListener('change', syncEditor)
+for (const seat of seats) byId('scene-model-' + seat).addEventListener('change', () => fillSceneEffort(seat))
+byId('scene-form').addEventListener('submit', event => {
   event.preventDefault()
-  const order = [1, 2, 3].map(i => byId('order-' + i).value).filter(Boolean)
-  const parts = Object.fromEntries(seats.map(seat => [seat, byId('part-' + seat).value.replace(/\s+/g, ' ').trim()]))
-  if (new Set(order).size !== order.length || order.length < 2) { byId('roles-note').textContent = '接力顺序需要 2 到 3 个不同的席位。'; return }
-  if (seats.some(seat => !parts[seat])) { byId('roles-note').textContent = '每席都要写一句职责。'; return }
-  mutate({ type: 'roles', preset: byId('roles-preset').value, order, parts }, () => { rolesDirty = false })
+  const scene = readEditor()
+  if (typeof scene === 'string') { byId('scene-form-note').textContent = scene; return }
+  mutate({ type: 'scenesave', scene }, closeEditor, false, message => { byId('scene-form-note').textContent = message; return true })
+})
+byId('combo-pick').addEventListener('change', () => {
+  const combo = snapshot?.profile?.combos?.find(item => item.id === byId('combo-pick').value)
+  if (combo) for (const seat of seats) if (combo.models[seat]) fillSceneModel(seat, combo.models[seat])
+})
+byId('combo-save').addEventListener('click', () => {
+  const name = byId('combo-name').value.trim()
+  const models = editorModels()
+  if (!name || !Object.keys(models).length) { byId('scene-form-note').textContent = '先在上面选好型号，再给这组起个名字。'; return }
+  mutate({ type: 'combosave', combo: { id: '', name, models } }, () => { byId('combo-name').value = '' })
+})
+byId('combo-delete').addEventListener('click', () => {
+  const id = byId('combo-pick').value
+  if (id) mutate({ type: 'combodelete', id })
+})
+// ⌥⌘ + a scene's key switches to it. The key is read from the physical key, so ⌥ does not turn letters into symbols.
+document.addEventListener('keydown', event => {
+  if (!event.altKey || !event.metaKey || event.ctrlKey || event.shiftKey) return
+  const key = /^Digit(\d)$/.exec(event.code)?.[1] ?? /^Key([A-Z])$/.exec(event.code)?.[1]?.toLowerCase()
+  const scene = key && snapshot?.profile?.scenes?.find(item => item.key === key)
+  if (!scene) return
+  event.preventDefault()
+  mutate({ type: 'scene', id: scene.id }, null, true)
 })
 byId('router-form').addEventListener('input', event => {
   routerDirty = true
@@ -898,8 +1091,9 @@ function postText(type) {
   const original = draft.value
   if (byId(type).disabled) return
   const recipient = byId('recipient').value
-  if (type === 'start' && !['relay', 'route', 'review', ...seats].includes(recipient)) return
-  const command = type === 'start' && seats.includes(recipient) ? { type: 'ask', seat: recipient, text: original }
+  if (type === 'start' && !['scene', 'relay', 'route', 'review', ...seats].includes(recipient)) return
+  const command = type === 'start' && recipient === 'scene' ? { type: 'say', text: original }
+    : type === 'start' && seats.includes(recipient) ? { type: 'ask', seat: recipient, text: original }
     : type === 'start' && recipient === 'review' ? { type: 'review', text: original }
     : type === 'start' && recipient === 'route' ? { type: 'route', text: original } : { type, text: original }
   mutate(command, () => {
