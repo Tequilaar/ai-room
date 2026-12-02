@@ -419,3 +419,51 @@ button.suggestion-text:hover { color: var(--text); border-color: var(--blue-line
 .consensus-card .row { display: flex; gap: 8px; align-items: center }
 .consensus-card .row label { white-space: nowrap; display: flex; gap: 6px; align-items: center }
 .consensus-card .row input { flex: 1; min-width: 0 }
+
+/* ---- The phone entry (html[data-remote]). Two layouts: the folded screen (one column) and the unfolded one
+   (record beside the board). The Mac's settings, files, terminal and git are not shown on the phone. ---- */
+.remote-only { display: none }
+.via { font-size: 10.5px; color: var(--muted); border: 1px solid var(--line); border-radius: 3px; padding: 0 5px; white-space: nowrap }
+html[data-remote] .remote-only:not([hidden]) { display: revert }
+html[data-remote] .inspector, html[data-remote] .rail, html[data-remote] .new-room, html[data-remote] #export, html[data-remote] #export-new,
+html[data-remote] #attach, html[data-remote] #mic, html[data-remote] .tree-card .card-actions, html[data-remote] .undo, html[data-remote] .file-row button + button,
+html[data-remote] #compact + span, html[data-remote] .toggle, html[data-remote] .top-search, html[data-remote] .mode-note, html[data-remote] #refresh { display: none !important }
+html[data-remote] body { display: grid; grid-template-rows: 44px minmax(0, 1fr); height: 100dvh; overflow: hidden }
+html[data-remote] .topbar { height: 44px; gap: 10px; padding: 0 10px }
+html[data-remote] .brand { width: auto }
+html[data-remote] .room { display: grid; grid-template-columns: minmax(0, 1fr); min-height: 0 }
+html[data-remote] .conversation > .thread { max-height: none }
+html[data-remote] .conv-head { align-items: center; flex-wrap: wrap; padding: 8px 12px 6px }
+html[data-remote] #room-select { width: auto; max-width: 60vw; font-size: 15px; font-weight: 640 }
+html[data-remote] #room-select:not([hidden]) + * { margin-left: 0 }
+html[data-remote] #room-select:not([hidden]) ~ h1, html[data-remote] h1:has(+ #room-select:not([hidden])) { display: none }
+html[data-remote] .head-actions { margin-left: auto }
+html[data-remote] .taskbar, html[data-remote] .event-item { padding-left: 12px; padding-right: 12px }
+html[data-remote] .composer { padding: 8px 10px calc(10px + env(safe-area-inset-bottom)) }
+html[data-remote] .composer textarea { min-height: 44px; font-size: 15px }
+html[data-remote] button { min-height: 32px }
+html[data-remote] button.small { min-height: 28px; padding: 3px 9px; font-size: 12px }
+html[data-remote] .composer-foot { gap: 6px }
+html[data-remote] .recipient-label { flex: 1 1 100%; display: flex; gap: 6px; align-items: center }
+html[data-remote] .composer-actions { margin-left: auto }
+html[data-remote] .board { flex-direction: column; padding: 10px 12px }
+html[data-remote] .board-column { max-width: none; flex: none; width: 100% }
+@media (min-width: 700px) {
+  html[data-remote] .room { grid-template-columns: minmax(0, 1fr) minmax(300px, 40%) }
+  html[data-remote] .remote-side:not([hidden]) { display: flex; flex-direction: column; min-height: 0; overflow-y: auto; border-left: 1px solid var(--line); background: var(--sunk) }
+  html[data-remote] .remote-side .board { display: flex; overflow: visible; flex: none }
+}
+/* Pairing a phone */
+.pair-screen { position: fixed; inset: 0; z-index: 50; background: var(--bg); display: grid; place-items: center; padding: 20px }
+.pair-card { width: min(380px, 100%); display: grid; gap: 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 18px }
+.pair-card h2 { font-size: 17px }
+.pair-card label { display: grid; gap: 4px; font-size: 13px }
+.pair-card input { font-size: 18px; padding: 8px 10px }
+#pair-code { letter-spacing: .3em; font-family: var(--mono) }
+.pair-note { min-height: 1.4em; font-size: 13px; color: var(--amber) }
+.pair-card button { padding: 9px; font-size: 15px }
+.pair-show { display: flex; gap: 12px; align-items: center; margin: 6px 0 }
+.pair-qr img { width: 168px; height: 168px; image-rendering: pixelated; border-radius: 4px; display: block }
+.pair-show > div:last-child { display: grid; gap: 4px; font-size: 12px }
+.pair-code { font: 600 24px var(--mono); letter-spacing: .12em }
+@media (max-width: 699.98px) { html[data-remote] .remote-side.remote-only { display: none } }

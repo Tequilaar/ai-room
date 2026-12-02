@@ -102,6 +102,12 @@ export async function openRoomSet({ directory, open, background = true }) {
     opened: () => [...opened.values()],
     whenAllOpen: () => others,
     async snapshot() { return { ...(await room.snapshot()), roomId: current.id, rooms: list() } },
+    // A room that is open here, by id (the phone looks at rooms on its own).
+    roomOf: id => opened.get(id) ?? null,
+    async snapshotOf(id) {
+      const there = opened.get(id)
+      return there ? { ...(await there.snapshot()), roomId: id, rooms: list() } : { ...(await room.snapshot()), roomId: current.id, rooms: list() }
+    },
     async create(name) {
       if (!validName(name)) throw error('房间名称需要 1 到 40 个字。', 400)
       return change(async () => {

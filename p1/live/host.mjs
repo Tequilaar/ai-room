@@ -13,6 +13,7 @@ import { createActivityWriter, defaultActivityFile } from './activity.mjs'
 import { findFiles, listFolder, previewFile, saveFile, within, imageTypes } from './folders.mjs'
 import { createRunLog } from './runs.mjs'
 import { hookBodyLimit, newSecret } from './triggers.mjs'
+import { createRemote } from './remote.mjs'
 import { dirname } from 'node:path'
 import { validAttachment, uploadLimit } from './attachments.mjs'
 import { createShell, screenshot } from './shell.mjs'
@@ -70,6 +71,7 @@ export async function openLocalRooms(directory = stateDirectory) {
 function asSet(target, profile = null) {
   if (typeof target?.current === 'function') return target
   return { current: () => target, profile, close: () => target.close(), shell: createShell(), search: null, hook: (secret, body) => target.hook?.(secret, body) ?? null,
+    roomOf: id => id === 'only' ? target : null, snapshotOf: async () => ({ ...(await target.snapshot()), roomId: 'only' }), list: () => null,
     snapshot: async () => ({ ...(await target.snapshot()), ...(profile ? { profile: profile.view() } : {}) }),
     create: async () => { throw Object.assign(new Error('这个入口只有一个房间。'), {status:409}) },
     switchTo: async () => { throw Object.assign(new Error('这个入口只有一个房间。'), {status:409}) } }
@@ -155,9 +157,31 @@ export function checkCommand(cmd) {
 // All browser paths go through this boundary. Only the local host selects the providers and storage.
 const pictureTypes = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp' }
 const newId = () => 'u-' + randomBytes(5).toString('hex')
-export function makeHandler(target, origin, token, profile = null) {
+// What a paired phone may do (see remote.mjs): read the room, talk, and decide what waits for Yan. Settings,
+// files, the terminal, git and anything that changes how the seats work stay on the Mac.
+const remoteCommands = new Set(['say', 'ask', 'note', 'start', 'review', 'consensus', 'route', 'steer', 'revise', 'approve', 'approveplan', 'dropplan',
+  'consensusact', 'verify', 'fixfrom', 'pause', 'abort', 'continue', 'next', 'unqueue', 'queuefront', 'stopseat', 'openroom', 'catalog'])
+const remoteReads = new Set(['/api/diff', '/api/attachment', '/api/search'])
+const bearer = value => /^Bearer ([A-Za-z0-9_-]{1,200})$/.exec(String(value ?? ''))?.[1] ?? null
+
+// One handler per entry. The Mac's own entry (127.0.0.1, the launch token) can do everything; the phone entry
+// (options.remote: the Tailscale address, paired devices) only what remoteCommands and remoteReads allow.
+export function makeHandler(target, origin, token, profile = null, { remote = null, control = null } = {}) {
   const rooms = asSet(target, profile)
-  const authority = new URL(origin).host
+  const authority = origin ? new URL(origin).host : null
+  // Each phone looks at a room of its own choosing; the Mac's window is not switched by it.
+  const viewing = new Map()
+  const currentId = () => rooms.list?.()?.current ?? 'only'
+  const roomFor = device => {
+    const id = viewing.get(device.id)
+    const there = id ? rooms.roomOf?.(id) : null
+    return there ? { room: there, id } : { room: rooms.current(), id: currentId() }
+  }
+  const remoteShown = async device => {
+    const { id } = roomFor(device)
+    const base = rooms.snapshotOf ? await rooms.snapshotOf(id) : await rooms.snapshot()
+    return { ...base, ...(rooms.profile ? { profile: rooms.profile.view() } : {}), remote: { device: device.name } }
+  }
   // Things Yan does from the page that are not room records: the terminal panel, the preview server,
   // a screenshot of the preview for a seat, and opening a pull request.
   async function runTool(tool, room) {
@@ -185,13 +209,23 @@ export function makeHandler(target, origin, token, profile = null) {
   }
   // What the page gets: the room, plus where a local script reaches this run's webhooks (the port changes with
   // every start, so scripts should use trigger.mjs, which looks the address up).
-  const shown = async () => ({ ...(await rooms.snapshot()), hooks: { base: origin + '/hook/', script: fileURLToPath(new URL('./trigger.mjs', import.meta.url)) } })
-  return async function handle({method, path, host, callerOrigin, authorization, contentType, body='', raw}) {
-    if (host !== authority || (callerOrigin != null && callerOrigin !== origin)) return failure(403,'非本房间来源。')
+  const shown = async () => ({ ...(await rooms.snapshot()), hooks: { base: origin + '/hook/', script: fileURLToPath(new URL('./trigger.mjs', import.meta.url)) },
+    // While a phone may be changing the room, the Mac's page keeps looking.
+    phone: control ? { running: control.running } : null })
+  return async function handle({method, path, host, callerOrigin, authorization, contentType, body='', raw, peer}) {
+    const here = remote ? 'http://' + host : origin
+    if (remote) {
+      if (!remote.hosts().includes(host) || (callerOrigin != null && callerOrigin !== here)) return failure(403,'非本房间来源。')
+      if (!(await remote.checkPeer(peer))) return failure(403,'这台设备不在你的 Tailscale 网络里。')
+    } else if (host !== authority || (callerOrigin != null && callerOrigin !== origin)) return failure(403,'非本房间来源。')
+    const device = remote ? remote.authenticate(bearer(authorization)) : null
+    const allowed = () => remote ? Boolean(device) : permittedToken(authorization, token)
+    const refusal = remote ? '这台手机还没有配对，或者配对已经失效。' : '请从本次启动给出的房间地址打开。'
     // A webhook trigger, called by a script on this Mac. The secret in the address is the permission; a web page
     // cannot call it (any Origin header is refused), and nothing but 127.0.0.1 is listened on.
     const hooked = /^\/hook\/([A-Za-z0-9_-]{24,64})$/.exec(path)
     if (hooked) {
+      if (remote) return failure(404,'不存在的入口。')
       if (method !== 'POST' || callerOrigin != null) return failure(403,'只接受本机脚本的 POST。')
       if (Buffer.byteLength(body) > hookBodyLimit) return failure(413,'事件内容过长（最多 8 KB）。')
       let answer = null
@@ -201,7 +235,9 @@ export function makeHandler(target, origin, token, profile = null) {
     }
     if (method === 'GET' && assets.has(path)) {
       const [file,type]=assets.get(path)
-      return {status:200,type,body:await readFile(new URL('./web/'+file,import.meta.url),'utf8')}
+      const text = await readFile(new URL('./web/'+file,import.meta.url),'utf8')
+      // The phone gets the same page, marked so it lays itself out for a phone and hides what it cannot use.
+      return {status:200,type,body:remote && path === '/' ? text.replace('<html lang="zh-CN">', '<html lang="zh-CN" data-remote="1">') : text}
     }
     // Seat pictures: the one Yan uploaded, or the default that ships with the page.
     const picture = /^\/avatars\/(neon|claude|codex)(?:\?v=\d{1,16})?$/.exec(path)
@@ -212,19 +248,31 @@ export function makeHandler(target, origin, token, profile = null) {
     }
     const upload = /^\/api\/avatar\?seat=(neon|claude|codex)$/.exec(path)
     if (upload) {
-      if (!permittedToken(authorization,token)) return failure(401,'请从本次启动给出的房间地址打开。')
-      if (method !== 'POST' || callerOrigin !== origin) return failure(403,'只接受来自本房间的上传。')
+      if (remote) return failure(403,'手机上不能改头像。')
+      if (!allowed()) return failure(401,refusal)
+      if (method !== 'POST' || callerOrigin !== here) return failure(403,'只接受来自本房间的上传。')
       if (!rooms.profile) return failure(409,'这个入口不能改头像。')
       try { rooms.profile.setPicture(upload[1], contentType?.split(';')[0].trim(), raw ?? Buffer.from(body)) }
       catch (e) { return failure(e.status ?? 400, e.message) }
       return {status:200,type:'application/json',body:JSON.stringify(await shown())}
     }
     // Everything else under /api/ needs the room's token. Reads of folders, files, diffs and git change nothing.
-    const url = new URL(path, origin)
+    const url = new URL(path, here)
+    const json = value => ({ status:200, type:'application/json', body:JSON.stringify(value) })
+    // A phone pairing itself: the only call a phone may make without a token of its own.
+    if (remote && url.pathname === '/api/pair') {
+      if (method !== 'POST' || callerOrigin !== here || contentType?.split(';')[0].trim() !== 'application/json') return failure(403,'只接受来自本房间的 JSON。')
+      let asked
+      try { asked = JSON.parse(body) } catch { return failure(400,'JSON 无效。') }
+      try { return json(await remote.pair(asked?.code, asked?.name, peer)) }
+      catch (e) { return failure(Number.isInteger(e.status) ? e.status : 500, e.message || '配对没有完成。') }
+    }
+    if (remote && url.pathname.startsWith('/api/') && url.pathname !== '/api/room' && !(remoteReads.has(url.pathname) && method === 'GET')) {
+      return failure(allowed() ? 403 : 401, allowed() ? '手机上不能用这项，请在 Mac 上操作。' : refusal)
+    }
     if (url.pathname !== '/api/room' && url.pathname.startsWith('/api/')) {
-      if (!permittedToken(authorization,token)) return failure(401,'请从本次启动给出的房间地址打开。')
-      const room = rooms.current()
-      const json = value => ({ status:200, type:'application/json', body:JSON.stringify(value) })
+      if (!allowed()) return failure(401,refusal)
+      const room = remote ? roomFor(device).room : rooms.current()
       const folderAt = () => {
         const list = room.folders?.() ?? []
         const index = Number(url.searchParams.get('folder') ?? 0)
@@ -232,10 +280,24 @@ export function makeHandler(target, origin, token, profile = null) {
         return list[index]
       }
       try {
+        // Phone access, set up from the Mac's own page only.
+        if (url.pathname === '/api/remote') {
+          if (!control) return failure(404,'这个入口没有手机访问。')
+          if (method === 'GET') return json(control.status())
+          if (method !== 'POST' || callerOrigin !== here || contentType?.split(';')[0].trim() !== 'application/json') return failure(403,'只接受来自本房间的 JSON。')
+          let asked
+          try { asked = JSON.parse(body) } catch { return failure(400,'JSON 无效。') }
+          if (asked?.action === 'enable') return json(await control.setEnabled(asked.on === true))
+          if (asked?.action === 'keepawake') return json(control.setKeepAwake(asked.on === true))
+          if (asked?.action === 'pair') return json(control.startPairing())
+          if (asked?.action === 'cancelpair') return json(control.cancelPairing())
+          if (asked?.action === 'revoke' && typeof asked.id === 'string') return json(control.revoke(asked.id))
+          return failure(400,'不支持的操作。')
+        }
         if (method === 'GET' && url.pathname === '/api/files') return json(listFolder(folderAt(), url.searchParams.get('path') ?? ''))
         if (method === 'GET' && url.pathname === '/api/file') return json(previewFile(folderAt(), url.searchParams.get('path') ?? ''))
         if (method === 'POST' && url.pathname === '/api/file') {
-          if (callerOrigin !== origin || contentType?.split(';')[0].trim() !== 'application/json') return failure(403,'只接受来自本房间的 JSON。')
+          if (callerOrigin !== here || contentType?.split(';')[0].trim() !== 'application/json') return failure(403,'只接受来自本房间的 JSON。')
           let edit
           try { edit = JSON.parse(body) } catch { return failure(400,'JSON 无效。') }
           return json(saveFile(folderAt(), url.searchParams.get('path') ?? '', edit?.text, { stamp: typeof edit?.stamp === 'string' ? edit.stamp : null, create: edit?.create === true, force: edit?.force === true }))
@@ -254,7 +316,7 @@ export function makeHandler(target, origin, token, profile = null) {
             if (!found) return failure(404,'没有这个附件。')
             return { status:200, type:found.type, body:await readFile(found.path) }
           }
-          if (method !== 'POST' || callerOrigin !== origin) return failure(403,'只接受来自本房间的上传。')
+          if (method !== 'POST' || callerOrigin !== here) return failure(403,'只接受来自本房间的上传。')
           return json(room.attachments.save(url.searchParams.get('name') ?? 'file', raw ?? Buffer.from(body)))
         }
         if (method === 'GET' && url.pathname === '/api/shell') return json({ runs:rooms.shell.list(), preview:rooms.shell.previewing() })
@@ -267,7 +329,7 @@ export function makeHandler(target, origin, token, profile = null) {
         }
         if (method === 'GET' && url.pathname === '/api/search') return json({ results:rooms.search ? await rooms.search(url.searchParams.get('q') ?? '') : [] })
         if (method === 'POST' && url.pathname === '/api/tools') {
-          if (callerOrigin !== origin || contentType?.split(';')[0].trim() !== 'application/json') return failure(403,'只接受来自本房间的 JSON。')
+          if (callerOrigin !== here || contentType?.split(';')[0].trim() !== 'application/json') return failure(403,'只接受来自本房间的 JSON。')
           let tool
           try { tool = JSON.parse(body) } catch { return failure(400,'JSON 无效。') }
           return json(await runTool(tool, room))
@@ -279,15 +341,25 @@ export function makeHandler(target, origin, token, profile = null) {
       }
     }
     if (path !== '/api/room') return failure(404,'不存在的入口。')
-    if (!permittedToken(authorization,token)) return failure(401,'请从本次启动给出的房间地址打开。')
+    if (!allowed()) return failure(401,refusal)
     if (!['GET','POST'].includes(method)) return failure(405,'不支持的操作。')
     try {
-      if (method === 'GET') return {status:200,type:'application/json',body:JSON.stringify(await shown())}
-      if (callerOrigin !== origin || contentType?.split(';')[0].trim() !== 'application/json') return failure(403,'只接受来自本房间的 JSON。')
+      if (method === 'GET') return {status:200,type:'application/json',body:JSON.stringify(remote ? await remoteShown(device) : await shown())}
+      if (callerOrigin !== here || contentType?.split(';')[0].trim() !== 'application/json') return failure(403,'只接受来自本房间的 JSON。')
       if (Buffer.byteLength(body) > limit) return failure(413,'命令过长。')
       let cmd
       try { cmd=JSON.parse(body) } catch { return failure(400,'JSON 无效。') }
       if (!checkCommand(cmd)) return failure(400,'命令字段无效。')
+      if (remote) {
+        if (!remoteCommands.has(cmd.type)) return failure(403,'手机上不能做这项，请在 Mac 上操作。')
+        if (cmd.attachments?.length) return failure(403,'手机上不能附文件。')
+        // Switching rooms on the phone changes only what this phone shows.
+        if (cmd.type === 'openroom') {
+          if (!rooms.roomOf?.(cmd.id)) return failure(404,'找不到这个房间，或者它还没有打开。')
+          viewing.set(device.id, cmd.id)
+        } else await roomFor(device).room.dispatch(cmd, { via: { device: device.name } })
+        return {status:200,type:'application/json',body:JSON.stringify(await remoteShown(device))}
+      }
       const shared = ['name', 'scene', 'scenesave', 'scenedelete', 'combosave', 'combodelete', 'picturereset']
       if (shared.includes(cmd.type) && !rooms.profile) return failure(409,'这个入口没有共享的情景和席位设置。')
       if (cmd.type === 'newroom') await rooms.create(cmd.name)
@@ -318,21 +390,20 @@ export function makeHandler(target, origin, token, profile = null) {
 }
 
 export function serveRoom(directory=stateDirectory) {
-  return listenForRoom(() => openLocalRooms(directory))
+  return listenForRoom(() => openLocalRooms(directory), null, { directory })
 }
 
 // Tests can supply an already-open isolated room; HTTP clients cannot choose this factory.
-export async function serveBrowserRoom(room, { profile = null } = {}) {
-  try { return await listenForRoom(() => room, profile) }
+export async function serveBrowserRoom(room, { profile = null, remote = null } = {}) {
+  try { return await listenForRoom(() => room, profile, remote) }
   catch (error) { await room.close(); throw error }
 }
 
-async function listenForRoom(open, profile = null) {
-  const token=randomBytes(32).toString('base64url')
-  let handle
-  let room
+// One HTTP server: reads the request (with a size limit by path) and answers with whatever handler is current.
+function makeServer(current) {
   const server=http.createServer(async(req,res)=>{
     const send=(r)=>{res.writeHead(r.status,{...headers,'Content-Type':r.type});res.end(r.body)}
+    const handle = current()
     if (!handle) return send(failure(503,'房间正在启动。'))
     try {
       let size=0
@@ -346,23 +417,36 @@ async function listenForRoom(open, profile = null) {
       }
       const raw=Buffer.concat(chunks)
       send(await handle({method:req.method,path:req.url,host:req.headers.host,callerOrigin:req.headers.origin,
-        authorization:req.headers.authorization,contentType:req.headers['content-type'],body:raw.toString('utf8'),raw}))
+        authorization:req.headers.authorization,contentType:req.headers['content-type'],body:raw.toString('utf8'),raw,peer:req.socket.remoteAddress}))
     } catch { if (!res.headersSent) send(failure(500,'请求中断。请核对记录。')) }
   })
   server.requestTimeout=10000
   server.headersTimeout=8000
   server.keepAliveTimeout=2000
-  await new Promise((ok,fail)=>{server.once('error',fail);server.listen(0,'127.0.0.1',()=>{server.removeListener('error',fail);ok()})})
+  return server
+}
+const listenOn = (server, port, address) => new Promise((ok,fail)=>{server.once('error',fail);server.listen(port,address,()=>{server.removeListener('error',fail);ok(server)})})
+
+async function listenForRoom(open, profile = null, remoteOptions = null) {
+  const token=randomBytes(32).toString('base64url')
+  let handle = null, remoteHandle = null
+  let room
+  const server = makeServer(() => handle)
+  await listenOn(server, 0, '127.0.0.1')
+  // Phone access (off until Yan turns it on): a second server on the Tailscale address only, with its own handler.
+  const control = remoteOptions ? createRemote({ ...remoteOptions, listen: (address, port) => listenOn(makeServer(() => remoteHandle), port, address) }) : null
   try {
     room=await open()
     const origin='http://127.0.0.1:'+server.address().port
-    handle=makeHandler(room,origin,token,profile)
-    return {entry:origin+'/#room='+token, close:async()=>{
+    handle=makeHandler(room,origin,token,profile,{ control })
+    if (control) { remoteHandle = makeHandler(room,null,null,profile,{ remote: control }); await control.init() }
+    return {entry:origin+'/#room='+token, remote: control, close:async()=>{
       handle=null
+      remoteHandle=null
       try { room.shell?.close?.() } catch {}
       const closed=new Promise(resolve=>server.close(resolve))
       server.closeAllConnections()
-      await Promise.all([closed,room.close()])
+      await Promise.all([closed,room.close(),control?.close()])
     }}
-  } catch(e) {server.close();throw e}
+  } catch(e) {server.close();await control?.close().catch(() => {});throw e}
 }

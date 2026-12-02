@@ -52,8 +52,11 @@ const active = new Set(['ready', 'running'])
 const stopped = new Set(['blocked', 'interrupted_needs_review'])
 const byId = id => document.getElementById(id)
 const tokenStorage = 'ai-room:live:launch-token'
-const reopen = '请用本机启动窗口给出的完整地址打开房间。'
-let token = readLaunchToken()
+// The phone entry (served on the Tailscale address, marked on <html>): the token comes from pairing and is kept.
+const remote = document.documentElement.dataset.remote === '1'
+const deviceStorage = 'ai-room:device-token'
+const reopen = remote ? '这台手机还没有配对，或者配对已经失效。' : '请用本机启动窗口给出的完整地址打开房间。'
+let token = remote ? (() => { try { return localStorage.getItem(deviceStorage) } catch { return null } })() : readLaunchToken()
 const creditNotes = {
   neon: '关：订阅额度用完就停。开：用完后继续用 AI Credits。',
   claude: '关：动用超额用量的回复不采用。开：照常采用（超额本身需在 Claude 账号里开启）。',
@@ -455,6 +458,7 @@ function updateButtons() {
   // A task keeps running in the room Yan leaves, so rooms can be switched and made at any time.
   byId('new-room-save').disabled = locked || !byId('new-room-name').value.trim()
   for (const button of byId('room-list').querySelectorAll('button')) button.disabled = locked || button.getAttribute('aria-current') === 'true'
+  byId('room-select').disabled = locked
   byId('mentions').disabled = byId('fallback').disabled = locked
   desk?.lock(locked)
   board?.lock(locked)
@@ -695,6 +699,42 @@ function takeSuggestion() {
   updateButtons()
   return true
 }
+// The phone's room switcher (the left rail is not shown on a phone).
+function fillRoomSelect(data) {
+  const select = byId('room-select')
+  const rooms = data.rooms?.list ?? []
+  select.hidden = !remote || rooms.length < 2
+  const label = room => room.name + (room.status?.busy ? ' · 进行中' : (room.status?.approvals || room.status?.plan) ? ' · 等你' : '')
+  if ([...select.options].map(item => item.value + item.textContent).join() !== rooms.map(room => room.id + label(room)).join()) {
+    select.replaceChildren(...rooms.map(room => option(room.id, label(room))))
+  }
+  select.value = data.roomId ?? ''
+}
+// Pairing this phone: the code from the Mac (or from the scanned address) for a token of its own.
+function showPairing() {
+  if (!remote) return
+  byId('pair-screen').hidden = false
+  const code = new URLSearchParams(location.hash.slice(1)).get('pair')
+  if (code && /^\d{6}$/.test(code)) byId('pair-code').value = code
+}
+async function pairPhone(event) {
+  event.preventDefault()
+  const note = byId('pair-note')
+  note.textContent = '正在配对…'
+  byId('pair-go').disabled = true
+  try {
+    const response = await fetch('/api/pair', { method: 'POST', credentials: 'omit', cache: 'no-store', redirect: 'error', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: byId('pair-code').value.trim(), name: byId('pair-name').value.trim() }) })
+    const answer = await response.json().catch(() => ({}))
+    if (!response.ok || !answer.token) throw new Error(answer.error || '配对没有完成。')
+    try { localStorage.setItem(deviceStorage, answer.token) } catch {}
+    token = answer.token
+    history.replaceState(null, '', location.pathname)
+    byId('pair-screen').hidden = true
+    note.textContent = ''
+    refresh(true)
+  } catch (error) { note.textContent = error.message } finally { byId('pair-go').disabled = false }
+}
 function showRooms(data) {
   const list = byId('room-list')
   const rooms = data.rooms?.list ?? []
@@ -714,7 +754,8 @@ function showRooms(data) {
     item.append(button)
     return item
   }))
-  const here = rooms.find(room => room.id === data.rooms?.current)
+  fillRoomSelect(data)
+  const here = rooms.find(room => room.id === (remote ? data.roomId : data.rooms?.current))
   byId('room-title').textContent = here ? here.name : 'AI Room'
   document.title = here ? here.name + ' · AI Room' : 'AI Room'
 }
@@ -899,7 +940,7 @@ function renderEvents(events) {
       : event.kind === 'artifact' ? '回复' : kinds[event.kind] ?? event.kind
     const who = event.actor ?? event.seat
     head.append(elt('span', 'seq', '#' + event.seq), ...(!sys && seats.includes(who) ? [avatar(who, 20)] : []), elt('span', 'event-role', nameOf(who) ?? who ?? ''),
-      elt('b', '', label))
+      elt('b', '', label), ...(event.via ? [elt('span', 'via', '来自 ' + event.via.device)] : []))
     if (sys) head.append(elt('span', 'event-text', event.text ?? ''))
     if (event.at) head.append(elt('span', 'event-time', clock(event.at)))
     action.append(head)
@@ -1170,7 +1211,8 @@ function apply(data, force = false) {
     // something at any moment: look again now and then.
     const others = (data.rooms?.list ?? []).filter(room => room.id !== data.rooms.current)
     const elsewhere = others.some(room => room.status?.busy || room.status?.approvals)
-    const watching = (data.schedules ?? []).some(item => item.enabled) || (data.triggers ?? []).some(item => item.enabled) || data.queue?.length ||
+    // Either end of phone access may change the room while the other is idle: both keep looking.
+    const watching = remote || data.phone?.running || (data.schedules ?? []).some(item => item.enabled) || (data.triggers ?? []).some(item => item.enabled) || data.queue?.length ||
       others.some(room => room.status?.schedules || room.status?.triggers || room.status?.queue)
     // The room may still be starting what follows a finished task (a check by another seat, the next in line),
     // and a prediction arrives a moment after its reply: keep looking for a little while.
@@ -1184,6 +1226,7 @@ async function readResponse(response) {
   if (response.status === 401) {
     token = null
     try { sessionStorage.removeItem(tokenStorage) } catch { /* Storage is optional. */ }
+    if (remote) { try { localStorage.removeItem(deviceStorage) } catch {} showPairing() }
     throw new Error(reopen)
   }
   let payload
@@ -1197,6 +1240,7 @@ async function readResponse(response) {
 async function refresh(explicit) {
   if (!token) {
     needRefresh = true
+    if (remote) { showPairing(); updateButtons(); return }
     byId('mode').textContent = '未连接'
     byId('empty-events').textContent = '尚未读取房间记录。'
     byId('task-status').textContent = '未连接'
@@ -1704,6 +1748,9 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) clearTimeout(poll)
   else if (!needRefresh) refresh(false)
 })
+byId('pair-form').addEventListener('submit', pairPhone)
+byId('room-select').addEventListener('change', () => mutate({ type: 'openroom', id: byId('room-select').value }))
+if (remote) { document.title = 'AI Room · 手机'; byId('task-text').placeholder = '输入发言或任务原文' }
 window.addEventListener('hashchange', () => {
   if (new URLSearchParams(location.hash.slice(1)).has('room')) location.reload()
 })

@@ -28,7 +28,7 @@
 | 22 | 基米氖的上下文没有百分比 | agy 的输出不报告型号的窗口大小，只有 token 数 |
 | 23 | Pacer Plus 回复里的五点 | **AI Room 这边已处理**：进度百分比、累计用量、进程号和关闭标记、带房间和席位的完成信息、`airoom://` 跳转链接（#485–#508，见 [PACER-PLUS-HANDOFF.md](./PACER-PLUS-HANDOFF.md) 4.5）。让 Pacer 代答批准没有做，等你决定 |
 | 25 | 两席或三席来回讨论到定稿 | **已做**：“商议”情景，各席轮流发言直到都同意同一份方案，你批准后才执行（#509–#530）。多轮争执只用替身测过 |
-| 26 | 手机远程访问 | 没做，只写了方案：[MOBILE-REMOTE-PLAN.md](./MOBILE-REMOTE-PLAN.md)，有四件事等你定 |
+| 26 | 手机远程访问 | **第一步已做**：Tailscale 地址上的手机入口、配对、只能看说批，外屏和展开两种版面（[MOBILE-REMOTE-PLAN.md](./MOBILE-REMOTE-PLAN.md)）。还没在你的手机上试；通知（第二步）还没做 |
 | 24 | 预测下一句 | **已做**：由 Claude（prompt suggestions）或 Codex（prediction 分叉）给出，默认关（#485–#498）。Codex 的做法用的是实验接口；基米氖没有这个功能 |
 
 ## 还剩的

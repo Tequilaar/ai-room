@@ -1,9 +1,9 @@
 {
- "verified": "2026-12-02T16:55:00+01:00",
+ "verified": "2026-12-02T17:20:00+01:00",
  "runtime": "v24.20.0",
  "offline_tests": {
-  "tests": 174,
-  "pass": 174,
+  "tests": 179,
+  "pass": 179,
   "fail": 0,
   "by_suite": [
    {
@@ -69,6 +69,10 @@
    {
     "suite": "p1/live/consensus.test.mjs",
     "note": "see command"
+   },
+   {
+    "suite": "p1/live/remote.test.mjs",
+    "note": "see command"
    }
   ],
   "command": "node --test p1/live/*.test.mjs p1/live/providers/*.test.mjs p1/live/providers/*/*.test.mjs p1/live/wire-test/*.test.mjs p1/live/web/*.test.mjs",
@@ -91,7 +95,8 @@
    "review",
    "desk",
    "board",
-   "consensus"
+   "consensus",
+   "remote"
   ],
   "scope": "Real Chrome with a temporary profile; production room with sending switched off, plus the in-memory seat stand-ins."
  },
@@ -361,6 +366,11 @@
    "what": "Talking a plan through until every seat agrees, then doing it after approval",
    "ledger": "#509-#530",
    "result": "Neon proposed, Claude and Codex agreed with reasons, settled in one round and the room waited; after approval Claude carried the plan out and the file held the agreed third line"
+  },
+  {
+   "what": "Phone access on this Mac's real Tailscale address (sending off, no message to any seat)",
+   "ledger": "-",
+   "result": "listened on the Tailscale address only, not on 127.0.0.1; 401 before pairing; paired from this Mac with Tailscale recognising the same account; the room could be read, files and settings were refused; 401 after revoking; left off with no devices"
   }
  ],
  "evidence": "p1/live/real-evidence.json",
@@ -373,7 +383,7 @@
   "Pull-request triggers were tested with a stand-in for gh only; the webhook trigger was called over real local HTTP in the browser check.",
   "Neon's per-reply share of the plan windows is the difference of two readings; use of the same Google account elsewhere in between is counted in.",
   "A deliberation that takes several rounds, stalls, or is sent back with a remark was tested with stand-ins only; the one real run settled in a single round.",
-  "Mobile remote access is a written plan only (docs/MOBILE-REMOTE-PLAN.md).",
+  "Phone access has not been tried from the phone itself; it has no notifications yet (step two).",
   "Options for each item are in docs/OPEN-ISSUES.md."
  ]
 }

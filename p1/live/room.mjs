@@ -1,4 +1,5 @@
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { constants, closeSync, lstatSync, mkdirSync, openSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
@@ -625,6 +626,9 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
   const quotas = new Map()
   // The latest percentage each seat reported to Pacer in its current or last run (not in the ledger).
   const progress = new Map()
+  // Where the current command came from when it was not the Mac itself (a paired phone). Yan's records made while
+  // handling it say so. Work that goes on afterwards (the seats' replies, the queue) is started outside it.
+  const origin = new AsyncLocalStorage()
   // A seat's prediction of what Yan will say next, shown as a suggestion in the input box. Never in the ledger,
   // never sent by itself; it goes when Yan says anything.
   let suggestion = null, awaitingSuggestion = null
@@ -661,12 +665,14 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       const event = { seq, event_id: 'evt-' + seq, taskId: next.task?.id ?? null,
         seat: next.task?.seat ?? null, opId: next.task?.opId ?? null, ...change }
       event.at ??= new Date().toISOString()
+      const via = origin.getStore()
       event.actor = ['memory','approval','approval_result','steered'].includes(event.kind) ? event.by ?? 'yan'
         : ['queued','original'].includes(event.kind) && event.mentionedBy ? event.mentionedBy.seat
         : ['message','original','selection','credits','auto','access','workspace','mentions','roles','router','resume','abort','queued','exported','fallback','chair','scene',
           'folders','reverted','revised','context','schedules','isolation','preview','plan_dropped','web','autoresume','triggers','verifymode','requeued','suggestmode'].includes(event.kind) || (event.kind === 'worktree' && event.action !== 'created') ||
           (event.kind === 'session' && !event.auto) || (event.kind === 'unqueued' && event.byYan) ? 'yan'
         : ['artifact','handoff'].includes(event.kind) ? event.seat : 'system'
+      if (via && event.actor === 'yan') event.via = via
       event.task_id = event.taskId
       event.idempotency_key = event.opId && ['dispatch','artifact','receipt','handoff','complete'].includes(event.kind)
         ? event.opId + '/' + event.kind : event.event_id
@@ -1645,7 +1651,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       } else if (['routed', 'memory', 'blocked', 'interrupted', 'notice', 'undone', 'approval_result', 'steered', 'handover', 'verified', 'triggered', 'scheduled', 'consensus'].includes(e.kind)) {
         out.push(quote(e.text), ''); count++; continue
       } else continue
-      out.push('**' + head + '**（' + when(e.at) + '）', '', body, '')
+      out.push('**' + head + '**（' + when(e.at) + (e.via ? '，来自 ' + e.via.device : '') + '）', '', body, '')
       count++
     }
     out.push('## 房间记忆', '', ...(view.memory.length ? view.memory.map(item => '- ' + item.note + '（' + who(item.by) + '）') : ['（没有）']), '')
@@ -1656,7 +1662,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
     if (pending) return
     controller = new AbortController()
     const {signal} = controller
-    pending = (async () => {
+    pending = origin.exit(() => (async () => {
       await new Promise(resolve => setImmediate(resolve))
       for (;;) {
         while (!closing && !fault && !signal.aborted && view.task?.state === 'ready') await step(signal)
@@ -1676,7 +1682,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       // A running task that was aborted leaves the queue to go on.
       else if (!closing && !fault && !active(view.task) && view.queue.length) startNext()
       else if (!closing && !fault) maybeSummarize()
-    })
+    }))
   }
   async function whenIdle() { while (pending || routingWork || summarizeWork) await (pending ?? routingWork ?? summarizeWork) }
 
@@ -1771,7 +1777,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
   // Nothing is sent to the seats until the answer is read; any failure leaves the message as a plain remark.
   function routeMessage(message) {
     routingController = new AbortController()
-    routingWork = decide(message, routingController).finally(() => { routing = null; routingWork = null; routingController = null })
+    routingWork = origin.exit(() => decide(message, routingController).finally(() => { routing = null; routingWork = null; routingController = null }))
   }
   async function decide(message, controller) {
     const router = { ...view.router }
@@ -1842,7 +1848,11 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
     begin(req, { fromMessage:message.event_id })
   }
 
-  async function dispatch(cmd) {
+  // A command from Yan. context.via names the paired phone it came from, when it did.
+  function dispatch(cmd, context) {
+    return context?.via ? origin.run({ device: String(context.via.device ?? '手机').slice(0, 30) }, () => dispatchCommand(cmd)) : dispatchCommand(cmd)
+  }
+  async function dispatchCommand(cmd) {
     if (closing || fault) throw error('房间已停止写入。',503)
     // Reading a model list changes nothing in the ledger, so it does not depend on the revision.
     if (cmd?.type === 'catalog') return catalog(cmd.seat, cmd.refresh === true)
@@ -2132,7 +2142,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       }
       case 'summarize':
         if (summarizing) throw error('房间摘要正在整理。')
-        summarizeWork = summarize(true).catch(() => {}).finally(() => { summarizeWork = null })
+        summarizeWork = origin.exit(() => summarize(true).catch(() => {}).finally(() => { summarizeWork = null }))
         break
       case 'schedulesave': {
         const item = normalizeSchedule(cmd.schedule)

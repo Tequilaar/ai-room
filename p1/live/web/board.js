@@ -9,18 +9,33 @@ export function initBoard(app) {
   const { byId, elt, option, button, mutate, notify, nameOf } = app
   let open = app.store.get('ai-room:board') === '1'
   let triggerEditing = null
+  // On a phone that is unfolded (wide enough for two columns) the board stays beside the record.
+  const remote = document.documentElement.dataset.remote === '1'
+  const wide = window.matchMedia('(min-width: 700px)')
+  const besides = () => remote && wide.matches
+  const home = byId('board').parentElement, homeNext = byId('board').nextElementSibling
 
   function show(value) {
     open = value
     app.store.set('ai-room:board', open ? '1' : '0')
-    byId('board').hidden = !open
-    byId('thread').hidden = open
-    byId('board-toggle').setAttribute('aria-pressed', String(open))
-    byId('board-toggle').textContent = open ? '回到记录' : '看板'
-    if (open && app.snapshot) render(app.snapshot)
+    if (besides()) {
+      if (byId('board').parentElement !== byId('remote-side')) byId('remote-side').append(byId('board'))
+      byId('board').hidden = false
+      byId('thread').hidden = false
+      byId('board-toggle').hidden = true
+    } else {
+      if (byId('board').parentElement !== home) home.insertBefore(byId('board'), homeNext)
+      byId('board').hidden = !open
+      byId('thread').hidden = open
+      byId('board-toggle').hidden = false
+      byId('board-toggle').setAttribute('aria-pressed', String(open))
+      byId('board-toggle').textContent = open ? '回到记录' : '看板'
+    }
+    if ((open || besides()) && app.snapshot) render(app.snapshot)
   }
+  wide.addEventListener('change', () => show(open))
   byId('board-toggle').addEventListener('click', () => show(!open))
-  const jump = seq => { show(false); app.reveal(seq) }
+  const jump = seq => { if (!besides()) show(false); app.reveal(seq) }
 
   const badge = (text, tone = '') => { const el = elt('span', 'badge', text); if (tone) el.dataset.tone = tone; return el }
   function taskCard(task, data) {
@@ -91,7 +106,7 @@ export function initBoard(app) {
   }
   function render(data) {
     renderSettings(data)
-    if (!open) return
+    if (!open && !besides()) return
     const board = data.board ?? { tasks: [], queue: [] }
     const groups = Object.fromEntries(columns.map(([key]) => [key, []]))
     board.queue.forEach((entry, i) => groups.queued.push(queueCard(entry, i, data)))

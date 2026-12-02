@@ -33,6 +33,7 @@
     <section class="conversation" aria-labelledby="room-title">
       <div class="conv-head">
         <h1 id="room-title">房间</h1>
+        <select id="room-select" class="remote-only" aria-label="切换房间"></select>
         <span class="count" id="event-count">—</span>
         <label class="toggle"><input type="checkbox" id="compact"><span>收起系统记录</span></label>
         <span class="head-actions"><button type="button" class="small" id="board-toggle" aria-pressed="false" title="把这个房间的任务按状态排成看板：排队、进行中、等你、待验收、完成">看板</button><button type="button" class="small" id="export" title="把对话导出成 Markdown 纪要，存在房间文件夹的 exports 里">导出纪要</button><button type="button" class="small" id="export-new" title="只导出上次导出之后的记录">只导新增</button></span>
@@ -250,6 +251,15 @@
           <iframe class="preview-frame" id="preview-frame" title="开发服务器预览" sandbox="allow-scripts allow-same-origin allow-forms" hidden></iframe>
           <details><summary>服务器输出</summary><pre class="term-out" id="preview-output"></pre></details>
         </form>
+        <div class="block" id="remote-block"><h3>手机访问</h3>
+          <p class="hint">让你 Tailscale 网络里的手机打开这个房间：能看记录和看板、发言和点名、批准操作和方案；设置、文件、终端和 git 只能在 Mac 上用。只在这台 Mac 的 Tailscale 地址上开放，手机要先配对。</p>
+          <label class="check"><input type="checkbox" id="remote-on"><span>允许手机访问</span></label>
+          <p class="hint" id="remote-state">读取中…</p>
+          <label class="check"><input type="checkbox" id="remote-awake"><span>手机访问开着时，这台 Mac 不自动睡眠（合盖仍会睡眠）</span></label>
+          <div class="row"><small id="remote-note"></small><button type="button" class="small" id="remote-pair">添加手机</button></div>
+          <div class="pair-show" id="remote-pairing" hidden><div class="pair-qr" id="remote-qr"></div><div><b class="pair-code" id="remote-code"></b><small id="remote-url"></small><small id="remote-expire"></small><button type="button" class="small" id="remote-cancel">取消</button></div></div>
+          <ul class="schedule-list" id="remote-devices"></ul>
+        </div>
         <div class="block"><h3>Git 与拉取请求</h3>
           <div id="git-body" class="git-line">打开时读取主文件夹的分支和拉取请求。</div>
           <div class="row"><small id="git-note"></small><span><button type="button" class="small" id="git-refresh">刷新</button> <button type="button" class="small" id="pr-create">推送并创建拉取请求</button></span></div>
@@ -259,7 +269,18 @@
         <div id="inspection-body"><p class="hint">选择一条记录查看原文与交接。</p></div>
       </section>
     </aside>
+    <aside class="remote-side remote-only" id="remote-side" aria-label="等你处理的和看板"></aside>
   </main>
+  <section class="pair-screen" id="pair-screen" hidden>
+    <form class="pair-card" id="pair-form">
+      <h2>把这台手机连到 AI Room</h2>
+      <p class="hint">在 Mac 上的 AI Room 里打开“工具 → 手机访问”，点“添加手机”，然后扫二维码，或者把显示的 6 位配对码填在这里。</p>
+      <label>配对码<input id="pair-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required></label>
+      <label>给这台手机起个名字<input id="pair-name" maxlength="30" value="手机" autocomplete="off"></label>
+      <p class="pair-note" id="pair-note" role="status"></p>
+      <button type="submit" class="primary" id="pair-go">配对</button>
+    </form>
+  </section>
   <noscript>需要启用 JavaScript 才能读取本机房间。</noscript>
 </body>
 </html>

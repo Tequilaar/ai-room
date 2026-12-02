@@ -848,9 +848,89 @@ async function checkConsensus(directory, profile) {
   })
 }
 
+// The phone entry on the folded (412 wide) and unfolded (827 wide) screens of the phone, at its 2.625 pixel ratio:
+// pairing from the Mac's panel, talking from the phone, and what the phone does not show.
+async function checkRemote(directory, profile) {
+  const { writeFileSync } = await import('node:fs')
+  const { createServer } = await import('node:net')
+  const port = await new Promise(resolve => { const s = createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)) }) })
+  writeFileSync(join(directory, 'remote.json'), JSON.stringify({ enabled: true, port, keepAwake: false, devices: [] }))
+  const fixture = createRelayFixture()
+  const room = await openRoom({ directory: join(directory, 'room'), mode: 'protocol-fixture', providers: fixture.providers })
+  const tailscale = { self: async () => ({ online: true, ip: '127.0.0.1', userId: 7, fqdn: 'mac.tail0.ts.net', short: 'mac' }), whois: async () => ({ userId: 7, node: 'honor-magic-v6' }) }
+  const server = await serveBrowserRoom(room, { remote: { directory, tailscale, keepAwakeCommand: null } })
+  const context = await openBrowser(profile)
+  try {
+    const mac = await context.newPage()
+    mac.setDefaultTimeout(5000)
+    await visit(mac, server.entry, 'protocol-fixture')
+    await chooseAll(mac)
+    // The Mac's panel: on, the address, and a code with its QR picture.
+    await tab(mac, 'tools')
+    await expect(mac.locator('#remote-on')).toBeChecked()
+    await expect(mac.locator('#remote-state')).toContainText('http://127.0.0.1:' + port)
+    await mac.locator('#remote-pair').click()
+    await expect(mac.locator('#remote-qr img')).toBeVisible()
+    const code = (await mac.locator('#remote-code').textContent()).replace(/\s/g, '')
+    assert.match(code, /^\d{6}$/)
+    // The phone, folded: it scans the code (the address carries it), names itself and pairs.
+    const phoneContext = await context.browser()?.newContext?.({ viewport: { width: 412, height: 892 }, deviceScaleFactor: 2.625, isMobile: true, hasTouch: true, locale: 'zh-CN' }) ?? null
+    const phone = phoneContext ? await phoneContext.newPage() : await context.newPage()
+    if (!phoneContext) await phone.setViewportSize({ width: 412, height: 892 })
+    phone.setDefaultTimeout(6000)
+    const errors = []
+    phone.on('pageerror', error => errors.push(String(error)))
+    await phone.goto('http://127.0.0.1:' + port + '/#pair=' + code)
+    await expect(phone.locator('#pair-screen')).toBeVisible()
+    await expect(phone.locator('#pair-code')).toHaveValue(code)
+    await phone.locator('#pair-name').fill('V6')
+    await phone.locator('#pair-go').click()
+    await expect(phone.locator('#pair-screen')).toBeHidden()
+    await expect(phone.locator('#mode')).toHaveAttribute('data-mode', 'protocol-fixture')
+    assert.equal(new URL(phone.url()).hash, '')
+    await expect(mac.locator('#remote-devices')).toContainText('V6', { timeout: 8000 })
+    // What a phone does not get: the rail, the settings column, attachments, exports.
+    for (const id of ['#tab-seats', '#new-room-name', '#attach', '#export']) await expect(phone.locator(id)).toBeHidden()
+    const width = await phone.evaluate(() => document.documentElement.scrollWidth)
+    assert.ok(width <= 412, 'the folded page fits its width: ' + width)
+    // Talking from the phone: the record says where it came from.
+    await phone.locator('#recipient').selectOption('claude')
+    await phone.locator('#task-text').fill('手机上问一句')
+    await phone.locator('#start').click()
+    await expect(phone.locator('#events li[data-kind=original] .via')).toHaveText('来自 V6')
+    await expect(phone.locator('#events li[data-kind=artifact]')).toHaveCount(1)
+    await expect(mac.locator('#events li[data-kind=original] .via')).toHaveText('来自 V6', { timeout: 8000 })
+    // Folded: the board is a toggle. Unfolded: it sits beside the record.
+    await expect(phone.locator('#board-toggle')).toBeVisible()
+    await expect(phone.locator('#remote-side')).toBeHidden()
+    if (process.env.AIROOM_SHOTS) await phone.screenshot({ path: join(process.env.AIROOM_SHOTS, 'phone-folded.png') })
+    await phone.setViewportSize({ width: 827, height: 896 })
+    await expect(phone.locator('#remote-side')).toBeVisible()
+    await expect(phone.locator('#remote-side .board-column').first()).toBeVisible()
+    await expect(phone.locator('#thread')).toBeVisible()
+    await expect(phone.locator('#board-toggle')).toBeHidden()
+    if (process.env.AIROOM_SHOTS) await phone.screenshot({ path: join(process.env.AIROOM_SHOTS, 'phone-unfolded.png') })
+    // Smaller text settings make the folded screen narrower still.
+    await phone.setViewportSize({ width: 360, height: 780 })
+    await expect(phone.locator('#remote-side')).toBeHidden()
+    assert.ok(await phone.evaluate(() => document.documentElement.scrollWidth) <= 360)
+    // Revoked on the Mac: the phone is asked to pair again.
+    await mac.locator('#remote-devices button').click({ trial: true })
+    mac.once('dialog', dialog => dialog.accept())
+    await mac.locator('#remote-devices button').click()
+    await phone.reload()
+    await expect(phone.locator('#pair-screen')).toBeVisible()
+    assert.deepEqual(errors, [])
+    await phoneContext?.close()
+  } finally {
+    await context.close()
+    await server.close()
+  }
+}
+
 const root = await mkdtemp(join(tmpdir(),'airoom-browser-check-'))
 try {
-  for (const [label,check] of [['local',checkLocal],['relay',checkRelay],['reopen',checkReopen],['pause',checkPause],['single-seat',checkSingleSeat],['round',checkRound],['rooms',checkRooms],['queue',checkQueue],['roles',checkRoles],['undo',checkUndo],['approve',checkApprove],['review',checkReview],['desk',checkDesk],['board',checkBoard],['consensus',checkConsensus]]) {
+  for (const [label,check] of [['local',checkLocal],['relay',checkRelay],['reopen',checkReopen],['pause',checkPause],['single-seat',checkSingleSeat],['round',checkRound],['rooms',checkRooms],['queue',checkQueue],['roles',checkRoles],['undo',checkUndo],['approve',checkApprove],['review',checkReview],['desk',checkDesk],['board',checkBoard],['consensus',checkConsensus],['remote',checkRemote]]) {
     if (process.env.AIROOM_CHECK && process.env.AIROOM_CHECK !== label) continue
     const directory = join(root,label)
     await mkdir(directory)

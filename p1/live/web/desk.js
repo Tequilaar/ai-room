@@ -395,10 +395,59 @@ export function initDesk(app) {
     catch (error) { byId('git-note').textContent = error.message }
   })
 
+  // Phone access: on or off, pairing a phone (QR code and code), the paired phones.
+  let remoteTimer = null
+  const remoteAt = at => at ? new Date(at).toLocaleString('zh-CN', { hour12: false, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—'
+  function renderRemote(state) {
+    byId('remote-on').checked = state.enabled
+    byId('remote-awake').checked = state.keepAwake
+    byId('remote-awake').disabled = !state.enabled
+    byId('remote-state').textContent = state.error ? state.error
+      : !state.enabled ? '关着。' : state.running ? '开着：手机在 Tailscale 里打开 ' + state.address + (state.tailscale?.name ? '（或 http://' + state.tailscale.name + ':' + state.address.split(':').pop() + '）' : '') : '正在打开…'
+    byId('remote-pair').disabled = !state.running
+    const pairing = state.pairing
+    byId('remote-pairing').hidden = !pairing
+    if (pairing) {
+      if (byId('remote-qr').dataset.code !== pairing.code) {
+        const picture = new Image()
+        picture.alt = '配对二维码'
+        picture.src = 'data:image/svg+xml;base64,' + btoa(pairing.svg)
+        byId('remote-qr').replaceChildren(picture)
+        byId('remote-qr').dataset.code = pairing.code
+      }
+      byId('remote-code').textContent = pairing.code.slice(0, 3) + ' ' + pairing.code.slice(3)
+      byId('remote-url').textContent = '用手机相机扫码，或在手机浏览器打开 ' + pairing.url.split('#')[0] + ' 再填这个码。'
+      const left = Math.max(0, Math.round((Date.parse(pairing.expiresAt) - Date.now()) / 1000))
+      byId('remote-expire').textContent = left ? '还有 ' + Math.floor(left / 60) + ' 分 ' + String(left % 60).padStart(2, '0') + ' 秒有效' : '已过期'
+    }
+    byId('remote-devices').replaceChildren(...(state.devices.length ? state.devices.map(device => {
+      const row = elt('li')
+      const text = elt('span', '', device.name)
+      text.append(elt('small', '', (device.node ? 'Tailscale 设备 ' + device.node + ' · ' : '') + '配对于 ' + remoteAt(device.createdAt) + ' · 最近使用 ' + remoteAt(device.lastSeen)))
+      row.append(text, button('small', '撤销', () => { if (confirm('撤销 ' + device.name + ' 的配对？它要重新配对才能再打开房间。')) remoteAct({ action: 'revoke', id: device.id }) }))
+      return row
+    }) : [elt('li', 'hint', '还没有配对过的手机。')]))
+    clearTimeout(remoteTimer)
+    if (pairing && app.activeTab() === 'tools' && !document.hidden) remoteTimer = setTimeout(loadRemote, pairing.code ? 1000 : 3000)
+  }
+  async function loadRemote() {
+    try { renderRemote(await request('/api/remote')) }
+    catch (error) { byId('remote-block').hidden = /没有手机访问|不存在的入口/.test(error.message); byId('remote-state').textContent = error.message }
+  }
+  async function remoteAct(body) {
+    byId('remote-note').textContent = ''
+    try { renderRemote(await request('/api/remote', { method: 'POST', json: body })) }
+    catch (error) { byId('remote-note').textContent = error.message }
+  }
+  byId('remote-on').addEventListener('change', () => remoteAct({ action: 'enable', on: byId('remote-on').checked }))
+  byId('remote-awake').addEventListener('change', () => remoteAct({ action: 'keepawake', on: byId('remote-awake').checked }))
+  byId('remote-pair').addEventListener('click', () => remoteAct({ action: 'pair' }))
+  byId('remote-cancel').addEventListener('click', () => remoteAct({ action: 'cancelpair' }))
+
   // Tabs that load on demand.
   app.onTab(name => {
     if (name === 'files' && !byId('files-tree').children.length) openFolder(Number(byId('files-folder').value || 0), '')
-    if (name === 'tools') { loadShell(); if (!gitLoaded) loadGit() }
+    if (name === 'tools') { loadShell(); if (!gitLoaded) loadGit(); loadRemote() }
   })
 
   return {

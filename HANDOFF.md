@@ -35,7 +35,7 @@
 
 随后按 Pacer Plus 的回复补了活动文件（进度百分比、累计用量、进程号、带房间和席位的完成信息）和 `airoom://` 跳转链接，三席的回执都有了这一轮的 token 数；又加了“预测你的下一句”（Claude 的 prompt suggestions、Codex 的 prediction 分叉，默认关）。真实验证 #485–#508。
 
-再之后加了“商议”：各席轮流发言直到都同意同一份方案，Yan 批准后才执行（真实验证 #509–#530）。手机远程访问只写了方案（[docs/MOBILE-REMOTE-PLAN.md](./docs/MOBILE-REMOTE-PLAN.md)），没有动手，等 Yan 定四件事。
+再之后加了“商议”：各席轮流发言直到都同意同一份方案，Yan 批准后才执行（真实验证 #509–#530）。手机远程访问做了第一步：Tailscale 地址上的手机入口（默认关）、配对、手机只能看说批、按荣耀 V6 外屏和展开屏排版（[docs/MOBILE-REMOTE-PLAN.md](./docs/MOBILE-REMOTE-PLAN.md)）；在本机 Tailscale 地址上实测过，手机还没试，通知还没做。
 
 ## 接手时先做的事
 
