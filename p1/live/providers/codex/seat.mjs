@@ -6,7 +6,8 @@ import { spawn } from 'node:child_process'
 import { constants } from 'node:fs'
 import { access, mkdir } from 'node:fs/promises'
 import { userInfo } from 'node:os'
-import { isAbsolute, normalize } from 'node:path'
+import { readFileSync } from 'node:fs'
+import { isAbsolute, join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { compose } from '../prompt.mjs'
 
@@ -21,12 +22,21 @@ const seatNotes = {
 const alwaysOff = ['apps', 'plugins', 'remote_plugin', 'hooks', 'browser_use', 'browser_use_external',
   'computer_use', 'in_app_browser', 'image_generation', 'view_image', 'multi_agent', 'memories', 'goals', 'sleep_tool',
   'skill_search', 'tool_suggest', 'fast_mode', 'ultrafast_mode']
-export const argumentsFor = (level = 'text') => Object.freeze([
-  '-c', 'forced_login_method="chatgpt"', '-c', 'model_provider="openai"', '-c', 'mcp_servers={}', '-c', 'notify=[]',
+// MCP servers from ~/.codex/config.toml stay loaded even with mcp_servers={} on the command line; each one is
+// switched off by name instead. Only the user's Pacer progress server is kept. probe() checks the result.
+export const allowedMcp = Object.freeze(['pacer_progress'])
+export function configuredMcpServers(file = join(userInfo().homedir, '.codex', 'config.toml')) {
+  let text
+  try { text = readFileSync(file, 'utf8') } catch { return [] }
+  return [...new Set([...text.matchAll(/^\[mcp_servers\.([A-Za-z0-9_-]+)\]\s*$/gm)].map(match => match[1]))]
+}
+export const argumentsFor = (level = 'text', servers = configuredMcpServers()) => Object.freeze([
+  '-c', 'forced_login_method="chatgpt"', '-c', 'model_provider="openai"', '-c', 'notify=[]',
   '-c', 'check_for_update_on_startup=false',
+  ...servers.filter(name => !allowedMcp.includes(name)).flatMap(name => ['-c', 'mcp_servers.' + name + '.enabled=false']),
   ...[...(level === 'text' ? ['shell_tool', 'unified_exec'] : []), ...alwaysOff].flatMap(name => ['--disable', name]),
   'app-server', '--listen', 'stdio://'])
-export const launchArguments = argumentsFor('text')
+export const launchArguments = argumentsFor('text', [])
 // Paths are normalised first, so "folder/../elsewhere" does not count as inside.
 const inside = (path, folder) => {
   if (typeof path !== 'string' || !isAbsolute(path) || typeof folder !== 'string') return false
@@ -176,9 +186,14 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
       if (account?.type !== 'chatgpt') return stop('codex_not_chatgpt_login', '官方 CLI 当前不是 ChatGPT 登录，未发送。', { accountKind: typeof account?.type === 'string' ? account.type : null })
       const plan = typeof account.planType === 'string' ? account.planType : null
       if (!subscriptionPlans.includes(plan)) return stop('codex_plan_unconfirmed', '官方 CLI 报告的不是个人订阅计划，未发送。', { plan })
+      // Every MCP server this session could call must be on the allowed list, or nothing is sent.
+      const servers = await link.call('mcpServerStatus/list', { limit: 100 })
+      const live = (Array.isArray(servers?.data) ? servers.data : []).filter(server => Object.keys(server?.tools ?? {}).length).map(server => String(server.name))
+      const stray = live.filter(name => !allowedMcp.includes(name))
+      if (stray.length) return stop('codex_mcp_not_off', 'Codex 会话里还有没关掉的 MCP 服务器（' + stray.join('、') + '），未发送。', { mcp: live })
       const before = limitsOf(await link.call('account/rateLimits/read', {}))
       const { creditsBalance, ...readings } = before
-      const facts = { loginChecked: true, login: 'chatgpt', plan, ...readings, useCredits: credits, quota: quotaOf(before) }
+      const facts = { loginChecked: true, login: 'chatgpt', plan, ...readings, useCredits: credits, quota: quotaOf(before), mcp: live }
       if (before.limitReached !== false && !credits) {
         return stop('codex_limit_reached', '订阅额度窗口已接近用尽或无法读取，继续发送可能动用 credits，未发送。', facts)
       }
@@ -194,7 +209,10 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
       if (!efforts.includes(selection.effort)) {
         return stop('codex_effort_unavailable', selection.model + ' 不支持档位 ' + selection.effort + '（可选：' + efforts.join('、') + '），未发送。', facts)
       }
-      return { ...report, facts, authorize: input => authorize(link, plan, before, credits, files, input), dispose: async () => link.close() }
+      // A cancelled turn may still be waiting for Codex to confirm the stop; the connection closes after that.
+      const stopping = { done: null }
+      return { ...report, facts, authorize: input => authorize(link, plan, before, credits, files, input, stopping),
+        dispose: async () => { await stopping.done; link.close() } }
     } catch {
       return stop(signal?.aborted ? 'probe_cancelled' : 'codex_status_unavailable',
         signal?.aborted ? '已中止本机 Codex 检查。' : '没有从官方 Codex CLI 读到完整的账号状态，未发送。')
@@ -202,7 +220,7 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
   }
 
   // Creates the native thread (still no model request). The CLI must echo the model and effort.
-  async function authorize(link, plan, before, credits, files, { taskId, opId, selection, scope, resumeSessionId } = {}) {
+  async function authorize(link, plan, before, credits, files, { taskId, opId, selection, scope, resumeSessionId } = {}, stopping = {}) {
     if (offline() || !validSelection(selection) || link.closed) return null
     // The sandbox is Codex's own: read-only, or writable only inside the room's working folder.
     const session = { model: selection.model, cwd: files.workspace ?? cwd, approvalPolicy: 'never',
@@ -231,11 +249,11 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
     return {
       provider: 'codex', taskId, opId, model: selection.model, effort: selection.effort, nativeSessionId: threadId,
       selectionEvidence: { model: 'session', effort: 'session' }, resumed,
-      execute: ({ text, handoffs, context, onText, mentions, askedBy, signal }) => {
+      execute: ({ text, handoffs, context, onText, onStopped, mentions, askedBy, signal }) => {
         const reply = { taskId, opId, nativeSessionId: threadId }
         if (used) return { ...reply, stopped: '同一许可不能发送两次' }
         used = true
-        return runTurn({ link, threadId, selection, prompt: compose({ seat: 'codex', scope, text, handoffs, context, fresh: !resumed, access: files, mentions, askedBy }), signal, plan, before, credits, onText, files })
+        return runTurn({ link, threadId, selection, prompt: compose({ seat: 'codex', scope, text, handoffs, context, fresh: !resumed, access: files, mentions, askedBy }), signal, plan, before, credits, onText, onStopped, files, stopping })
           .then(turn => turn.ok
           ? { ...reply, model: selection.model, effort: selection.effort, text: turn.text, route: turn.route, activity: turn.activity,
             selectionEvidence: { model: 'session', effort: 'session' } }
@@ -244,7 +262,7 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
     }
   }
 
-  function runTurn({ link, threadId, selection, prompt, signal, plan, before, credits, onText, files = { level: 'text' } }) {
+  function runTurn({ link, threadId, selection, prompt, signal, plan, before, credits, onText, onStopped, files = { level: 'text' }, stopping = {} }) {
     return new Promise(resolve => {
       let turnId = null, answer = null, settled = false, liveItem = null, liveText = ''
       const activity = []
@@ -262,7 +280,19 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
         if (!reason && route.creditsBalanceChanged === true && !credits) reason = 'credits 余额在本轮前后发生了变化'
         resolve(reason ? { ok: false, reason, route, activity } : { ok: true, text: answer, route, activity })
       }
-      const cancel = () => finish('本机已取消，远端结果未知')
+      // Ask Codex to stop the turn; its turn/completed with status "interrupted" is the confirmation.
+      const cancel = () => {
+        const turn = turnId
+        finish('本机已取消，远端结果未知')
+        if (!turn || link.closed) return onStopped?.(false)
+        let confirmed = false
+        const watch = link.listen((method, params) => {
+          if (method === 'turn/completed' && params.turn?.id === turn && params.turn.status === 'interrupted') confirmed = true
+        })
+        stopping.done = link.call('turn/interrupt', { threadId, turnId: turn }).catch(() => {})
+          .then(() => new Promise(resolve => setTimeout(resolve, 1500)))
+          .then(() => { watch(); onStopped?.(confirmed) })
+      }
       const timer = setTimeout(() => finish('等待回复超时，远端结果未知'), turnTimeoutMs)
       const handle = (method, params) => {
         if (method === 'transport/closed') return finish('与官方 Codex CLI 的连接中断，远端结果未知')

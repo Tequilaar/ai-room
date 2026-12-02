@@ -510,7 +510,13 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
       result = await cancellable(() => execute({ taskId, opId, text:original.text, handoffs, selection: structuredClone(selection),
         scope:view.task.scope ?? 'relay', ...(context ? {context} : {}), access,
         mentions: view.mentions && ['single','round'].includes(view.task.scope) && (view.task.hop ?? 0) < mentionLimit,
-        ...(view.task.mentionedBy ? {askedBy:view.task.mentionedBy.seat} : {}), onText, signal }), signal)
+        ...(view.task.mentionedBy ? {askedBy:view.task.mentionedBy.seat} : {}), onText, signal,
+        // After a pause or abort, the seat reports whether its CLI confirmed that the turn stopped.
+        onStopped: confirmed => {
+          if (closing || fault) return
+          try { commit({ kind:'notice', taskId:null, seat:null, opId:null, aboutOp:opId,
+            text:names[seat] + (confirmed ? ' 的官方客户端确认已停止被取消的这一轮。' : ' 的官方客户端没有确认是否停止被取消的这一轮。') }) } catch {}
+        } }), signal)
     } finally { if (live?.opId === opId) live = null }
     signal.throwIfAborted()
     if (result?.taskId !== taskId || result.opId !== opId) {

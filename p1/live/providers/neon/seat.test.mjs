@@ -2,10 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdtemp, readFile, readdir, readlink, rm, symlink } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { cleanEnvironment, createNeonSeat, launchArguments, userMessage, validSelection } from './seat.mjs'
+import { cleanEnvironment, createNeonSeat, launchArguments, preparePrivateHome, quotaFrom, userMessage, validSelection } from './seat.mjs'
 
 // A stand-in for agy's stream-json mode, in the shape version 1.5.21 printed for one real turn. Synthetic values only.
 const selection = { model: 'gemini-4-neon-high', effort: 'high' }
@@ -69,10 +69,10 @@ test('launch states model, effort and the credits setting, with a whitelisted en
   assert.deepEqual(Object.keys(cleanEnvironment()).sort(), ['HOME', 'LANG', 'LOGNAME', 'PATH', 'USER'])
   const args = launchArguments({ selection })
   for (const [flag, value] of [['--model', 'gemini-4-neon-high'], ['--effort', 'high'], ['--input-format', 'stream-json'],
-    ['--output-format', 'stream-json'], ['--settings', '{"useG1Credits":false}']]) assert.equal(args[args.indexOf(flag) + 1], value)
+    ['--output-format', 'stream-json'], ['--settings', '{"useG1Credits":false,"permissions":{"allow":["mcp(codex-pacer_pacer_progress/report_progress)"]}}']]) assert.equal(args[args.indexOf(flag) + 1], value)
   assert.ok(args.includes('--sandbox') && !args.includes('--dangerously-skip-permissions') && !args.includes('--print'))
-  assert.equal(launchArguments({ selection, useCredits: true }).at(-1), '{"useG1Credits":true}')
-  assert.equal(launchArguments({ selection, useCredits: 'yes' }).at(-1), '{"useG1Credits":false}')
+  assert.equal(JSON.parse(launchArguments({ selection, useCredits: true }).at(-1)).useG1Credits, true)
+  assert.equal(JSON.parse(launchArguments({ selection, useCredits: 'yes' }).at(-1)).useG1Credits, false)
   assert.deepEqual(JSON.parse(userMessage('你好')), { event: 'user', message: { role: 'user', content: [{ type: 'text', text: '你好' }] } })
 })
 
@@ -89,9 +89,16 @@ test('inspect starts nothing; probe waits for the start-up report and writes no 
   assert.equal((await seat.inspect({ selection })).state, 'ready')
   assert.equal(double.log.spawns.length, 0)
   const report = await seat.probe({ selection })
-  assert.deepEqual(report.facts, { loginChecked: true, model: 'gemini-4-neon-high', permissionMode: 'request-review', useCredits: false, resumed: false, access: 'text' })
+  assert.deepEqual(report.facts, { loginChecked: true, model: 'gemini-4-neon-high', permissionMode: 'request-review', useCredits: false, resumed: false, quota: null, access: 'text' })
   assert.equal(double.log.inputs.length, 0)
   assert.equal(double.log.spawns[0].options.env.GEMINI_API_KEY, undefined)
+  // agy runs with the seat's private home, where only ~/Library is linked back for the sign-in.
+  const home = double.log.spawns[0].options.env.HOME
+  assert.equal(home, join(cwd, 'home'))
+  assert.equal(await readlink(join(home, 'Library')), join(homedir(), 'Library'))
+  assert.deepEqual((await readdir(join(home, '.gemini'))).sort(), ['config'])
+  // Only the Pacer plugin may be linked in, and only when it is installed.
+  for (const name of await readdir(join(home, '.gemini', 'config', 'plugins'))) assert.equal(name, 'codex-pacer')
   await report.dispose()
   assert.equal(double.log.killed, 1)
 })
@@ -112,7 +119,7 @@ test('one turn returns the reply bound to the conversation agy opened', async t 
   assert.equal(result.text, '收到')
   assert.deepEqual([result.model, result.effort], ['gemini-4-neon-high', 'high'])
   assert.deepEqual(result.selectionEvidence, { model: 'session', effort: 'session' })
-  assert.deepEqual(result.route, { login: 'google', useCredits: false, permissionMode: 'request-review' })
+  assert.deepEqual(result.route, { login: 'google', useCredits: false, permissionMode: 'request-review', quota: null })
   assert.equal(double.log.inputs[0].message.content[0].text, '测试')
   assert.equal((await permit.execute({ text: '再来', handoffs: [] })).stopped, '同一许可不能发送两次')
   assert.equal(double.log.inputs.length, 1)
@@ -156,7 +163,7 @@ test('the credits switch is passed to agy only when it is turned on for the seat
   const { seat } = await seatWith(t, double)
   const report = await seat.probe({ selection, allowCredits: true })
   assert.equal(report.facts.useCredits, true)
-  assert.equal(double.log.spawns[0].args.at(-1), '{"useG1Credits":true}')
+  assert.equal(JSON.parse(double.log.spawns[0].args.at(-1)).useG1Credits, true)
   await report.dispose()
 })
 
@@ -165,6 +172,7 @@ test('tools, errors, denied actions, another conversation, failure and silence n
     [{ steps: [{ step_index: 1, state: 'ACTIVE', step_type: 'tool_call', tool_name: 'run_command' }] }, /工具调用（run_command/],
     [{ steps: [{ step_index: 1, state: 'DONE', step_type: 'call_mcp_tool' }] }, /未识别的步骤（call_mcp_tool）/],
     [{ steps: [{ step_index: 1, state: 'ERROR', step_type: 'agent_response' }] }, /本轮出错/],
+    [{ steps: [{ step_index: 1, state: 'ERROR', step_type: 'tool', tool_name: 'run_command', tool_info: { parameters: {} } }] }, /不允许的工具调用（run_command/],
     [{ otherConversation: 'conversation-2' }, /另一个会话/],
     [{ result: { status: 'ERROR' } }, /未成功/],
     [{ result: { denied_actions: [{ tool: 'run_command' }], response: '' } }, /被拒绝/],
@@ -210,10 +218,10 @@ test('with file access the folder is added, edits are accepted only at the write
   }
   const pacer = { step_index: 3, state: 'DONE', step_type: 'tool', tool_name: 'call_mcp_tool',
     tool_info: { name: 'call_mcp_tool', parameters: { Arguments: { percent: 10 }, ServerName: 'codex-pacer_pacer_progress', ToolName: 'report_progress' } } }
-  const ok = await run('write', [tool('read_file', ws + '/notes.txt', 'ACTIVE'), tool('read_file', ws + '/notes.txt'), pacer, tool('write_file', ws + '/reply.txt')],
+  const ok = await run('write', [tool('read_file', ws + '/notes.txt', 'ACTIVE'), tool('read_file', ws + '/notes.txt'), pacer, tool('read_file', ws + '/missing.txt', 'ERROR'), tool('write_file', ws + '/reply.txt')],
     { denied_actions: ['run_command ls'] })
   assert.equal(ok.out.text, '收到')
-  assert.deepEqual(ok.out.activity, ['读取 ' + ws + '/notes.txt', '报告进度（Pacer）', '写入 ' + ws + '/reply.txt', '被拒绝：run_command ls'])
+  assert.deepEqual(ok.out.activity, ['读取 ' + ws + '/notes.txt', '报告进度（Pacer）', '失败：读取 ' + ws + '/missing.txt', '写入 ' + ws + '/reply.txt', '被拒绝：run_command ls'])
   assert.match(ok.double.log.inputs[0].message.content[0].text, /你可以读取和修改工作文件夹 \/Users\/someone\/room folder 里的文件/)
   for (const [level, steps, pattern] of [
     ['write', [tool('read_file', '/Users/someone/other/secret.txt', 'ACTIVE')], /工作文件夹以外/],
@@ -225,6 +233,24 @@ test('with file access the folder is added, edits are accepted only at the write
       tool_info: { name: 'call_mcp_tool', parameters: { ServerName: 'pacer_lookalike', ToolName: 'delete_all' } } }], /不允许的工具调用（call_mcp_tool/],
     ['write', [tool('read_file', ws + '/../escape.txt', 'ACTIVE')], /工作文件夹以外/],
   ]) assert.match((await run(level, steps)).out.stopped, pattern)
+})
+
+test('the private home links only ~/Library and allowed plugins, and removes links to others', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'airoom-neon-home-'))
+  t.after(() => rm(dir, { force: true, recursive: true }))
+  const home = await preparePrivateHome(dir, [])
+  await symlink('/nowhere/else', join(home, '.gemini', 'config', 'plugins', 'leftover'))
+  await preparePrivateHome(dir, [])
+  assert.deepEqual(await readdir(join(home, '.gemini', 'config', 'plugins')), [])
+  assert.equal(await readlink(join(home, 'Library')), join(homedir(), 'Library'))
+})
+
+test('quota comes from agy\'s own usage and credits reports, per model group', () => {
+  const usage = { response: 'Gemini Models\tWeekly Limit Remaining\t96%\tx\nGemini Models\tFive Hour Limit Remaining\t0%\tx\nClaude and GPT models\tWeekly Limit Remaining\t100%\tx\n' }
+  const credits = { command: { data: { remaining_credits: 0 } } }
+  assert.deepEqual(quotaFrom(usage, credits, 'gemini-4-neon-high'), { quota: '5 小时窗口剩余 0%，每周剩余 96%，AI Credits 0', fiveHour: 0, weekly: 96, credits: 0 })
+  assert.deepEqual(quotaFrom(usage, null, 'claude-opus-5-5-high').weekly, 100)
+  assert.deepEqual(quotaFrom(null, null, 'gemini-4-neon-high'), { quota: null, fiveHour: null, weekly: null, credits: null })
 })
 
 test('the offline switch keeps the seat closed', async t => {

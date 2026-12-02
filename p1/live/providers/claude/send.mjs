@@ -19,11 +19,14 @@ const seatNotes = {
   write: '你在 AI Room 群聊里担任 Claude 席位。你可以读取和修改房间工作文件夹里的文件，回复用文字说明你做了什么。',
 }
 // Tools per access level. File permissions are scoped to the room's working folder by the CLI's own rules.
-export const toolsFor = level => ({ read: ['Read', 'Glob', 'Grep'], write: ['Read', 'Glob', 'Grep', 'Edit', 'Write'] })[level] ?? []
+// At the write level Claude may also run commands, but only inside the CLI's own command sandbox
+// (macOS seatbelt): writes limited to its working folders, no unsandboxed fallback.
+export const toolsFor = level => ({ read: ['Read', 'Glob', 'Grep'], write: ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash'] })[level] ?? []
 export function permissionSettings(access) {
   const scope = '/' + access.workspace.replace(/\/+$/, '') + '/**'
   const allow = ['Read(' + scope + ')', ...(access.level === 'write' ? ['Edit(' + scope + ')'] : [])]
-  return JSON.stringify({ permissions: { defaultMode: 'dontAsk', allow } })
+  return JSON.stringify({ permissions: { defaultMode: 'dontAsk', allow },
+    ...(access.level === 'write' ? { sandbox: { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false } } : {}) })
 }
 
 export function cleanEnvironment() {
@@ -34,7 +37,7 @@ export function cleanEnvironment() {
 
 export function turnArguments({ selection, sessionId, resume = false, access = { level: 'text' } }) {
   const files = access.level !== 'text' && access.workspace
-  return ['--print', '--verbose', '--output-format', 'stream-json', '--include-partial-messages', ...isolation,
+  return ['--print', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', '--include-partial-messages', ...isolation,
     '--tools', files ? toolsFor(access.level).join(',') : '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
     ...(files ? ['--add-dir', access.workspace, '--permission-mode', 'dontAsk', '--settings', permissionSettings(access)] : []),
     '--append-system-prompt', seatNotes[files ? access.level : 'text'],
@@ -77,6 +80,7 @@ export function quotaLine(windows) {
 
 const describe = (name, input) => {
   const target = input?.file_path ?? input?.notebook_path ?? input?.path ?? input?.pattern ?? ''
+  if (name === 'Bash') return ('运行 ' + String(input?.command ?? '')).slice(0, 300)
   const verb = { Read: '读取', Glob: '查找', Grep: '搜索', Edit: '修改', Write: '写入' }[name] ?? name
   return (verb + ' ' + String(target)).trim().slice(0, 300)
 }
@@ -203,43 +207,145 @@ export function readLogin({ binary = defaultBinary(), spawnFn = spawn, signal, t
   })
 }
 
-// Sends one prompt and resolves with { ok, text | reason, route }. Never rejects and never retries.
-export function runTurn({ binary = defaultBinary(), spawnFn = spawn, cwd, selection, sessionId, prompt,
-  signal, allowOverage = false, resume = false, onText, access = { level: 'text' }, timeoutMs = 10 * 60 * 1000 }) {
+// One CLI process per turn, driven over stream-json: the room first asks the CLI for its effective
+// settings and usage (control requests, no model call), and only then writes the message.
+export function openSession({ binary = defaultBinary(), spawnFn = spawn, cwd, selection, sessionId, resume = false,
+  access = { level: 'text' }, controlTimeoutMs = 20000 }) {
+  const child = spawnFn(binary, turnArguments({ selection, sessionId, resume, access }),
+    { cwd, shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnvironment() })
+  const waiters = new Map()
+  const listeners = new Set()
+  const early = []
+  let closed = false, serial = 0
+  const fail = () => {
+    if (closed) return
+    closed = true
+    for (const wake of waiters.values()) wake(null)
+    waiters.clear()
+    for (const listener of listeners) listener({ type: 'transport/closed' })
+  }
+  child.stdout.setEncoding('utf8')
+  child.stdout.on('data', lines(line => {
+    let frame
+    try { frame = JSON.parse(line) } catch { return }
+    if (frame?.type === 'control_response') {
+      const id = frame.response?.request_id
+      const wake = waiters.get(id)
+      waiters.delete(id)
+      return wake?.(frame.response)
+    }
+    if (listeners.size) for (const listener of listeners) listener(frame)
+    else if (early.length < 50) early.push(frame)
+  }))
+  child.once('close', fail)
+  child.once('error', fail)
+  child.stdin.on('error', () => {})
+  return {
+    control(request) {
+      return new Promise(resolve => {
+        if (closed) return resolve(null)
+        const id = 'airoom-' + (++serial)
+        const timer = setTimeout(() => { waiters.delete(id); resolve(null) }, controlTimeoutMs)
+        waiters.set(id, reply => { clearTimeout(timer); resolve(reply) })
+        child.stdin.write(JSON.stringify({ type: 'control_request', request_id: id, request }) + '\n')
+      })
+    },
+    listen(listener) {
+      listeners.add(listener)
+      for (const frame of early.splice(0)) listener(frame)
+      if (closed) listener({ type: 'transport/closed' })
+      return () => listeners.delete(listener)
+    },
+    earlyFrames: () => [...early],
+    write(message) { if (!closed) child.stdin.write(JSON.stringify(message) + '\n') },
+    end() { if (!closed) child.stdin.end() },
+    close() { fail(); endChild(child) },
+    get closed() { return closed },
+  }
+}
+
+const usageLine = limits => {
+  const parts = [['five_hour', '5 小时窗口'], ['seven_day', '7 天窗口']]
+    .map(([key, name]) => Number.isFinite(limits?.[key]?.utilization) && name + '已用 ' + Math.round(limits[key].utilization) + '%').filter(Boolean)
+  return parts.length ? parts.join('，') : null
+}
+
+// Before the message: model and effort as the CLI applied them, the command sandbox when commands are allowed,
+// and the plan windows with the state of extra usage. None of this is a model request.
+export async function preflight(session, { selection, access = { level: 'text' }, allowOverage = false }) {
+  const init = await session.control({ subtype: 'initialize' })
+  if (!init || init.subtype !== 'success') {
+    const lost = session.earlyFrames().some(frame => frame?.type === 'result' && frame.is_error === true && frame.num_turns === 0)
+    return { ok: false, reason: lost ? '官方 CLI 找不到要接续的会话' : '官方 CLI 没有回应启动握手', sessionLost: lost }
+  }
+  const settings = (await session.control({ subtype: 'get_settings' }))?.response
+  const applied = settings?.applied ?? {}
+  const facts = { model: applied.model ?? null, effort: applied.effort ?? null, quota: null, extraUsage: null, sandbox: null }
+  if (applied.model !== selection.model || applied.effort !== selection.effort) {
+    return { ok: false, facts, reason: '发送前读到的设置是 ' + String(applied.model) + ' / ' + String(applied.effort) + '，与手选不符' }
+  }
+  if (toolsFor(access.level).includes('Bash')) {
+    const box = settings?.effective?.sandbox
+    facts.sandbox = box?.enabled === true && box.allowUnsandboxedCommands === false
+    if (!facts.sandbox) return { ok: false, facts, reason: '命令沙箱没有生效，不能让 Claude 运行命令' }
+  }
+  const usage = (await session.control({ subtype: 'get_usage' }))?.response
+  const limits = usage?.rate_limits
+  facts.quota = usageLine(limits)
+  facts.extraUsage = typeof limits?.extra_usage?.is_enabled === 'boolean' ? limits.extra_usage.is_enabled : null
+  const full = [limits?.five_hour?.utilization, limits?.seven_day?.utilization].some(value => Number.isFinite(value) && value >= 100)
+  if (full && facts.extraUsage !== false && !allowOverage) {
+    return { ok: false, facts, reason: '订阅额度窗口已满' + (facts.extraUsage ? '，账号开着超额用量，继续会扣费' : '，超额用量状态未知') }
+  }
+  return { ok: true, facts }
+}
+
+// Writes the message and reads the turn. Resolves with { ok, text | reason, route, activity }; never retries.
+export function sendTurn(session, { selection, sessionId, prompt, signal, allowOverage = false, onText, onStopped,
+  access = { level: 'text' }, timeoutMs = 10 * 60 * 1000 }) {
   return new Promise(resolve => {
     const tools = access.level !== 'text' && access.workspace ? toolsFor(access.level) : []
     const reader = createTurnReader({ sessionId, model: selection.model, allowOverage, onText, tools })
-    let child, settled = false, ended = null
+    let settled = false, ended = null
     const done = () => {
       if (settled) return
       settled = true
       clearTimeout(timer)
       signal?.removeEventListener('abort', cancel)
-      if (child) endChild(child)
+      unlisten()
+      session.close()
       const mismatch = reader.stopped
       const outcome = reader.finish()
-      resolve(ended ? { ok: false, reason: mismatch ?? ended, route: outcome.route, activity: outcome.activity } : resume ? outcome : { ...outcome, sessionLost: undefined })
+      resolve(ended ? { ok: false, reason: mismatch ?? ended, route: outcome.route, activity: outcome.activity } : { ...outcome, sessionLost: undefined })
     }
-    const cancel = () => { ended = '本机已取消，远端结果未知'; done() }
+    // Ask the CLI to stop the turn and report whether it confirmed, then end the process.
+    const cancel = () => {
+      if (settled) return
+      ended = '本机已取消，远端结果未知'
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', cancel)
+      let confirmed = false
+      const watch = session.listen(frame => { if (frame.type === 'result') confirmed = true })
+      session.control({ subtype: 'interrupt' }).then(reply => {
+        setTimeout(() => {
+          watch(); unlisten(); session.close()
+          onStopped?.(confirmed || reply?.subtype === 'success')
+        }, 1500)
+      })
+      const outcome = reader.finish()
+      resolve({ ok: false, reason: ended, route: outcome.route, activity: outcome.activity })
+    }
     const timer = setTimeout(() => { ended = '等待回复超时，远端结果未知'; done() }, timeoutMs)
+    const unlisten = session.listen(frame => {
+      if (frame.type === 'transport/closed') return done()
+      reader.push(frame)
+      if (reader.stopped) return done()
+      if (frame.type === 'result') session.end()
+    })
     if (signal?.aborted) return cancel()
     signal?.addEventListener('abort', cancel, { once: true })
-    try {
-      child = spawnFn(binary, turnArguments({ selection, sessionId, resume, access }),
-        { cwd, shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnvironment() })
-    } catch { ended = '无法启动官方 Claude CLI'; return done() }
-    child.stdout.setEncoding('utf8')
-    child.stdout.on('data', lines(line => {
-      let frame
-      try { frame = JSON.parse(line) } catch { return }
-      reader.push(frame)
-      // A wrong model, key source or tool surface ends the child at once instead of waiting for the reply.
-      if (reader.stopped) done()
-    }))
-    child.once('error', () => { ended = '无法启动官方 Claude CLI'; done() })
-    child.once('close', done)
-    child.stdin.on('error', () => {})
-    child.stdin.end(prompt)
+    session.write({ type: 'user', session_id: sessionId, parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'text', text: prompt }] } })
   })
 }
 

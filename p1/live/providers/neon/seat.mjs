@@ -5,7 +5,7 @@
 // model before it has read any message; nothing is sent unless that model equals the manual choice.
 import { execFile, spawn } from 'node:child_process'
 import { constants } from 'node:fs'
-import { access, mkdir } from 'node:fs/promises'
+import { access, lstat, mkdir, readdir, readlink, symlink, unlink } from 'node:fs/promises'
 import { userInfo } from 'node:os'
 import { isAbsolute, join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -17,16 +17,67 @@ export const efforts = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max'])
 // agy model IDs carry the reasoning tier (gemini-4-neon-high). The two halves of a choice must agree.
 export const validSelection = selection => typeof selection?.model === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)+$/.test(selection.model) &&
   efforts.includes(selection?.effort) && selection.model.endsWith('-' + selection.effort)
-export function cleanEnvironment() {
+// agy loads every plugin under ~/.gemini/config/plugins (agy 1.5.21 ignores workspace exclusion lists).
+// The seat therefore runs agy with a private home under its own folder. Only ~/Library is linked back,
+// because that is where macOS keeps the sign-in; nothing is copied. agy's history and settings for this
+// seat stay in the private home, and no global plugin, MCP server or hook is found there.
+export function cleanEnvironment(home = userInfo().homedir) {
   const account = userInfo()
-  return { HOME: account.homedir, USER: account.username, LOGNAME: account.username, PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8' }
+  return { HOME: home, USER: account.username, LOGNAME: account.username, PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8' }
+}
+// The one global plugin let into the private home: Pacer, so Pacer Plus can follow this seat's runs.
+export const allowedPlugins = Object.freeze(['codex-pacer'])
+async function linkOnce(target, link) {
+  try {
+    if ((await lstat(link)).isSymbolicLink() && await readlink(link) === target) return
+    throw Object.assign(new Error('基米氖席的私有目录里有意外的项目，请检查 ' + link), { code: 'UNEXPECTED' })
+  } catch (error) { if (error.code !== 'ENOENT') throw error }
+  await symlink(target, link)
+}
+export async function preparePrivateHome(seatFolder, plugins = allowedPlugins) {
+  const home = join(seatFolder, 'home')
+  const real = userInfo().homedir
+  const pluginFolder = join(home, '.gemini', 'config', 'plugins')
+  await mkdir(pluginFolder, { recursive: true, mode: 0o700 })
+  await linkOnce(join(real, 'Library'), join(home, 'Library'))
+  // Remove links to plugins that are no longer allowed; never touch anything that is not such a link.
+  for (const entry of await readdir(pluginFolder, { withFileTypes: true })) {
+    if (entry.isSymbolicLink() && !plugins.includes(entry.name)) await unlink(join(pluginFolder, entry.name))
+  }
+  for (const name of plugins) {
+    const source = join(real, '.gemini', 'config', 'plugins', name)
+    try { await access(source) } catch { continue }
+    await linkOnce(source, join(pluginFolder, name))
+  }
+  return home
+}
+
+// Quota from agy's own reports (`agy -p /usage`, `agy -p /credits`); neither is a model call.
+export function quotaFrom(usageReport, creditsReport, model) {
+  const group = /^gemini/.test(model) ? /^Gemini/i : /Claude|GPT/i
+  const remaining = {}
+  for (const line of String(usageReport?.response ?? '').split('\n')) {
+    const [name, window, value] = line.split('\t')
+    if (!group.test(name ?? '')) continue
+    const percent = Number(/^(\d+)%$/.exec(value ?? '')?.[1])
+    if (/five hour/i.test(window)) remaining.fiveHour = percent
+    else if (/weekly/i.test(window)) remaining.weekly = percent
+  }
+  const credits = creditsReport?.command?.data?.remaining_credits
+  const parts = [Number.isFinite(remaining.fiveHour) && '5 小时窗口剩余 ' + remaining.fiveHour + '%', Number.isFinite(remaining.weekly) && '每周剩余 ' + remaining.weekly + '%',
+    Number.isFinite(credits) && 'AI Credits ' + credits].filter(Boolean)
+  return { quota: parts.length ? parts.join('，') : null, fiveHour: remaining.fiveHour ?? null, weekly: remaining.weekly ?? null,
+    credits: Number.isFinite(credits) ? credits : null }
 }
 // With file access the room's folder is added to agy's workspace; edits are accepted only at the write level.
 export const launchArguments = ({ selection, useCredits = false, conversationId, access = { level: 'text' } }) => ['--input-format', 'stream-json', '--output-format', 'stream-json',
   '--model', selection.model, '--effort', selection.effort, '--sandbox', '--disable-slash-commands',
   ...(conversationId ? ['--conversation', conversationId] : []),
   ...(access.level !== 'text' && access.workspace ? ['--add-dir', access.workspace, ...(access.level === 'write' ? ['--mode', 'accept-edits'] : [])] : []),
-  '--settings', JSON.stringify({ useG1Credits: useCredits === true })]
+  '--settings', JSON.stringify({ useG1Credits: useCredits === true, permissions: { allow: pacerAllow } })]
+// Headless agy denies, before running it, any tool that needs a permission not allowed here; the private
+// home has no allow-rules of its own. Only Pacer's progress report is allowed.
+const pacerAllow = Object.freeze(['mcp(codex-pacer_pacer_progress/report_progress)'])
 export const userMessage = text => JSON.stringify({ event: 'user', message: { role: 'user', content: [{ type: 'text', text }] } }) + '\n'
 
 const blocked = (code, reason, facts = {}) => ({ provider: 'neon', state: 'blocked', code, reason, facts })
@@ -103,7 +154,16 @@ function open(child) {
 }
 
 export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd = seatDirectory, startTimeoutMs = 30000,
-  turnTimeoutMs = 10 * 60 * 1000, offline = () => process.env.AIROOM_OFFLINE === '1' } = {}) {
+  turnTimeoutMs = 10 * 60 * 1000, offline = () => process.env.AIROOM_OFFLINE === '1', privateHome = true } = {}) {
+
+  const report = (home, command, signal) => new Promise(resolve => execFile(binary, ['-p', command, '--output-format', 'json'],
+    { cwd, env: cleanEnvironment(home), timeout: 30000, maxBuffer: 256 * 1024, signal }, (error, out) => {
+      try { resolve(error ? null : JSON.parse(out)) } catch { resolve(null) }
+    }))
+  async function readQuota(home, model, signal) {
+    const [usage, credits] = await Promise.all([report(home, '/usage', signal), report(home, '/credits', signal)])
+    return quotaFrom(usage, credits, model)
+  }
 
   async function inspect({ selection } = {}) {
     if (!validSelection(selection)) {
@@ -120,11 +180,11 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
     if (report.state !== 'ready') return report
     const credits = allowCredits === true
     const files = access.level !== 'text' && access.workspace ? { level: access.level, workspace: access.workspace } : { level: 'text' }
-    let link
+    let link, home, reading = { quota: null }
     // Starts agy and waits for its start-up report. Nothing has been written to it at this point.
     const start = async conversation => {
       const child = spawnFn(binary, launchArguments({ selection, useCredits: credits, conversationId: conversation, access: files }),
-        { cwd, shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnvironment() })
+        { cwd, shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnvironment(home) })
       link = open(child)
       signal?.addEventListener('abort', () => link.close(), { once: true })
       return new Promise(resolve => {
@@ -138,6 +198,12 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
     }
     try {
       await mkdir(cwd, { recursive: true, mode: 0o700 })
+      home = privateHome ? await preparePrivateHome(cwd) : userInfo().homedir
+      reading = await readQuota(home, selection.model, signal)
+      if (reading.fiveHour === 0 || reading.weekly === 0) {
+        if (!credits) return blocked('neon_quota_empty', '基米氖的订阅额度已用完（' + reading.quota + '），这一席不使用 credits，未发送。', { quota: reading.quota })
+        if (!reading.credits) return blocked('neon_quota_empty', '基米氖的订阅额度已用完，也没有可用的 AI Credits，未发送。', { quota: reading.quota })
+      }
       if (signal?.aborted) return blocked('probe_cancelled', '已中止本机基米氖检查。')
       // Continue the seat's previous conversation when agy still has it; otherwise open a new one.
       const wanted = typeof resumeSessionId === 'string' && resumeSessionId ? resumeSessionId : null
@@ -156,6 +222,7 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
       }
       const facts = { loginChecked: true, model: typeof init.init?.model === 'string' ? init.init.model : null,
         permissionMode: typeof init.init?.permission_mode === 'string' ? init.init.permission_mode : null, useCredits: credits, resumed,
+        quota: reading.quota,
         access: files.level }
       if (facts.model !== selection.model) {
         link.close()
@@ -192,7 +259,7 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
       let settled = false, liveStep = null, liveText = ''
       const activity = []
       const tools = toolsFor(files.level)
-      const route = { login: 'google', useCredits: facts.useCredits, permissionMode: facts.permissionMode }
+      const route = { login: 'google', useCredits: facts.useCredits, permissionMode: facts.permissionMode, quota: facts.quota }
       const finish = (reason, text) => {
         if (settled) return
         settled = true
@@ -210,15 +277,18 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
         if (!body) return finish('官方 agy 输出了未知事件（' + String(frame.event) + '）')
         if (body.conversation_id !== conversationId) return finish('回执属于另一个会话')
         if (frame.event === 'step_update') {
-          if (body.state === 'ERROR') return finish('官方 agy 报告本轮出错')
+          if (body.state === 'ERROR' && body.step_type !== 'tool') return finish('官方 agy 报告本轮出错')
           if (body.step_type === 'tool' && pacerReport(body)) {
             if (body.state === 'DONE') activity.push('报告进度（Pacer）')
+            if (body.state === 'ERROR') activity.push('报告进度（Pacer）失败')
             return
           }
           if (body.step_type === 'tool' && tools.includes(body.tool_name)) {
             const paths = toolPaths(body.tool_info)
             if (!paths || paths.some(path => !within(path, files.workspace))) return finish('基米氖试图访问工作文件夹以外的位置（' + body.tool_name + '）')
             if (body.state === 'DONE') activity.push((verbFor(body.tool_name) + ' ' + paths.join('、')).slice(0, 300))
+            // A file tool that failed (missing file, refused write) is part of the record; the agent may recover.
+            if (body.state === 'ERROR') activity.push(('失败：' + verbFor(body.tool_name) + ' ' + paths.join('、')).slice(0, 300))
             return
           }
           if (body.tool_name !== undefined && body.tool_name !== 'finish') {
@@ -255,8 +325,9 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
   async function catalog({ signal } = {}) {
     if (offline()) return null
     await mkdir(cwd, { recursive: true, mode: 0o700 })
+    const home = privateHome ? await preparePrivateHome(cwd) : userInfo().homedir
     const stdout = await new Promise((resolve, reject) => execFile(binary, ['models'],
-      { cwd, env: cleanEnvironment(), timeout: 30000, maxBuffer: 256 * 1024, signal }, (error, out) => error ? reject(error) : resolve(out)))
+      { cwd, env: cleanEnvironment(home), timeout: 30000, maxBuffer: 256 * 1024, signal }, (error, out) => error ? reject(error) : resolve(out)))
     const items = []
     for (const line of String(stdout).split('\n')) {
       const [model, label] = line.split('\t').map(part => part?.trim())

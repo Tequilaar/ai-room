@@ -2,10 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { cleanEnvironment, createCodexSeat, launchArguments, validSelection } from './seat.mjs'
+import { argumentsFor, cleanEnvironment, configuredMcpServers, createCodexSeat, launchArguments, validSelection } from './seat.mjs'
 
 // A stand-in for the official app-server that speaks the same newline-delimited protocol. Synthetic values only.
 const selection = { model: 'fixture-codex', effort: 'medium' }
@@ -36,6 +36,12 @@ function fakeServer(changes = {}) {
         switch (message.method) {
           case 'initialize': reply({}); break
           case 'account/read': reply({ requiresOpenaiAuth: true, account: changes.account ?? { type: 'chatgpt', planType: 'plus', email: 'not-kept@example.invalid' } }); break
+          case 'mcpServerStatus/list':
+            reply({ data: (changes.mcp ?? [{ name: 'pacer_progress', tools: { report_progress: {} } }, { name: 'wallet', tools: {} }]), nextCursor: null }); break
+          case 'turn/interrupt':
+            reply({})
+            note('turn/completed', { threadId: 'thread-1', turn: { id: 'turn-1', status: 'interrupted', error: null } })
+            break
           case 'account/rateLimits/read':
             reply(limitReads++ === 0 ? (changes.limits ?? limits(40)) : (changes.limitsAfter ?? changes.limits ?? limits(41))); break
           case 'model/list': reply({ data: [{ model: 'fixture-codex', displayName: 'Fixture Codex', defaultReasoningEffort: 'medium',
@@ -50,7 +56,7 @@ function fakeServer(changes = {}) {
               reasoningEffort: changes.threadEffort ?? message.params.config.model_reasoning_effort }); break
           case 'turn/start': {
             log.turnInput = message.params
-            if (changes.hang) break
+            if (changes.hang) { reply({ turn: { id: 'turn-1' } }); break }
             const base = { threadId: 'thread-1', turnId: 'turn-1' }
             // Some notifications arrive before the turn/start reply; the seat must still bind them to this turn.
             note('item/started', { ...base, item: { type: 'agentMessage', id: 'm0', text: '' } })
@@ -93,7 +99,7 @@ async function turn(t, changes, signal) {
 
 test('launch forces the ChatGPT login, drops keys from the environment and switches tools off', () => {
   assert.deepEqual(Object.keys(cleanEnvironment()).sort(), ['HOME', 'LANG', 'LOGNAME', 'PATH', 'USER'])
-  assert.ok(launchArguments.includes('forced_login_method="chatgpt"') && launchArguments.includes('mcp_servers={}'))
+  assert.ok(launchArguments.includes('forced_login_method="chatgpt"') && !launchArguments.some(arg => arg.startsWith('mcp_servers')))
   for (const name of ['shell_tool', 'plugins', 'apps', 'memories', 'fast_mode']) {
     assert.equal(launchArguments[launchArguments.indexOf(name) - 1], '--disable')
   }
@@ -109,9 +115,9 @@ test('inspect starts nothing; probe reads account, usage window and catalogue wi
   assert.equal(server.log.spawns.length, 0)
   const report = await seat.probe({ selection })
   assert.deepEqual(report.facts, { loginChecked: true, login: 'chatgpt', plan: 'plus', primaryUsedPercent: 40,
-    secondaryUsedPercent: null, limitReached: false, hasCredits: true, useCredits: false, quota: '额度窗口已用 40%' })
+    secondaryUsedPercent: null, limitReached: false, hasCredits: true, useCredits: false, quota: '额度窗口已用 40%', mcp: ['pacer_progress'] })
   assert.equal(JSON.stringify(report.facts).includes('example.invalid'), false)
-  assert.deepEqual(server.log.methods, ['initialize', 'initialized', 'account/read', 'account/rateLimits/read', 'model/list'])
+  assert.deepEqual(server.log.methods, ['initialize', 'initialized', 'account/read', 'mcpServerStatus/list', 'account/rateLimits/read', 'model/list'])
   assert.equal(server.log.spawns[0].options.env.OPENAI_API_KEY, undefined)
   await report.dispose()
   assert.equal(server.log.killed, 1)
@@ -251,6 +257,38 @@ test('file access turns on shell tools and Codex\'s own sandbox for the folder; 
     ['write', [{ type: 'webSearch', id: 'w1', query: 'x' }], /不允许的工具调用（webSearch）/],
     ['text', [{ type: 'mcpToolCall', id: 'p2', server: 'other', tool: 'report_progress', status: 'completed' }], /不允许的工具调用（mcpToolCall）/],
   ]) assert.match((await run(level, items)).out.stopped, pattern)
+})
+
+test('MCP servers configured for Codex are switched off by name, and a session that still lists one is not used', async t => {
+  const args = argumentsFor('text', ['wallet', 'pacer_progress', 'node_repl'])
+  assert.deepEqual(args.filter((arg, i) => args[i - 1] === '-c' && arg.startsWith('mcp_servers.')), ['mcp_servers.wallet.enabled=false', 'mcp_servers.node_repl.enabled=false'])
+  const dir = await mkdtemp(join(tmpdir(), 'airoom-codex-config-'))
+  t.after(() => rm(dir, { force: true, recursive: true }))
+  await writeFile(join(dir, 'config.toml'), '[mcp_servers.wallet]\ncommand = "x"\n[mcp_servers.wallet.env]\nA = "1"\n[mcp_servers.pacer_progress]\n[plugins."a@b"]\n')
+  assert.deepEqual(configuredMcpServers(join(dir, 'config.toml')), ['wallet', 'pacer_progress'])
+  const server = fakeServer({ mcp: [{ name: 'wallet', tools: { pay: {} } }, { name: 'pacer_progress', tools: { report_progress: {} } }] })
+  const report = await (await seatWith(t, server)).probe({ selection })
+  assert.equal(report.code, 'codex_mcp_not_off')
+  assert.match(report.reason, /wallet/)
+  assert.ok(!server.log.methods.includes('thread/start'))
+})
+
+test('a cancelled turn is interrupted and Codex\'s confirmation is reported', async t => {
+  const server = fakeServer({ hang: true })
+  const seat = await seatWith(t, server)
+  const report = await seat.probe({ selection })
+  const permit = await report.authorize({ taskId: 'T', opId: 'T/codex', selection })
+  const controller = new AbortController()
+  let stopped
+  const confirmed = new Promise(resolve => { stopped = resolve })
+  const pending = permit.execute({ text: '测试', handoffs: [], signal: controller.signal, onStopped: stopped })
+  while (!server.log.turnInput) await new Promise(r => setTimeout(r, 5))
+  await new Promise(r => setTimeout(r, 20))
+  controller.abort()
+  assert.match((await pending).stopped, /已取消/)
+  await report.dispose()
+  assert.equal(await confirmed, true)
+  assert.ok(server.log.methods.includes('turn/interrupt'))
 })
 
 test('the offline switch keeps the seat closed', async t => {

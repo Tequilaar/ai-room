@@ -8,84 +8,105 @@ import { join } from 'node:path'
 import { createClaudeSeat } from './index.mjs'
 import { cleanEnvironment, createTurnReader, permissionSettings, statusArguments, turnArguments, validSelection } from './send.mjs'
 
-// Synthetic frames in the shape the official CLI 2.1.317 printed for one real turn. No real IDs.
+// A stand-in for the official CLI 2.1.317 in stream-json mode: control requests first, then one user message.
+// The frames follow what the real CLI printed in AI Room's runs. No real IDs.
 const model = 'claude-sonnet-5-5'
 const selection = { model, effort: 'high' }
-const frames = (sessionId, changes = {}) => {
-  const usage = { [changes.usedModel ?? model]: { provider: changes.provider ?? 'firstParty' } }
-  return [
-    { type: 'system', subtype: 'init', session_id: sessionId, model: changes.initModel ?? model,
-      apiKeySource: changes.apiKeySource ?? 'none', tools: changes.tools ?? [], mcp_servers: [], fast_mode_state: 'off' },
-    { type: 'assistant', session_id: sessionId, parent_tool_use_id: null,
-      message: { id: 'msg-1', model: changes.replyModel ?? model, content: changes.content ?? [{ type: 'text', text: '收到' }] } },
-    { type: 'stream_event', session_id: sessionId, parent_tool_use_id: null, event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '收' } } },
-    { type: 'stream_event', session_id: sessionId, parent_tool_use_id: null, event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '到' } } },
-    { type: 'rate_limit_event', session_id: sessionId, rate_limit_info: { status: 'allowed', rateLimitType: 'five_hour',
-      overageStatus: 'rejected', isUsingOverage: changes.overage ?? false,
-      unifiedWindows: { five_hour: { utilization: 0.27, status: 'allowed' }, seven_day: { utilization: 0.22, status: 'allowed' } } } },
-    { type: 'result', subtype: 'success', is_error: false, session_id: sessionId, num_turns: 1, result: '收到',
-      fast_mode_state: changes.fast ?? 'off', usage: { speed: 'standard' }, modelUsage: usage },
-  ]
-}
+const login = { loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'max', email: 'not-kept@example.invalid' }
+const argOf = (args, flag) => args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined
 
-// Stands in for child_process.spawn. Records what the seat would launch and plays back frames.
-function fakeCli(script) {
-  const calls = []
+function fakeCli(changes = {}) {
+  const log = { spawns: [], requests: [], messages: [], killed: 0 }
   const spawnFn = (binary, args, options) => {
     const child = new EventEmitter()
-    const call = { binary, args, options, input: '', killed: false }
-    calls.push(call)
+    const call = { binary, args, options }
+    log.spawns.push(call)
     child.stdout = new PassThrough()
     child.stdin = new PassThrough()
-    child.stdin.on('data', chunk => { call.input += chunk })
     child.exitCode = null
     child.signalCode = null
-    child.kill = () => {
-      if (child.exitCode !== null) return
-      call.killed = true
-      child.exitCode = 143
-      child.stdout.end()
-      setImmediate(() => child.emit('close', 143))
+    const exit = code => { if (child.exitCode !== null) return; child.exitCode = code; child.stdout.end(); setImmediate(() => child.emit('close', code)) }
+    child.kill = () => { if (child.exitCode === null) { log.killed++; exit(143) } }
+    const send = frame => { if (child.exitCode === null) child.stdout.write(JSON.stringify(frame) + '\n') }
+    if (args.includes('auth')) { setImmediate(() => { send(changes.login ?? login); exit(0) }); return child }
+    const sessionId = argOf(args, '--resume') ?? argOf(args, '--session-id')
+    if (args.includes('--resume') && changes.lostSession) {
+      setImmediate(() => { send({ type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0, session_id: sessionId }); exit(1) })
+      return child
     }
-    setImmediate(async () => {
-      const output = await script(call)
-      if (output === 'hang') return
-      if (child.exitCode !== null) return
-      child.stdout.write(output)
-      child.stdout.end()
-      child.exitCode = 0
-      setImmediate(() => child.emit('close', 0))
+    let buffer = ''
+    child.stdin.on('end', () => exit(0))
+    child.stdin.on('data', chunk => {
+      buffer += chunk
+      let end
+      while ((end = buffer.indexOf('\n')) >= 0) {
+        const message = JSON.parse(buffer.slice(0, end))
+        buffer = buffer.slice(end + 1)
+        if (message.type === 'control_request') {
+          log.requests.push(message.request.subtype)
+          const reply = response => send({ type: 'control_response', response: { subtype: 'success', request_id: message.request_id, response } })
+          const { subtype } = message.request
+          if (subtype === 'initialize') reply({ models: changes.models ?? [] })
+          else if (subtype === 'get_settings') {
+            const settings = JSON.parse(argOf(args, '--settings') ?? '{}')
+            reply({ applied: { model: changes.appliedModel ?? argOf(args, '--model'), effort: changes.appliedEffort ?? argOf(args, '--effort') },
+              effective: { sandbox: changes.sandbox ?? settings.sandbox ?? {} } })
+          } else if (subtype === 'get_usage') {
+            reply({ subscription_type: 'max', rate_limits: { five_hour: { utilization: changes.used ?? 27 }, seven_day: { utilization: 22 },
+              extra_usage: { is_enabled: changes.extraUsage ?? false } } })
+          } else if (subtype === 'interrupt') {
+            reply({})
+            send({ type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 1, session_id: sessionId })
+          }
+          continue
+        }
+        log.messages.push(message)
+        if (changes.hang) continue
+        const frames = [
+          { type: 'system', subtype: 'init', session_id: sessionId, model: changes.initModel ?? model, apiKeySource: changes.apiKeySource ?? 'none',
+            tools: changes.tools ?? (argOf(args, '--tools') ? argOf(args, '--tools').split(',') : []), mcp_servers: [], fast_mode_state: 'off' },
+          { type: 'stream_event', session_id: sessionId, parent_tool_use_id: null, event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '收' } } },
+          { type: 'stream_event', session_id: sessionId, parent_tool_use_id: null, event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '到' } } },
+          { type: 'assistant', session_id: sessionId, parent_tool_use_id: null,
+            message: { id: 'msg-1', model: changes.replyModel ?? model, content: changes.content ?? [{ type: 'text', text: '收到' }] } },
+          { type: 'rate_limit_event', session_id: sessionId, rate_limit_info: { status: 'allowed', rateLimitType: 'five_hour',
+            overageStatus: 'rejected', isUsingOverage: changes.overage ?? false,
+            unifiedWindows: { five_hour: { utilization: 0.27, status: 'allowed' }, seven_day: { utilization: 0.22, status: 'allowed' } } } },
+          { type: 'result', subtype: 'success', is_error: false, session_id: changes.otherSession ?? sessionId, num_turns: changes.turns ?? 1, result: '收到',
+            fast_mode_state: changes.fast ?? 'off', usage: { speed: 'standard' }, modelUsage: { [changes.usedModel ?? model]: { provider: changes.provider ?? 'firstParty' } },
+            permission_denials: changes.denials ?? [] },
+        ]
+        for (const frame of frames) send(frame)
+      }
     })
     return child
   }
-  return { calls, spawnFn }
-}
-const sessionOf = call => call.args[call.args.indexOf(call.args.includes('--resume') ? '--resume' : '--session-id') + 1]
-const ndjson = list => list.map(frame => JSON.stringify(frame)).join('\n') + '\n'
-const login = { loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'max', email: 'not-kept@example.invalid' }
-function cli(changes, account = login) {
-  return fakeCli(call => call.args.includes('auth') ? JSON.stringify(account) : ndjson(frames(sessionOf(call), changes)))
-}
-async function seat(t, cliDouble) {
-  const cwd = await mkdtemp(join(tmpdir(), 'airoom-claude-seat-'))
-  t.after(() => rm(cwd, { force: true, recursive: true }))
-  return createClaudeSeat({ binary: process.execPath, spawnFn: cliDouble.spawnFn, cwd, offline: () => false })
-}
-async function send(t, changes) {
-  const double = cli(changes)
-  const claude = await seat(t, double)
-  const permit = await claude.authorize({ taskId: 'T', opId: 'T/claude', selection })
-  const result = await permit.execute({ text: '测试', handoffs: [] })
-  return { double, permit, result }
+  return { log, spawnFn }
 }
 
-test('launch uses a whitelisted environment, no tools, no MCP and the stated model and effort', () => {
+async function seat(t, double, options = {}) {
+  const cwd = await mkdtemp(join(tmpdir(), 'airoom-claude-seat-'))
+  t.after(() => rm(cwd, { force: true, recursive: true }))
+  return createClaudeSeat({ binary: process.execPath, spawnFn: double.spawnFn, cwd, offline: () => false, ...options })
+}
+async function turn(t, changes = {}, { probe = {}, execute = {} } = {}) {
+  const double = fakeCli(changes)
+  const claude = await seat(t, double)
+  const report = await claude.probe({ selection, ...probe })
+  if (report.state !== 'ready') return { double, report }
+  const permit = await report.authorize({ taskId: 'T', opId: 'T/claude', selection, scope: 'single' })
+  const result = await permit.execute({ text: '测试', handoffs: [], ...execute })
+  return { double, report, permit, result }
+}
+
+test('launch uses stream-json input, a whitelisted environment, no tools, no MCP and the stated model and effort', () => {
   assert.deepEqual(Object.keys(cleanEnvironment()).sort(), ['DISABLE_AUTOUPDATER', 'HOME', 'LANG', 'LOGNAME', 'PATH', 'USER'])
   const args = turnArguments({ selection, sessionId: 'S' })
   for (const [flag, value] of [['--tools', ''], ['--model', model], ['--effort', 'high'], ['--session-id', 'S'],
-    ['--setting-sources', ''], ['--mcp-config', '{"mcpServers":{}}']]) assert.equal(args[args.indexOf(flag) + 1], value)
-  for (const flag of ['--safe-mode', '--strict-mcp-config', '--print']) assert.ok(args.includes(flag))
-  assert.ok(!args.includes('--fallback-model') && !args.includes('--resume'))
+    ['--setting-sources', ''], ['--mcp-config', '{"mcpServers":{}}'], ['--input-format', 'stream-json']]) assert.equal(args[args.indexOf(flag) + 1], value)
+  for (const flag of ['--safe-mode', '--strict-mcp-config', '--print', '--include-partial-messages']) assert.ok(args.includes(flag))
+  assert.ok(!args.includes('--fallback-model'))
+  assert.equal(turnArguments({ selection, sessionId: 'S', resume: true }).includes('--resume'), true)
   assert.deepEqual(statusArguments.slice(-3), ['auth', 'status', '--json'])
 })
 
@@ -96,189 +117,146 @@ test('only full model IDs and known effort levels can be selected', () => {
   }
 })
 
-test('inspect starts no process; probe requires a subscription login and keeps no identity', async t => {
-  const double = cli()
+test('inspect starts no process; probe checks the login, then reads applied settings and usage before any message', async t => {
+  const double = fakeCli()
   const claude = await seat(t, double)
   assert.equal((await claude.inspect({ selection: { model: 'sonnet', effort: 'high' } })).code, 'claude_selection_required')
   assert.equal((await claude.inspect({ selection })).state, 'ready')
-  assert.equal(double.calls.length, 0)
+  assert.equal(double.log.spawns.length, 0)
   const report = await claude.probe({ selection })
   assert.equal(report.state, 'ready')
-  assert.equal(report.facts.subscription, 'max')
+  assert.deepEqual([report.facts.subscription, report.facts.effort, report.facts.quota, report.facts.extraUsage],
+    ['max', 'high', '5 小时窗口已用 27%，7 天窗口已用 22%', false])
+  assert.deepEqual(double.log.requests, ['initialize', 'get_settings', 'get_usage'])
+  assert.equal(double.log.messages.length, 0)
   assert.equal(JSON.stringify(report).includes('example.invalid'), false)
+  await report.dispose()
+  assert.equal(double.log.killed, 1)
   for (const account of [{ ...login, loggedIn: false }, { ...login, authMethod: 'console' }, { ...login, apiProvider: 'bedrock' },
     { ...login, subscriptionType: null }, { ...login, apiKeySource: 'ANTHROPIC_API_KEY' }]) {
-    const other = await seat(t, cli({}, account))
+    const other = await seat(t, fakeCli({ login: account }))
     assert.equal((await other.probe({ selection })).code, 'claude_not_subscription_login')
   }
-  const silent = await seat(t, fakeCli(() => 'not json'))
-  assert.equal((await silent.probe({ selection })).code, 'claude_login_unreadable')
 })
 
-test('one turn returns the reply, the answering model and the observed route', async t => {
-  const { double, permit, result } = await send(t)
-  assert.equal(result.text, '收到')
-  assert.equal(result.model, model)
-  assert.equal(result.nativeSessionId, permit.nativeSessionId)
-  assert.deepEqual(result.selectionEvidence, { model: 'response', effort: 'request' })
-  assert.deepEqual(result.route, { apiKeySource: 'none', provider: 'firstParty', speed: 'standard', fastMode: 'off',
-    limitWindow: 'five_hour', limitStatus: 'allowed', usingOverage: false, overageStatus: 'rejected', useCredits: false,
-    quota: '5 小时窗口已用 27%，7 天窗口已用 22%' })
-  assert.equal(double.calls.length, 1)
-  assert.equal(double.calls[0].input, '测试')
-  assert.equal(double.calls[0].options.env.ANTHROPIC_API_KEY, undefined)
-  assert.equal((await permit.execute({ text: '再来', handoffs: [] })).stopped, '同一许可不能发送两次')
-  assert.equal(double.calls.length, 1)
+test('a session that applied another model or effort, or a full window with extra usage on, is stopped before sending', async t => {
+  for (const [changes, pattern] of [
+    [{ appliedEffort: 'medium' }, /claude-sonnet-5-5 \/ medium，与手选不符/],
+    [{ appliedModel: 'claude-haiku-5-5' }, /claude-haiku-5-5 \/ high，与手选不符/],
+    [{ used: 100, extraUsage: true }, /账号开着超额用量，继续会扣费/],
+  ]) {
+    const { double, report } = await turn(t, changes)
+    assert.equal(report.code, 'claude_preflight')
+    assert.match(report.reason, pattern)
+    assert.equal(double.log.messages.length, 0)
+  }
+  const allowed = await turn(t, { used: 100, extraUsage: true }, { probe: { allowCredits: true } })
+  assert.equal(allowed.report.state, 'ready')
 })
 
-test('the reply text is passed on while it is generated', async t => {
-  const double = cli()
-  const claude = await seat(t, double)
-  const permit = await claude.authorize({ taskId: 'T', opId: 'T/claude', selection })
+test('one turn returns the reply, the answering model, the verified effort and the observed route', async t => {
   const seen = []
-  await permit.execute({ text: '测试', handoffs: [], onText: text => seen.push(text) })
+  const { double, permit, result } = await turn(t, {}, { execute: { onText: text => seen.push(text) } })
+  assert.equal(result.text, '收到')
+  assert.deepEqual([result.model, result.effort], [model, 'high'])
+  assert.deepEqual(result.selectionEvidence, { model: 'response', effort: 'session' })
+  assert.equal(result.nativeSessionId, permit.nativeSessionId)
+  assert.deepEqual([result.route.apiKeySource, result.route.provider, result.route.usingOverage, result.route.quota, result.route.extraUsage],
+    ['none', 'firstParty', false, '5 小时窗口已用 27%，7 天窗口已用 22%', false])
   assert.deepEqual(seen, ['收', '收到'])
-  assert.ok(double.calls[0].args.includes('--include-partial-messages'))
+  assert.equal(double.log.messages[0].message.content[0].text, '测试')
+  assert.equal(double.log.spawns.at(-1).options.env.ANTHROPIC_API_KEY, undefined)
+  assert.equal((await permit.execute({ text: '再来', handoffs: [] })).stopped, '同一许可不能发送两次')
+  assert.equal(double.log.messages.length, 1)
 })
 
 test('the model list comes from the initialize handshake and keeps only full IDs with effort levels', async t => {
-  const double = fakeCli(call => new Promise(resolve => {
-    call.options && setTimeout(() => {
-      const request = JSON.parse(call.input.split('\n')[0])
-      resolve(ndjson([{ type: 'control_response', response: { subtype: 'success', request_id: request.request_id, response: { models: [
-        { value: 'default', resolvedModel: 'claude-sonnet-5-5', displayName: 'Default', supportedEffortLevels: ['high'] },
-        { value: 'sonnet', resolvedModel: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5', supportedEffortLevels: ['low', 'high', 'turbo'] },
-        { value: 'claude-haiku-4-5', resolvedModel: 'claude-haiku-4-5', displayName: 'Haiku 4.5' },
-        { value: 'opus', resolvedModel: 'claude-opus-5-5', displayName: 'Opus 5.5', supportedEffortLevels: ['max'] },
-      ] } } }]))
-    }, 5)
-  }))
+  const double = fakeCli({ models: [
+    { value: 'default', resolvedModel: 'claude-sonnet-5-5', displayName: 'Default', supportedEffortLevels: ['high'] },
+    { value: 'sonnet', resolvedModel: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5', supportedEffortLevels: ['low', 'high', 'turbo'] },
+    { value: 'claude-haiku-4-5', resolvedModel: 'claude-haiku-4-5', displayName: 'Haiku 4.5' },
+    { value: 'opus', resolvedModel: 'claude-opus-5-5', displayName: 'Opus 5.5', supportedEffortLevels: ['max'] },
+  ] })
   const claude = await seat(t, double)
   assert.deepEqual(await claude.catalog(), [
     { model: 'claude-sonnet-5-5', label: 'Sonnet 5.5', efforts: ['low', 'high'] },
     { model: 'claude-opus-5-5', label: 'Opus 5.5', efforts: ['max'] }])
-  assert.ok(double.calls[0].args.includes('--no-session-persistence'))
-  assert.equal(JSON.parse(double.calls[0].input.split('\n')[0]).request.subtype, 'initialize')
+  assert.ok(double.log.spawns[0].args.includes('--no-session-persistence'))
 })
 
-test('earlier seats are passed along with the original text', async t => {
-  const double = cli()
-  const claude = await seat(t, double)
-  const permit = await claude.authorize({ taskId: 'T', opId: 'T/claude', selection })
-  await permit.execute({ text: '原文', handoffs: [{ seat: 'neon', text: '需求清单' }] })
-  assert.match(double.calls[0].input, /^原文\n\n[\s\S]*【基米氖 的产物】\n需求清单$/)
-})
-
-test('a different model, key source, tool surface, overage, speed or provider never yields a reply', async t => {
+test('a different model, key source, tool surface, overage, speed, provider or session never yields a reply', async t => {
   for (const [changes, pattern] of [
     [{ initModel: 'claude-haiku-5-5' }, /启动时的型号与手选不符/], [{ replyModel: 'claude-opus-5-5' }, /应答型号与手选不符/],
     [{ usedModel: 'claude-haiku-5-5' }, /手选之外的型号/], [{ apiKeySource: 'ANTHROPIC_API_KEY' }, /API key/],
-    [{ tools: ['Bash'] }, /工具或 MCP/], [{ content: [{ type: 'tool_use', name: 'Bash' }] }, /工具调用/],
-    [{ overage: true }, /超额用量/], [{ fast: 'on' }, /标准速度/], [{ provider: 'bedrock' }, /直连渠道/],
+    [{ tools: ['Bash'] }, /工具或 MCP 服务器与这一席的权限不符/], [{ content: [{ type: 'tool_use', name: 'Bash', input: {} }] }, /不允许的工具调用/],
+    [{ overage: true }, /超额用量/], [{ fast: 'on' }, /标准速度/], [{ provider: 'bedrock' }, /直连渠道/], [{ otherSession: 'X' }, /另一个会话/],
+    [{ turns: 2 }, /不止一次模型调用/],
   ]) {
-    const { result } = await send(t, changes)
+    const { result } = await turn(t, changes)
     assert.match(result.stopped, pattern)
     assert.equal(result.text, undefined)
-    assert.equal(result.model, undefined)
   }
+  const kept = await turn(t, { overage: true }, { probe: { allowCredits: true } })
+  assert.deepEqual([kept.result.text, kept.result.route.usingOverage], ['收到', true])
 })
 
-test('a reply that used overage is kept only when credits are allowed for the seat', async t => {
-  const double = cli({ overage: true })
-  const claude = await seat(t, double)
-  const permit = await claude.authorize({ taskId: 'T', opId: 'T/claude', selection, allowCredits: true })
-  const result = await permit.execute({ text: '测试', handoffs: [] })
-  assert.equal(result.text, '收到')
-  assert.deepEqual([result.route.usingOverage, result.route.useCredits], [true, true])
+test('a previous session is continued with --resume; a missing one is replaced by a new session before anything is sent', async t => {
+  const kept = await turn(t, {}, { probe: { resumeSessionId: 'earlier-session' } })
+  assert.deepEqual([kept.permit.nativeSessionId, kept.permit.resumed, kept.report.facts.resumed], ['earlier-session', true, true])
+  assert.equal(argOf(kept.double.log.spawns.at(-1).args, '--resume'), 'earlier-session')
+  const lost = await turn(t, { lostSession: true }, { probe: { resumeSessionId: 'earlier-session' } })
+  assert.equal(lost.permit.resumed, false)
+  assert.notEqual(lost.permit.nativeSessionId, 'earlier-session')
+  assert.ok(lost.double.log.spawns.at(-1).args.includes('--session-id'))
+  assert.equal(lost.result.text, '收到')
 })
 
-test('a previous session is continued with --resume, and a missing one is reported as not sent', async t => {
-  const double = cli()
-  const claude = await seat(t, double)
-  const permit = await claude.authorize({ taskId: 'T', opId: 'T/claude', selection, resumeSessionId: 'earlier-session' })
-  assert.deepEqual([permit.nativeSessionId, permit.resumed], ['earlier-session', true])
-  const context = { lines: [{ author: 'yan', to: 'codex', text: '帮我看看' }], omitted: 2 }
-  assert.equal((await permit.execute({ text: '继续', handoffs: [], context })).text, '收到')
-  const call = double.calls[0]
-  assert.equal(call.args[call.args.indexOf('--resume') + 1], 'earlier-session')
-  assert.ok(!call.args.includes('--session-id'))
-  assert.match(call.input, /^以下是房间里在你上次发言之后的记录[\s\S]*（更早的 2 条已省略）[\s\S]*\[Yan → @Codex\]: 帮我看看[\s\S]*继续$/)
-
-  const gone = fakeCli(call => ndjson([{ type: 'result', subtype: 'error_during_execution', is_error: true, num_turns: 0, session_id: sessionOf(call) }]))
-  const other = await seat(t, gone)
-  const lost = await (await other.authorize({ taskId: 'T', opId: 'T/claude', selection, resumeSessionId: 'earlier-session' })).execute({ text: 'x', handoffs: [] })
-  assert.match(lost.stopped, /找不到要接续的会话/)
-  assert.equal(lost.sessionLost, true)
-  const fresh = await (await other.authorize({ taskId: 'T', opId: 'T/claude', selection })).execute({ text: 'x', handoffs: [] })
-  assert.equal(fresh.sessionLost, undefined)
-})
-
-test('file access gives the file tools and scopes reading and editing to the room folder with the CLI\'s own rules', () => {
+test('file access gives the file tools, sandboxed commands at the write level, and scopes them to the room folder', async t => {
   const ws = '/Users/someone/room folder'
   const write = turnArguments({ selection, sessionId: 'S', access: { level: 'write', workspace: ws } })
-  assert.equal(write[write.indexOf('--tools') + 1], 'Read,Glob,Grep,Edit,Write')
+  assert.equal(write[write.indexOf('--tools') + 1], 'Read,Glob,Grep,Edit,Write,Bash')
   assert.equal(write[write.indexOf('--add-dir') + 1], ws)
-  assert.equal(write[write.indexOf('--permission-mode') + 1], 'dontAsk')
-  assert.deepEqual(JSON.parse(write[write.indexOf('--settings') + 1]), JSON.parse(permissionSettings({ level: 'write', workspace: ws })))
-  assert.deepEqual(JSON.parse(permissionSettings({ level: 'read', workspace: ws + '/' })).permissions,
-    { defaultMode: 'dontAsk', allow: ['Read(//Users/someone/room folder/**)'] })
-  assert.deepEqual(JSON.parse(permissionSettings({ level: 'write', workspace: ws })).permissions.allow,
-    ['Read(//Users/someone/room folder/**)', 'Edit(//Users/someone/room folder/**)'])
-  const text = turnArguments({ selection, sessionId: 'S' })
-  assert.equal(text[text.indexOf('--tools') + 1], '')
-  assert.ok(!text.includes('--add-dir') && !text.includes('--settings'))
+  const settings = JSON.parse(permissionSettings({ level: 'write', workspace: ws }))
+  assert.deepEqual(settings.permissions.allow, ['Read(//Users/someone/room folder/**)', 'Edit(//Users/someone/room folder/**)'])
+  assert.deepEqual(settings.sandbox, { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false })
+  const read = JSON.parse(permissionSettings({ level: 'read', workspace: ws + '/' }))
+  assert.deepEqual([read.permissions.allow, read.sandbox], [['Read(//Users/someone/room folder/**)'], undefined])
+  const noSandbox = await turn(t, { sandbox: { enabled: false } }, { probe: { access: { level: 'write', workspace: ws } } })
+  assert.match(noSandbox.report.reason, /命令沙箱没有生效/)
+  const ok = await turn(t, {}, { probe: { access: { level: 'write', workspace: ws } } })
+  assert.equal(ok.result.text, '收到')
+  assert.match(ok.double.log.messages[0].message.content[0].text, /你可以读取和修改工作文件夹/)
 })
 
-test('a turn with file tools may take several model calls; tool use and refusals are recorded', () => {
-  const reader = createTurnReader({ sessionId: 'S', model, tools: ['Read', 'Glob', 'Grep'] })
-  reader.push({ type: 'system', subtype: 'init', session_id: 'S', model, apiKeySource: 'none', tools: ['Grep', 'Read', 'Glob'], mcp_servers: [] })
+test('a turn with file tools may take several model calls; tool use, commands and refusals are recorded', () => {
+  const reader = createTurnReader({ sessionId: 'S', model, tools: ['Read', 'Glob', 'Grep', 'Bash'] })
+  reader.push({ type: 'system', subtype: 'init', session_id: 'S', model, apiKeySource: 'none', tools: ['Grep', 'Read', 'Glob', 'Bash'], mcp_servers: [] })
   reader.push({ type: 'assistant', session_id: 'S', parent_tool_use_id: null, message: { model, content: [{ type: 'tool_use', name: 'Read', input: { file_path: '/w/notes.txt' } }] } })
-  reader.push({ type: 'user', session_id: 'S', parent_tool_use_id: null, message: { content: [{ type: 'tool_result' }] } })
+  reader.push({ type: 'assistant', session_id: 'S', parent_tool_use_id: null, message: { model, content: [{ type: 'tool_use', name: 'Bash', input: { command: 'ls' } }] } })
   reader.push({ type: 'assistant', session_id: 'S', parent_tool_use_id: null, message: { model, content: [{ type: 'text', text: '口令是 42' }] } })
   reader.push({ type: 'result', subtype: 'success', is_error: false, session_id: 'S', num_turns: 3, result: '口令是 42',
     modelUsage: { [model]: { provider: 'firstParty' } }, permission_denials: [{ tool_name: 'Read', tool_input: { file_path: '/etc/hosts' } }] })
-  assert.deepEqual(reader.finish(), { ok: true, text: '口令是 42', route: reader.finish().route, activity: ['读取 /w/notes.txt', '被拒绝：读取 /etc/hosts'] })
-  const strict = createTurnReader({ sessionId: 'S', model, tools: ['Read'] })
-  strict.push({ type: 'system', subtype: 'init', session_id: 'S', model, apiKeySource: 'none', tools: ['Read', 'Bash'], mcp_servers: [] })
-  assert.match(strict.stopped, /工具或 MCP 服务器与这一席的权限不符/)
-  const tool = createTurnReader({ sessionId: 'S', model, tools: ['Read'] })
-  tool.push({ type: 'system', subtype: 'init', session_id: 'S', model, apiKeySource: 'none', tools: ['Read'], mcp_servers: [] })
-  tool.push({ type: 'assistant', session_id: 'S', parent_tool_use_id: null, message: { model, content: [{ type: 'tool_use', name: 'Write', input: {} }] } })
-  assert.match(tool.stopped, /不允许的工具调用/)
+  const out = reader.finish()
+  assert.deepEqual([out.ok, out.text, out.activity], [true, '口令是 42', ['读取 /w/notes.txt', '运行 ls', '被拒绝：读取 /etc/hosts']])
 })
 
-test('a wrong start-up report ends the child before the reply; silence and cancellation stay unknown', async t => {
-  const early = fakeCli(call => ndjson([frames(sessionOf(call), { apiKeySource: 'apiKeyHelper' })[0]]))
-  const reader = createTurnReader({ sessionId: 'S', model })
-  reader.push(frames('S', { apiKeySource: 'apiKeyHelper' })[0])
-  assert.match(reader.stopped, /API key/)
-  const claude = await seat(t, early)
-  const first = await (await claude.authorize({ taskId: 'T', opId: 'T/claude', selection })).execute({ text: 'x', handoffs: [] })
-  assert.match(first.stopped, /API key/)
-
-  const empty = await seat(t, fakeCli(() => ''))
-  const none = await (await empty.authorize({ taskId: 'T', opId: 'T/claude', selection })).execute({ text: 'x', handoffs: [] })
-  assert.match(none.stopped, /没有收到/)
-
-  const hanging = fakeCli(() => 'hang')
-  const waiting = await seat(t, hanging)
+test('cancelling asks the CLI to interrupt and reports whether it confirmed; the offline switch keeps the seat closed', async t => {
   const controller = new AbortController()
-  const pending = (await waiting.authorize({ taskId: 'T', opId: 'T/claude', selection })).execute({ text: 'x', handoffs: [], signal: controller.signal })
-  while (!hanging.calls.length) await new Promise(resolve => setImmediate(resolve))
+  let stopped
+  const confirmed = new Promise(resolve => { stopped = resolve })
+  const double = fakeCli({ hang: true })
+  const claude = await seat(t, double)
+  const report = await claude.probe({ selection })
+  const permit = await report.authorize({ taskId: 'T', opId: 'T/claude', selection, scope: 'single' })
+  const pending = permit.execute({ text: '测试', handoffs: [], signal: controller.signal, onStopped: stopped })
+  while (!double.log.messages.length) await new Promise(r => setTimeout(r, 5))
   controller.abort()
   assert.match((await pending).stopped, /已取消/)
-  assert.equal(hanging.calls[0].killed, true)
-})
+  assert.equal(await confirmed, true)
+  assert.ok(double.log.requests.includes('interrupt'))
 
-test('the offline switch refuses to authorize and a frame from another session is rejected', async t => {
-  const double = cli()
-  const cwd = await mkdtemp(join(tmpdir(), 'airoom-claude-seat-'))
-  t.after(() => rm(cwd, { force: true, recursive: true }))
-  const offline = createClaudeSeat({ binary: process.execPath, spawnFn: double.spawnFn, cwd, offline: () => true })
-  assert.equal((await offline.inspect({ selection })).code, 'offline')
-  assert.equal(await offline.authorize({ taskId: 'T', opId: 'T/claude', selection }), null)
-  assert.equal(double.calls.length, 0)
-  const reader = createTurnReader({ sessionId: 'mine', model })
-  for (const frame of frames('someone-else')) reader.push(frame)
-  assert.match(reader.finish().reason, /另一个会话/)
+  const quiet = fakeCli()
+  const offline = await seat(t, quiet, { offline: () => true })
+  assert.equal((await offline.probe({ selection })).code, 'offline')
+  assert.equal(quiet.log.spawns.length, 0)
 })
