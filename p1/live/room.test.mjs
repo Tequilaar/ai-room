@@ -999,3 +999,21 @@ test('a routed message is kept first, then handed to the seat or relay the small
   const plain=(await room.snapshot()).events.filter(e=>e.kind==='original').length
   assert.equal(plain,2)
 })
+
+test('in the local room the router goes through the seat checks, and an answer from another model is not used',async t=>{
+  const directory=await temporary(t)
+  const {providers,seen}=liveProviders({claude:()=>seen.at(-1).text.includes('分派员') ? '{"action":"single","seat":"codex","reason":"核对"}' : 'reply from claude'})
+  const room=await openRoom({directory,providers})
+  t.after(()=>room.close())
+  await choose(room)
+  await command(room,{type:'router',seat:'claude',...selection('claude')})
+  const route=async text=>{await command(room,{type:'route',text}); await room.whenIdle(); return room.snapshot()}
+  let state=await route('请核对')
+  assert.match(state.events.find(e=>e.kind==='routed').text,/交给 Codex/)
+  assert.deepEqual(seen.map(s=>s.seat),['claude','codex'])
+  const authorize=providers.claude.authorize
+  providers.claude.authorize=async input=>{const permit=await authorize(input); return {...permit,async execute(args){return {...await permit.execute(args),model:'another-model'}}}}
+  state=await route('再核对一次')
+  assert.match(state.events.at(-1).text,/没有完成（应答型号 another-model 与所选 test-claude 不符）/)
+  assert.equal(state.events.filter(e=>e.kind==='original').length,1)
+})

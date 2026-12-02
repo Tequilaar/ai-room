@@ -726,10 +726,12 @@ export async function openRoom({ directory, providers, mode = 'local' }) {
         if (!permit?.execute) failure = '分派席位没有给出发送许可'
         else {
           const result = await permit.execute({ taskId:'route', opId:'route/' + message.event_id, text:prompt, handoffs:[], scope:'single',
-            selection:{ model:router.model, effort:router.effort }, signal:controller.signal })
+            selection:{ model:router.model, effort:router.effort }, signal:controller.signal, onText:() => {}, onStopped:() => {} })
           const json = typeof result?.text === 'string' ? /\{[\s\S]*\}/.exec(result.text)?.[0] : null
           try { decision = json ? JSON.parse(json) : null } catch { decision = null }
           if (!decision) failure = result?.stopped ?? '分派结果无法识别'
+          // The answer must come from the model that was chosen; another model's answer is not used.
+          else if (mode === 'local' && result.model !== router.model) { decision = null; failure = '应答型号 ' + (result.model ?? '未知') + ' 与所选 ' + router.model + ' 不符' }
         }
         await report.dispose?.()
       }
