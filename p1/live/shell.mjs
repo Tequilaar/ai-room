@@ -3,7 +3,11 @@
 // Terminal; nothing here runs a command on its own. Output is kept in memory (the last 200 KB of each run,
 // the last 20 runs) and is never sent to a seat unless Yan copies it into a message.
 import { spawn } from 'node:child_process'
+import { createRequire } from 'node:module'
 import { userInfo } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { buildInfo } from './paths.mjs'
 
 const keep = 200 * 1024
 const ansi = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g
@@ -80,7 +84,15 @@ export function createShell({ spawnFn = spawn, shell = process.env.SHELL || '/bi
 export async function screenshot(url, { width = 1280, height = 800 } = {}) {
   if (!/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/.test(url)) throw error('只能截取本机预览地址。', 400)
   let chromium
-  try { ({ chromium } = await import('playwright')) } catch { throw error('没有找到 Playwright，不能截图。') }
+  try { ({ chromium } = await import('playwright')) } catch {
+    // The copy of the code inside the app has no node_modules of its own: use the project's, which it was built from.
+    try {
+      const source = buildInfo()?.source
+      if (!source) throw new Error('no project')
+      const found = createRequire(join(source, '..', '..', 'package.json')).resolve('playwright')
+      ;({ chromium } = await import(pathToFileURL(found).href))
+    } catch { throw error('没有找到 Playwright，不能截图。') }
+  }
   const browser = await chromium.launch()
   try {
     const page = await browser.newPage({ viewport: { width, height } })

@@ -5,12 +5,13 @@
 import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { access as reachable, mkdir } from 'node:fs/promises'
-import { fileURLToPath } from 'node:url'
 import { defaultBinary, openSession, pacerSetup, preflight, readCatalog, readLogin, sendTurn, subscriptionLogin, validSelection } from './send.mjs'
 import { compose } from '../prompt.mjs'
+import { seatDirectory as seatFolderOf } from '../../paths.mjs'
 import { memoryPrompt, memorySummary, readDesktopMemory } from './memory.mjs'
 
-const seatDirectory = fileURLToPath(new URL('../../state/seats/claude/', import.meta.url))
+// The seat's own folder, beside the room ledgers (see paths.mjs).
+const seatDirectory = seatFolderOf('claude')
 const blocked = (code, reason, facts = {}) => ({ provider: 'claude', state: 'blocked', code, reason, facts })
 const ready = facts => ({ provider: 'claude', state: 'ready', code: 'ready', reason: '官方 CLI · 本机订阅登录', facts })
 

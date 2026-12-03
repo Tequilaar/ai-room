@@ -5,7 +5,7 @@ import { PassThrough } from 'node:stream'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { argumentsFor, cleanEnvironment, configuredMcpServers, createCodexSeat, launchArguments, validSelection } from './seat.mjs'
+import { argumentsFor, cleanEnvironment, configuredMcpServers, createCodexSeat, launchArguments, validSelection, versionIn } from './seat.mjs'
 
 // A stand-in for the official app-server that speaks the same newline-delimited protocol. Synthetic values only.
 const selection = { model: 'fixture-codex', effort: 'medium' }
@@ -34,14 +34,18 @@ function fakeServer(changes = {}) {
         log.methods.push(message.method)
         const reply = result => send({ id: message.id, result })
         switch (message.method) {
-          case 'initialize': log.experimental = message.params?.capabilities?.experimentalApi === true; reply({}); break
+          case 'initialize': log.experimental = message.params?.capabilities?.experimentalApi === true; reply(changes.userAgent ? { userAgent: changes.userAgent } : {}); break
           case 'account/read': reply({ requiresOpenaiAuth: true, account: changes.account ?? { type: 'chatgpt', planType: 'plus', email: 'not-kept@example.invalid' } }); break
           case 'mcpServerStatus/list':
             reply({ data: (changes.mcp ?? [{ name: 'pacer_progress', tools: { report_progress: {} } }, { name: 'wallet', tools: {} }]), nextCursor: null }); break
           case 'config/read': {
             const joined = args.join(' ')
             const memoriesOn = !/--disable memories\b/.test(joined)
+            // The permission profile as Codex reads it back from the command line.
+            const profileArg = args.find(arg => arg.startsWith('permissions.airoom.filesystem='))
+            const filesystem = profileArg ? Object.fromEntries([...profileArg.matchAll(/"((?:[^"\\]|\\.)*)"="(read|write|deny)"/g)].map(m => [m[1].replace(/\\(.)/g, '$1'), m[2]])) : null
             reply({ config: { web_search: changes.webSearch ?? /web_search="(\w+)"/.exec(joined)?.[1] ?? null, features: { memories: changes.memoriesFeature ?? memoriesOn },
+              ...(filesystem ? { default_permissions: 'airoom', permissions: { airoom: { filesystem: changes.profile ?? { glob_scan_max_depth: null, ...filesystem } } } } : {}),
               memories: changes.memoryConfig ?? { generate_memories: !/memories\.generate_memories=false/.test(joined), use_memories: true } } }); break
           }
           case 'thread/memory/read': {
@@ -65,6 +69,7 @@ function fakeServer(changes = {}) {
           case 'thread/resume':
             if (changes.threadLost) { send({ id: message.id, error: { code: -32000, message: 'not found' } }); break }
             reply({ thread: { id: message.params.threadId, cwd: message.params.cwd, projectId: changes.resumeProject ?? null, ...(changes.resumePath ? { path: changes.resumePath } : {}) }, model: changes.resumeModel ?? message.params.model,
+              ...(message.params.permissions ? { activePermissionProfile: { id: message.params.permissions } } : {}),
               reasoningEffort: message.params.config.model_reasoning_effort }); break
           case 'thread/fork':
             log.fork = message.params
@@ -85,6 +90,7 @@ function fakeServer(changes = {}) {
             log.threadStart = message.params
             if (changes.projectGone && message.params.projectId) { send({ id: message.id, error: { code: -32000, message: 'project not found' } }); break }
             reply({ thread: { id: 'thread-1', projectId: message.params.projectId ?? null }, model: changes.threadModel ?? message.params.model,
+              ...(message.params.permissions && !changes.profileIgnored ? { activePermissionProfile: { id: message.params.permissions } } : {}),
               reasoningEffort: changes.threadEffort ?? message.params.config.model_reasoning_effort }); break
           case 'turn/start': {
             // The prediction turn on the ephemeral fork: one answer in the asked shape.
@@ -285,11 +291,15 @@ test('file access turns on shell tools and Codex\'s own sandbox for the folder; 
   assert.deepEqual(ok.out.activity, ['报告进度（Pacer） 5%', '运行 cat notes.txt（退出码 0）', '新建 ' + ws + '/reply.txt'])
   const spawned = ok.server.log.spawns[0].args
   assert.ok(!spawned.includes('shell_tool') && spawned.includes('plugins'))
-  assert.deepEqual([ok.server.log.turnInput.sandboxPolicy.type, ok.server.log.turnInput.sandboxPolicy.writableRoots], ['workspaceWrite', [ws]])
+  // Commands run under the seat's own profile: the folder writable, nothing else of the home folder readable.
+  assert.deepEqual([ok.server.log.turnInput.permissions, ok.server.log.turnInput.sandboxPolicy, ok.server.log.threadStart.permissions], ['airoom', undefined, 'airoom'])
+  const profile = spawned.find(arg => arg.startsWith('permissions.airoom.filesystem='))
+  assert.ok(profile.includes('"' + ws + '"="write"') && profile.includes('":minimal"="read"') && spawned.includes('default_permissions="airoom"'))
   assert.match(ok.server.log.turnInput.input[0].text, /你可以读取和修改工作文件夹/)
   const reading = await run('read', [command])
   assert.equal(reading.out.text, '收到')
-  assert.equal(reading.server.log.turnInput.sandboxPolicy.type, 'readOnly')
+  assert.equal(reading.server.log.turnInput.permissions, 'airoom')
+  assert.ok(reading.server.log.spawns[0].args.find(arg => arg.startsWith('permissions.airoom.filesystem=')).includes('"' + ws + '"="read"'))
   for (const [level, items, pattern] of [
     ['write', [change('/Users/someone/elsewhere.txt')], /工作文件夹以外/],
     ['write', [change(ws + '/../elsewhere.txt')], /工作文件夹以外/],
@@ -347,7 +357,7 @@ test('at the ask level Codex asks before commands and file changes; Yan decides 
   const seat = await seatWith(t, server)
   const report = await seat.probe({ selection, access: { level: 'ask', workspace: folder } })
   const permit = await report.authorize({ taskId: 'T', opId: 'T/codex', selection })
-  assert.deepEqual([server.log.threadStart.approvalPolicy, server.log.threadStart.sandbox], ['untrusted', 'workspace-write'])
+  assert.deepEqual([server.log.threadStart.approvalPolicy, server.log.threadStart.sandbox, server.log.threadStart.permissions], ['untrusted', undefined, 'airoom'])
   const asked = []
   const result = await permit.execute({ text: '写文件', handoffs: [], approve: async request => { asked.push(request); return true } })
   await report.dispose()
@@ -419,7 +429,30 @@ test('every thread starts in the one fixed project folder; the room folder is th
   assert.match(server.log.threadStart.developerInstructions, new RegExp('房间的工作文件夹是 ' + folder.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
   await permit.execute({ text: '看看', handoffs: [], approve: async () => true })
   await report.dispose()
-  assert.deepEqual(server.log.turnInput.sandboxPolicy.writableRoots, [folder])
+  assert.equal(server.log.turnInput.permissions, 'airoom')
+  assert.ok(server.log.spawns[0].args.find(arg => arg.startsWith('permissions.airoom.filesystem=')).includes('"' + folder + '"="write"'))
+})
+
+test('a permission profile that does not read back as asked, or a thread that does not use it, stops the seat before sending', async t => {
+  const ws = '/Users/someone/room folder'
+  for (const changes of [{ profile: { ':minimal': 'read', ':tmpdir': 'write', [ws]: 'write', '/Users/someone': 'read' } }, { profile: { ':minimal': 'read' } }]) {
+    const server = fakeServer(changes)
+    const seat = await seatWith(t, server)
+    const report = await seat.probe({ selection, access: { level: 'write', workspace: ws } })
+    assert.equal(report.code, 'codex_permissions_not_set')
+  }
+  const ignored = fakeServer({ profileIgnored: true })
+  const seat = await seatWith(t, ignored)
+  const report = await seat.probe({ selection, access: { level: 'write', workspace: ws } })
+  assert.equal(report.state, 'ready')
+  const permit = await report.authorize({ taskId: 'T', opId: 'T/codex', selection })
+  assert.equal(permit.code, 'codex_permissions_not_set')
+  assert.ok(!ignored.log.methods.includes('turn/start'))
+  await report.dispose()
+  // Text only: no profile, nothing to check.
+  const plain = await turn(t, {})
+  assert.ok(!plain.server.log.spawns[0].args.some(arg => arg.startsWith('permissions.')))
+  assert.equal(plain.server.log.threadStart.sandbox, 'read-only')
 })
 
 test('a thread created outside the fixed project folder is not continued; a new one starts there', async t => {
@@ -580,4 +613,14 @@ test('an existing project with the seat folder is used; a resumed thread outside
   assert.deepEqual(gone.log.threadStarts.map(item => item.projectId ?? null), ['proj-gone', null])
   assert.equal((await p3.execute({ text: '测试', handoffs: [] })).text, '收到')
   await r3.dispose()
+})
+
+test('the Codex version comes from the handshake and rides along in the facts and the receipt', async t => {
+  assert.deepEqual([versionIn('ai_room/0.98.0 (Mac OS 15.1; arm64) xterm'), versionIn('codex_cli_rs/1.2.3-alpha.4'), versionIn('no version here'), versionIn(undefined)],
+    ['0.98.0', '1.2.3-alpha.4', null, null])
+  const { report, result } = await turn(t, { userAgent: 'ai_room/0.98.0 (Mac OS 15.1; arm64)' })
+  assert.equal(report.facts.clientVersion, '0.98.0')
+  assert.equal(result.route.clientVersion, '0.98.0')
+  const plain = await turn(t, {})
+  assert.equal(plain.result.route.clientVersion, undefined)
 })

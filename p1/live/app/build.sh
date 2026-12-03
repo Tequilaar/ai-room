@@ -1,6 +1,8 @@
 #!/bin/zsh -f
-# Builds "AI Room.app" next to this script, in build/. It remembers where this project is,
-# so after moving the project, run this script again from the new place.
+# Builds "AI Room.app" next to this script, in build/. The app carries its own copy of the room's code
+# (Contents/Resources/live) and runs that, so editing the project, switching branches or half-finished work
+# never changes what the app runs: run this script again to put new code into the app. The rooms themselves
+# are kept in ~/Library/Application Support/AI Room/, not in the project or the app.
 set -euo pipefail
 here=${0:A:h}
 live=${here:h}
@@ -11,6 +13,17 @@ trap 'rm -rf "$work"' EXIT
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 xcrun swiftc -O -o "$app/Contents/MacOS/AIRoom" "$here/AIRoom.swift" -framework AppKit -framework WebKit -framework Speech -framework AVFoundation
+
+# The room's code, without tests, notes, the app's own sources or any rooms.
+code="$app/Contents/Resources/live"
+mkdir -p "$code"
+rsync -a --exclude='*.test.mjs' --exclude='state/' --exclude='app/' --exclude='README.md' --exclude='*.json' --exclude='*.command' \
+  --exclude='web/browser-check.mjs' --exclude='web/desk-shots.mjs' --exclude='web/screenshot.mjs' --exclude='.DS_Store' "$live/" "$code/"
+commit=$(git -C "$live" rev-parse --short HEAD 2>/dev/null || echo unknown)
+[[ -z "$(git -C "$live" status --porcelain -- . 2>/dev/null)" ]] || commit="$commit+未提交的改动"
+printf '{"source":%s,"commit":%s,"builtAt":"%s"}\n' "$(printf '%s' "$live" | /usr/bin/python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')" \
+  "$(printf '%s' "$commit" | /usr/bin/python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$code/build-info.json"
+echo "代码：$commit"
 
 xcrun swift "$here/icon.swift" "$work/icon.png"
 mkdir "$work/AppIcon.iconset"

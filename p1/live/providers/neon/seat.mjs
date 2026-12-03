@@ -11,9 +11,12 @@ import { tmpdir, userInfo } from 'node:os'
 import { basename, isAbsolute, join, normalize } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { compose } from '../prompt.mjs'
+import { seatDirectory as seatFolderOf } from '../../paths.mjs'
+import { createWatchdog, turnIdleMs, turnMaxMs } from '../watchdog.mjs'
 
 export const defaultBinary = () => join(userInfo().homedir, '.local', 'bin', 'agy')
-const seatDirectory = fileURLToPath(new URL('../../state/seats/neon/', import.meta.url))
+// The seat's own folder, beside the room ledgers (see paths.mjs).
+const seatDirectory = seatFolderOf('neon')
 export const efforts = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max'])
 // agy model IDs carry the reasoning tier (gemini-4-neon-high). The two halves of a choice must agree.
 export const validSelection = selection => typeof selection?.model === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)+$/.test(selection.model) &&
@@ -199,7 +202,11 @@ function open(child) {
 }
 
 export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd = seatDirectory, startTimeoutMs = 30000,
-  turnTimeoutMs = 10 * 60 * 1000, offline = () => process.env.AIROOM_OFFLINE === '1', privateHome = true, settleMs = 2500 } = {}) {
+  turnTimeoutMs = turnIdleMs, turnMaxMs: turnLimitMs = turnMaxMs, offline = () => process.env.AIROOM_OFFLINE === '1', privateHome = true, settleMs = 2500 } = {}) {
+  // Which agy answers (`agy --version`, read once; not a model call), so a reply refused right after an update can be told apart.
+  let versionRead = null
+  const clientVersion = () => versionRead ??= new Promise(resolve => execFile(binary, ['--version'], { timeout: 5000, env: cleanEnvironment() },
+    (failure, stdout) => resolve(failure ? null : /^\s*(\d+\.\d+[\w.+-]*)\s*$/.exec(String(stdout))?.[1]?.slice(0, 40) ?? null)))
 
   const report = (home, command, signal) => new Promise(resolve => execFile(binary, ['-p', command, '--output-format', 'json'],
     { cwd, env: cleanEnvironment(home), timeout: 30000, maxBuffer: 256 * 1024, signal }, (error, out) => {
@@ -297,6 +304,8 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
         permissionMode: typeof init.init?.permission_mode === 'string' ? init.init.permission_mode : null, useCredits: credits, resumed,
         quota: reading.quota,
         access: files.level, web: files.web === true }
+      const version = await clientVersion()
+      if (version) facts.clientVersion = version
       if (facts.model !== selection.model) {
         stopAll()
         return blocked('neon_selection_mismatch', '官方 agy 启动的型号是 ' + String(facts.model) + '，与手选不符，未发送。', facts)
@@ -365,7 +374,7 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
     const viewsAttachment = (name, paths) => viewTools.includes(name) && paths?.length > 0 &&
       paths.every(path => isAbsolute(path) && viewing.includes(normalize(path)))
     return new Promise(resolve => {
-      let settled = false, liveStep = null, liveText = '', timer
+      let settled = false, liveStep = null, liveText = ''
       // The text of each answer step so far. A reply that went on after a Stop hand-over has more than one.
       const said = []
       let continued = false
@@ -377,8 +386,9 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
       const refused = new Map()
       const approved = new Map()
       const steers = []
-      const route = { login: 'google', useCredits: facts.useCredits, permissionMode: facts.permissionMode, quota: facts.quota }
-      const arm = () => { clearTimeout(timer); timer = setTimeout(() => finish('等待回复超时，远端结果未知'), turnTimeoutMs) }
+      const route = { login: 'google', useCredits: facts.useCredits, permissionMode: facts.permissionMode, quota: facts.quota, ...(facts.clientVersion ? { clientVersion: facts.clientVersion } : {}) }
+      // Given up after turnTimeoutMs without a frame or a hook call from agy, or after turnLimitMs in all.
+      const dog = createWatchdog({ idleMs: turnTimeoutMs, maxMs: turnLimitMs, expire: reason => finish(reason) })
       const deny = (name, reason) => {
         refused.set(name, (refused.get(name) ?? 0) + 1)
         activity.push(('已拒绝：' + name + '（' + reason + '）').slice(0, 300))
@@ -388,6 +398,7 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
       // file tools inside the folder. Ask: reads inside the folder; edits and commands inside it go to Yan.
       const decide = async payload => {
         if (settled) return { decision: 'deny', reason: '这一轮已经结束。' }
+        dog.touch()
         const name = String(payload?.toolCall?.name ?? '')
         const args = payload?.toolCall?.args && typeof payload.toolCall.args === 'object' ? payload.toolCall.args : {}
         if (name === 'finish') return { decision: 'allow' }
@@ -405,10 +416,10 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
         if (writeTools.includes(name) && files.level === 'write') return { decision: 'allow' }
         if ((writeTools.includes(name) || name === 'run_command') && files.level === 'ask' && typeof approve === 'function') {
           const summary = (name === 'run_command' ? '运行 ' + String(args.CommandLine ?? '') : verbFor(name) + ' ' + paths.join('、')).slice(0, 300)
-          clearTimeout(timer)
+          dog.pause()
           let ok = false
           try { ok = await approve({ kind: name === 'run_command' ? 'command' : 'edit', summary }) === true } catch { ok = false }
-          if (!settled) arm()
+          if (!settled) dog.start()
           if (!ok) return deny(name, 'Yan 拒绝了这一步')
           activity.push(('已允许：' + summary).slice(0, 300))
           approved.set(name, (approved.get(name) ?? 0) + 1)
@@ -441,7 +452,7 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
       const finish = async (reason, text, usage) => {
         if (settled) return
         settled = true
-        clearTimeout(timer)
+        dog.stop()
         unlisten()
         signal?.removeEventListener('abort', cancel)
         if (gate) { gate.tool = async () => ({ decision: 'deny', reason: '这一轮已经结束。' }); gate.invocation = async () => ({}); gate.stop = async () => ({}) }
@@ -514,11 +525,12 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
           })
         })
       }
-      arm()
+      dog.start()
       // AIROOM_NEON_TRACE=<file> records every frame of a turn for debugging.
       const trace = process.env.AIROOM_NEON_TRACE
       const unlisten = link.listen(frame => {
         if (trace) { try { appendFileSync(trace, JSON.stringify(frame) + '\n') } catch {} }
+        dog.touch()
         if (frame.event === 'transport/closed') return finish('官方 agy 进程中断，远端结果未知')
         if (frame.event === 'unreadable') return finish('官方 agy 输出了无法识别的内容')
         const body = frame.event === 'step_update' ? frame.step_update : frame.event === 'result' ? frame.result : null

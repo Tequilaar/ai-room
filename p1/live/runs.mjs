@@ -30,6 +30,8 @@ export function runRecord(run, { room = null, home, folders } = {}) {
     tokens, quotaUsed, creditsUsed: number(route.creditsUsed),
     contextUsed: number(route.contextUsed), contextWindow: number(route.contextWindow),
     quota: typeof route.quota === 'string' ? route.quota : null,
+    // The official client's own version for this run, when it reported one.
+    clientVersion: typeof route.clientVersion === 'string' ? route.clientVersion : null,
     steps: number(run.steps) ?? 0, changedFiles: number(run.changed) ?? 0,
   }
 }

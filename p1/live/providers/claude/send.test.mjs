@@ -85,7 +85,7 @@ function fakeCli(changes = {}) {
     let answered = null
     const reply = () => {
         const frames = [
-          { type: 'system', subtype: 'init', session_id: sessionId, model: changes.initModel ?? model, apiKeySource: changes.apiKeySource ?? 'none',
+          { type: 'system', subtype: 'init', session_id: sessionId, model: changes.initModel ?? model, apiKeySource: changes.apiKeySource ?? 'none', claude_code_version: '9.8.7',
             tools: changes.tools ?? [...(argOf(args, '--tools') ? argOf(args, '--tools').split(',') : []), ...servers.map(name => 'mcp__' + name + '__report_progress')],
             mcp_servers: servers.map(name => ({ name, status: 'connected' })), fast_mode_state: 'off' },
           { type: 'stream_event', session_id: sessionId, parent_tool_use_id: null, event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '收' } } },
@@ -191,6 +191,8 @@ test('one turn returns the reply, the answering model, the verified effort and t
   assert.deepEqual([result.route.apiKeySource, result.route.provider, result.route.usingOverage, result.route.quota, result.route.extraUsage],
     ['none', 'firstParty', false, '5 小时窗口已用 27%，7 天窗口已用 22%', false])
   assert.deepEqual(seen, ['收', '收到'])
+  // The CLI's own version rides along, so a refusal right after an update can be told apart.
+  assert.equal(result.route.clientVersion, '9.8.7')
   assert.equal(double.log.messages[0].message.content[0].text, '测试')
   assert.equal(double.log.spawns.at(-1).options.env.ANTHROPIC_API_KEY, undefined)
   assert.equal((await permit.execute({ text: '再来', handoffs: [] })).stopped, '同一许可不能发送两次')
@@ -245,11 +247,20 @@ test('file access gives the file tools, sandboxed commands at the write level, a
   assert.equal(write[write.indexOf('--add-dir') + 1], ws)
   const settings = JSON.parse(permissionSettings({ level: 'write', workspace: ws }))
   assert.deepEqual(settings.permissions.allow, ['Read(//Users/someone/room folder/**)', 'Edit(//Users/someone/room folder/**)'])
-  assert.deepEqual(settings.sandbox, { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false })
+  const home = (await import('node:os')).userInfo().homedir
+  assert.deepEqual(settings.sandbox, { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false,
+    filesystem: { denyRead: [home], allowRead: [ws, home + '/.gitconfig', home + '/.claude/shell-snapshots'] } })
   const read = JSON.parse(permissionSettings({ level: 'read', workspace: ws + '/' }))
   assert.deepEqual([read.permissions.allow, read.sandbox], [['Read(//Users/someone/room folder/**)'], undefined])
   const noSandbox = await turn(t, { sandbox: { enabled: false } }, { probe: { access: { level: 'write', workspace: ws } } })
-  assert.match(noSandbox.report.reason, /命令沙箱没有生效/)
+  assert.match(noSandbox.report.reason, /命令沙箱没有按要求生效/)
+  // A sandbox that is on but lets commands read the home folder is refused as well, before anything is sent.
+  for (const filesystem of [undefined, { denyRead: [], allowRead: [] }, { denyRead: [home], allowRead: [ws, home + '/.ssh'] }]) {
+    const open = await turn(t, { sandbox: { enabled: true, autoAllowBashIfSandboxed: true, allowUnsandboxedCommands: false, ...(filesystem ? { filesystem } : {}) } },
+      { probe: { access: { level: 'write', workspace: ws } } })
+    assert.match(open.report.reason, /只能读房间的文件夹/)
+    assert.equal(open.double.log.messages.length, 0)
+  }
   const ok = await turn(t, {}, { probe: { access: { level: 'write', workspace: ws } } })
   assert.equal(ok.result.text, '收到')
   assert.match(ok.double.log.messages[0].message.content[0].text, /你可以读取和修改工作文件夹/)

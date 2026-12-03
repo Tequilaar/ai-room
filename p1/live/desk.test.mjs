@@ -54,6 +54,12 @@ test('a room has several folders; seats get all of them and the first is the mai
   assert.throws(() => checkFolders([a, join(a, 'inner')]), /只附外层/)
   assert.throws(() => checkFolders([a, a]), /附了两次/)
   assert.throws(() => checkFolders(['/etc']), /用户目录里/)
+  // Sign-ins, keys and the clients' own records are never a room's folder, nor anything inside them.
+  for (const name of ['.ssh', '.codex', '.claude', '.gemini', '.config']) {
+    const path = join(homedir(), name)
+    if (existsSync(path)) assert.throws(() => checkFolders([path]), /登录信息、密钥/, name)
+  }
+  if (existsSync(join(homedir(), '.claude', 'projects'))) assert.throws(() => checkFolders([join(homedir(), '.claude', 'projects')]), /登录信息、密钥/)
   const directory = await temporary(t)
   const { providers, seen } = seatsDouble()
   const room = await openRoom({ directory, providers })

@@ -148,6 +148,41 @@ test('Claude\'s desktop memory follows the room\'s folders: they ride along in i
   assert.deepEqual(seen.at(-1).access, { level: 'text', desktopMemory: true })
 })
 
+test('a reply refused right after the seat\'s client was updated says so; the version is kept in receipts and the run log', async t => {
+  const directory = await temporary(t)
+  let version = '1.0.0', refuse = false
+  const { providers } = seatsDouble()
+  const original = providers.codex.authorize
+  providers.codex.authorize = async input => {
+    const permit = await original(input)
+    const execute = permit.execute
+    return { ...permit, execute: async turn => {
+      const result = await execute(turn)
+      return refuse ? { taskId: result.taskId, opId: result.opId, nativeSessionId: result.nativeSessionId, stopped: '回复里出现了未知内容', route: { clientVersion: version } }
+        : { ...result, route: { ...result.route, clientVersion: version } }
+    } }
+  }
+  const runs = []
+  const room = await openRoom({ directory, providers, onRun: run => runs.push(run) })
+  t.after(() => room.close())
+  await choose(room)
+  await command(room, { type: 'ask', seat: 'codex', text: '第一条' }); await room.whenIdle()
+  let state = await room.snapshot()
+  assert.equal(state.events.findLast(e => e.kind === 'receipt').route.clientVersion, '1.0.0')
+  assert.equal(runRecord(runs.at(-1)).clientVersion, '1.0.0')
+  // Same version: a refusal is just a refusal.
+  refuse = true
+  await command(room, { type: 'ask', seat: 'codex', text: '第二条' }); await room.whenIdle()
+  state = await room.snapshot()
+  assert.ok(!/升级/.test(state.events.findLast(e => e.kind === 'interrupted').text))
+  await command(room, { type: 'abort' })
+  // The client changed since the last adopted reply.
+  version = '1.1.0'
+  await command(room, { type: 'ask', seat: 'codex', text: '第三条' }); await room.whenIdle()
+  state = await room.snapshot()
+  assert.match(state.events.findLast(e => e.kind === 'interrupted').text, /官方客户端从 1\.0\.0 升级到了 1\.1\.0/)
+})
+
 test('checking by another seat: never the author, read only, the verdict is recorded, and work that failed goes back', async t => {
   const folder = await workFolder(t)
   const directory = await temporary(t)
@@ -424,7 +459,7 @@ test('every finished run is one line for other programs: what ran and what it co
     state: 'done', model: 'test-neon', effort: 'test-high', sessionId: 's-neon', runFile: '/seat/neon/home/.gemini/antigravity-cli/conversations/s-neon.db',
     startedAt: null, finishedAt: null, durationMs: null, access: 'text', web: true,
     tokens: { input: 900, output: 300, thinking: null, cacheRead: null }, quotaUsed: { fiveHour: 0.24, weekly: 0.05 }, creditsUsed: 0,
-    contextUsed: 1200, contextWindow: 200000, quota: null, steps: 1, changedFiles: 0 })
+    contextUsed: 1200, contextWindow: 200000, quota: null, clientVersion: null, steps: 1, changedFiles: 0 })
   assert.ok(record.durationMs >= 0 && record.finishedAt >= record.startedAt)
   const file = join(directory, 'out', 'runs.jsonl')
   const log = createRunLog(file, { maxBytes: 1000 })

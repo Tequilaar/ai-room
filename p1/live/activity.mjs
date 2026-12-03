@@ -6,13 +6,13 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { seatDirectory, supportDirectory } from './paths.mjs'
 
 export const schema = 'airoom-activity/1'
 const seats = ['neon', 'claude', 'codex']
 export const clients = { neon: 'antigravity-agy', claude: 'claude-code-cli', codex: 'codex-app-server' }
-export const seatFolders = Object.fromEntries(seats.map(seat => [seat, fileURLToPath(new URL('./state/seats/' + seat, import.meta.url))]))
-export const defaultActivityFile = join(homedir(), 'Library', 'Application Support', 'AI Room', 'activity.json')
+export const seatFolders = Object.fromEntries(seats.map(seat => [seat, seatDirectory(seat)]))
+export const defaultActivityFile = join(supportDirectory, 'activity.json')
 
 // Where the official client wrote this session. Claude names its project folder after the working
 // directory; Codex files rollouts by date; the Neon seat runs agy with its own HOME inside the seat folder.

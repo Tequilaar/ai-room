@@ -42,7 +42,7 @@ export function tailscaleCli(binary = ['/usr/local/bin/tailscale', '/Application
 }
 
 export function createRemote({ directory, tailscale = tailscaleCli(), listen, now = () => Date.now(), keepAwakeCommand = ['/usr/bin/caffeinate', '-i', '-w', String(process.pid)],
-  bindAddress = null, onChange = () => {} } = {}) {
+  bindAddress = null, onChange = () => {}, checkEveryMs = 30000 } = {}) {
   const file = join(directory, 'remote.json')
   let settings = { enabled: false, port: 47100 + randomInt(0, 900), keepAwake: false, devices: [] }
   try {
@@ -55,7 +55,7 @@ export function createRemote({ directory, tailscale = tailscaleCli(), listen, no
     writeFileSync(file + '.tmp', JSON.stringify(settings, null, 1) + '\n', { mode: 0o600 })
     renameSync(file + '.tmp', file)
   }
-  let server = null, self = null, failure = null, pairing = null, awake = null
+  let server = null, self = null, failure = null, pairing = null, awake = null, watch = null, checking = false
   const peers = new Map()
 
   // Devices that have not been used for thirty days are forgotten.
@@ -85,10 +85,35 @@ export function createRemote({ directory, tailscale = tailscaleCli(), listen, no
     if (server) { const closing = server; server = null; await new Promise(resolve => { closing.close(() => resolve()); closing.closeAllConnections?.() }) }
   }
 
+  // While phone access is on, look now and then whether it is really up: Tailscale may not have been connected
+  // when AI Room started, and its address can go away or change while the Mac sleeps. A pairing in progress is
+  // only dropped when the entry has to be opened again.
+  async function check() {
+    if (!settings.enabled || checking) return controller.status()
+    checking = true
+    try {
+      if (!server) { await start(); if (server) { keepAwake(); onChange() } return controller.status() }
+      const seen = await tailscale.self()
+      if (!seen?.online || seen.ip !== self?.ip) {
+        await stop()
+        peers.clear()
+        await start()
+        keepAwake()
+        onChange()
+      }
+      return controller.status()
+    } finally { checking = false }
+  }
+  const watching = () => {
+    if (settings.enabled && !watch && checkEveryMs > 0) { watch = setInterval(() => { check().catch(() => {}) }, checkEveryMs); watch.unref?.() }
+    if (!settings.enabled && watch) { clearInterval(watch); watch = null }
+  }
+
   const controller = {
     hosts,
+    check,
     get running() { return Boolean(server) },
-    async init() { prune(); if (settings.enabled) await start(); keepAwake() },
+    async init() { prune(); if (settings.enabled) await start(); keepAwake(); watching() },
     status() {
       prune()
       if (pairing && now() > pairing.expiresAt) pairing = null
@@ -103,6 +128,7 @@ export function createRemote({ directory, tailscale = tailscaleCli(), listen, no
       if (settings.enabled && !server) await start()
       if (!settings.enabled) { await stop(); failure = null }
       keepAwake()
+      watching()
       onChange()
       return controller.status()
     },
@@ -166,7 +192,7 @@ export function createRemote({ directory, tailscale = tailscaleCli(), listen, no
       peers.set(ip, { at: now(), who: ok })
       return ok
     },
-    async close() { await stop(); settings.enabled && keepAwake(); if (awake) { try { awake.kill('SIGTERM') } catch {} awake = null } },
+    async close() { if (watch) { clearInterval(watch); watch = null } await stop(); settings.enabled && keepAwake(); if (awake) { try { awake.kill('SIGTERM') } catch {} awake = null } },
   }
   return controller
 }

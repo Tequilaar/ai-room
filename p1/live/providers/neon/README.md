@@ -3,7 +3,7 @@
 接入在 `seat.mjs`，走官方 `~/.local/bin/agy` 的 stream-json 模式，沿用这台 Mac 上 agy 已有的 Google 登录。没有使用 ACP：ACP 有单独的登录入口，可能需要另登一次。
 
 - **启动**：`agy --input-format stream-json --output-format stream-json --model <型号> --effort <档位> --sandbox --disable-slash-commands --settings '{"useG1Credits":false|true,"permissions":{"allow":["mcp(codex-pacer_pacer_progress/report_progress)"]}}'`，接续时加 `--conversation <编号>`。agy 型号编号里带档位（如 `gemini-4-neon-high`），两者必须一致。
-- **自己的 HOME**：子进程的 `HOME` 是 `p1/live/state/seats/neon/home`，里面只把 `~/Library` 链过去（沿用 Google 登录），插件只链接 `codex-pacer`。这样全局的其他插件和 MCP 进不来，也不用改全局插件设置。这一席的对话记录因此写在 `home/.gemini/antigravity-cli/conversations/` 下。
+- **自己的 HOME**：子进程的 `HOME` 是状态文件夹里的 `seats/neon/home`（`~/Library/Application Support/AI Room/state/seats/neon/home`），里面只把 `~/Library` 链过去（沿用 Google 登录），插件只链接 `codex-pacer`。这样全局的其他插件和 MCP 进不来，也不用改全局插件设置。这一席的对话记录因此写在 `home/.gemini/antigravity-cli/conversations/` 下。
 - **额度**：发送前用 `agy -p /usage --output-format json` 和 `/credits` 读 5 小时、每周剩余量和 AI Credits（不调用模型），额度用完且不允许 credits 时不发。
 - **发送前**：agy 在读到任何消息之前回报会话编号和型号；型号与手选不一致就不发送。要接续的会话不存在时，改开新会话。
 - **工作目录**是 `p1/live/state/seats/neon/`。用假用户目录离线验证过，agy 1.5.21 不认工作区里的 `.agents/plugins.json` 排除清单，`--settings` 也没有关闭插件的项，所以改用上面的私有 HOME。唯一放行的插件调用是 Pacer 的 `report_progress`（#215 因私有 HOME 里缺这条放行规则被拦下，补上后 #221 通过），其它插件或 MCP 调用会让回复作废。

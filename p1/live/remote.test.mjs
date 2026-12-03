@@ -208,3 +208,45 @@ test('on the phone, switching rooms changes only what the phone shows', async t 
   assert.equal(set.list().current, mac)
   assert.equal((await ask('POST', { type: 'openroom', revision: state.revision, id: 'nope' })).error, '找不到这个房间，或者它还没有打开。')
 })
+
+test('phone access comes up by itself once Tailscale connects, and reopens when its address changes', async t => {
+  const directory = await temporary(t)
+  await writeFile(join(directory, 'remote.json'), JSON.stringify({ enabled: true, port: 47111, keepAwake: false, devices: [] }))
+  let online = false, ip = '127.0.0.1'
+  const tailscale = { self: async () => ({ online, ip: online ? ip : null, userId: 7, fqdn: 'mac.tail0.ts.net', short: 'mac' }), whois: async () => ({ userId: 7, node: 'v6', nodeId: 'n1' }) }
+  const opened = [], closed = []
+  let changes = 0
+  const remote = createRemote({ directory, tailscale, keepAwakeCommand: null, checkEveryMs: 0, onChange: () => { changes++ },
+    listen: async (address, port) => { opened.push(address + ':' + port); return { close: done => { closed.push(address); done() }, closeAllConnections() {} } } })
+  t.after(() => remote.close())
+  // AI Room started before Tailscale was connected: switched on, but not reachable yet.
+  await remote.init()
+  assert.deepEqual([remote.status().enabled, remote.status().running], [true, false])
+  assert.match(remote.status().error, /Tailscale 没有连上/)
+  await remote.check()
+  assert.equal(remote.status().running, false)
+  // Tailscale connects: the next look opens the entry, with nobody touching the switch.
+  online = true
+  await remote.check()
+  assert.deepEqual([remote.status().running, remote.status().error, opened, changes], [true, null, ['127.0.0.1:47111'], 1])
+  // Nothing changed: nothing is reopened, and a pairing in progress is kept.
+  const code = remote.startPairing().pairing.code
+  await remote.check()
+  assert.deepEqual([opened.length, closed.length, remote.status().pairing?.code], [1, 0, code])
+  // The address changed (after sleep, say): the entry moves to the new one.
+  ip = '127.0.0.2'
+  await remote.check()
+  assert.deepEqual([opened, closed, remote.status().address], [['127.0.0.1:47111', '127.0.0.2:47111'], ['127.0.0.1'], 'http://127.0.0.2:47111'])
+  // Tailscale goes away: the entry closes, and comes back when Tailscale does.
+  online = false
+  await remote.check()
+  assert.equal(remote.status().running, false)
+  online = true
+  await remote.check()
+  assert.equal(remote.status().running, true)
+  // Switched off, nothing is looked at any more.
+  await remote.setEnabled(false)
+  online = true
+  await remote.check()
+  assert.equal(remote.status().running, false)
+})

@@ -187,7 +187,7 @@ const routeFacts = route => {
   if (!route || typeof route !== 'object' || Array.isArray(route)) return null
   const entries = Object.entries(route).filter(([key, value]) => key.length <= 40 &&
     (value === null || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value)) || (typeof value === 'string' && value.length <= 80)))
-  return entries.length && entries.length <= 24 ? Object.fromEntries(entries) : null
+  return entries.length && entries.length <= 40 ? Object.fromEntries(entries) : null
 }
 const refsEqual = (a,b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v,i) => v === b[i])
 
@@ -615,6 +615,16 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
     fallback: false, chair: null, scene: structuredClone(defaultScene), queue: [], events: [], task: null }
   const defaultWorkspace = join(directory, 'workspace')
   const snapshots = createSnapshots(join(directory, 'snapshots.git'))
+  // Snapshots older than thirty days are forgotten when the room opens (in the background; a failure changes nothing).
+  snapshots.prune().catch(() => {})
+  // Folders already reported in this run for having files too big to snapshot, so it is said once, not every turn.
+  const toldBig = new Set()
+  // Undo and diffs need both snapshots of a turn; after thirty days they are gone.
+  const stillKept = async sets => {
+    for (const set of sets) for (const id of [set.before, set.after]) {
+      if (!(await snapshots.known(id))) throw error('这一轮的快照已经过期（快照保留 30 天），不能再对比或撤销。', 410)
+    }
+  }
   const attachments = createAttachments(directory)
   // Summaries being written now (not in the ledger until done).
   let summarizing = null
@@ -1152,7 +1162,19 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
     // A seat that may write gets a snapshot of each folder first, so this turn's changes can be seen and undone file by file.
     const writes = ['write','ask'].includes(access.level) && access.folders?.length
     const befores = []
-    if (writes) for (const folder of access.folders) { try { befores.push({ workspace: folder, before: await snapshots.take(folder, 'before ' + opId) }) } catch {} }
+    if (writes) for (const folder of access.folders) {
+      // Without a snapshot the turn still runs, but Yan is told that this turn's changes there cannot be undone.
+      try {
+        const taken = await snapshots.takeDetailed(folder, 'before ' + opId)
+        befores.push({ workspace: folder, before: taken.id })
+        if (taken.skipped && !toldBig.has(folder)) {
+          toldBig.add(folder)
+          commit({ kind:'notice', taskId:null, seat:null, opId:null, text:folder + ' 里有 ' + taken.skipped + ' 个超过 20 MB 的文件没有进快照：这些文件被改动的话看不到对比，也不能撤销。' })
+        }
+      } catch (cause) {
+        commit({ kind:'notice', taskId:null, seat:null, opId:null, text:'没能给 ' + folder + ' 做快照（' + (cause?.killed ? '超过两分钟没做完' : '读取文件夹出错') + '）：' + nameOf(seat) + ' 这一轮在这里的改动看不到对比，也不能撤销。' })
+      }
+    }
     signal.throwIfAborted()
     if (!equalChoice(selection,view.selections[seat]) || allowCredits !== (view.credits[seat] === true) || !sameAccess(access, accessFor())) {
       stop('预检期间选择或额度设置已变更，请核对后继续。'); return
@@ -1268,7 +1290,11 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       return
     }
     if (textValue(result.stopped)) {
-      fail('席位已发出消息，但回复不能采用：' + result.stopped.slice(0,200) + '。停止交接，禁止补发。'); return
+      // The checks read each client's own output; after a client update a refusal may come from a changed format.
+      const now = result.route?.clientVersion
+      const last = view.events.findLast(e => e.kind === 'receipt' && e.seat === seat && textValue(e.route?.clientVersion))?.route.clientVersion
+      const updated = textValue(now) && last && now !== last ? '（' + nameOf(seat) + ' 的官方客户端从 ' + last + ' 升级到了 ' + now.slice(0, 40) + '，这次拒收可能与升级有关。）' : ''
+      fail('席位已发出消息，但回复不能采用：' + result.stopped.slice(0,200) + '。停止交接，禁止补发。' + updated); return
     }
     const resultSelectionEvidence = sourcesOf(result.selectionEvidence)
     // A native response may omit effort. Preserve a same-process pre-send reading for that field,
@@ -2073,6 +2099,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
         const sets = fileSets(source.files).map(set => ({ ...set, changed: set.changed.filter(file => !view.reverted.includes(revertKey(source.event_id, set.workspace, file.path))) }))
           .filter(set => set.changed.length)
         if (!sets.length) throw error('这一轮改过的文件都已经单独撤销了。')
+        await stillKept(sets)
         if (!cmd.force) {
           const later = (await Promise.all(sets.map(set => snapshots.edited(set.workspace, set.after, set.changed)))).flat()
           if (later.length) throw error('这些文件在那之后又改过：' + later.slice(0, 10).join('、') + (later.length > 10 ? ' 等 ' + later.length + ' 个' : '') + '。要覆盖这些改动，请选“仍然撤销”。')
@@ -2091,6 +2118,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
         const file = set?.changed.find(item => item.path === cmd.path)
         if (!file) throw error('这一轮没有改过这个文件。',404)
         if (view.undone.includes(source.event_id) || view.reverted.includes(revertKey(source.event_id, set.workspace, file.path))) throw error('这个文件已经撤销过了。')
+        await stillKept([set])
         if (!cmd.force && (await snapshots.edited(set.workspace, set.after, [file])).length) throw error('这个文件在那之后又改过：' + file.path + '。要覆盖，请选“仍然撤销”。')
         await snapshots.restore(set.workspace, set.before, [file])
         commit({ kind:'reverted', taskId:null, seat:null, opId:null, ref:source.event_id, folder:set.workspace, path:file.path,
@@ -2397,6 +2425,11 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
   return {
     snapshot, dispatch, whenIdle,
     setTitle(name) { title = typeof name === 'string' ? name : null },
+    // A consistent copy of this room's ledger at that moment, written to a new file (see backups.mjs).
+    backupTo(file) {
+      if (closing || fault) throw error('房间已经关闭。', 503)
+      db.exec("VACUUM INTO '" + String(file).replace(/'/g, "''") + "'")
+    },
     async disconnect() { interrupt(); await whenIdle(); return snapshot() },
     async close() {
       if (closing) return
@@ -2411,6 +2444,7 @@ export async function openRoom({ directory, providers, mode = 'local', onChange,
       const source = view.events.find(e => e.event_id === ref)
       const set = fileSets(source?.files).find(item => item.workspace === folder)
       if (!set || !set.changed.some(file => file.path === path)) throw error('这一轮没有改过这个文件。', 404)
+      await stillKept([set])
       return snapshots.diff(set.workspace, set.before, set.after, path)
     },
   }

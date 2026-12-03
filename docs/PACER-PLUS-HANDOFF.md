@@ -9,7 +9,7 @@ AI Room 是本机应用（`p1/live/`，Node 24），每席直接调用官方客�
 | 席位 | 官方客户端和启动方式 | 工作目录 | 这一席的原始会话记录 |
 |---|---|---|---|
 | Claude | `~/.local/bin/claude`，`-p` + stream-json 输入输出，`--safe-mode --setting-sources '' --strict-mcp-config` | `p1/live/state/seats/claude` | `~/.claude/projects/-Users-<…>-AI-Room-p1-live-state-seats-claude/<会话 id>.jsonl` |
-| Codex | ChatGPT.app 内置的 `codex app-server`（JSON-RPC），HOME 是用户自己的 | `p1/live/state/seats/codex` | `~/.codex/sessions/<年>/<月>/<日>/rollout-…-<thread id>.jsonl` |
+| Codex | ChatGPT.app 内置的 `codex app-server`（JSON-RPC），HOME 是用户自己的 | `~/Library/Application Support/AI Room/state/seats/codex`（2026-12-03 以前是 `p1/live/state/seats/codex`） | `~/.codex/sessions/<年>/<月>/<日>/rollout-…-<thread id>.jsonl` |
 | 基米氖（反重力 Neon） | `agy` 的 stream-json 模式，**HOME 指向席位自己的私有目录**（只把 `~/Library` 链过去，只链接 `codex-pacer` 一个插件，另有 AI Room 自己的 `hooks.json`） | `p1/live/state/seats/neon` | `p1/live/state/seats/neon/home/.gemini/antigravity-cli/conversations/<对话 id>.db` |
 
 基米氖用私有 HOME，是因为 agy 1.5.21 不认工作区的插件排除清单，又不能改全局插件设置；这样其他全局插件和 MCP 进不来。
@@ -49,7 +49,7 @@ AI Room 是本机应用（`p1/live/`，Node 24），每席直接调用官方客�
  "schema": "airoom-activity/1",
  "app": "AI Room",
  "updatedAt": "2026-12-02T01:35:20.000Z",
- "stateDirectory": "/Users/<你>/Projects/AI Room/p1/live/state/",
+ "stateDirectory": "/Users/<你>/Library/Application Support/AI Room/state",
  "room": { "id": "first", "name": "测试记录" },
  "task": { "id": "task-…", "state": "running", "scope": "single", "seat": "codex" },
  "routing": null,
@@ -163,7 +163,7 @@ A. **读活动文件和 `runs.jsonl`**：按 `seats` 显示三席各自的型号
 
 B. **（不再需要）给 agy CLI 写读取器，读基米氖席的私有 HOME**（基米氖每次运行的数据已经在 `runs.jsonl` 里）：`<stateDirectory>/seats/neon/home/.gemini/antigravity-cli/`。这是新写一个读取器（见 4.1）。只读 `conversations/`，不要碰目录里的登录令牌文件，也不要往里写。活动文件里已经有基米氖每条的用量，先看够不够。
 
-C. **识别 Codex 和 Claude 的 AI Room 会话**：Codex rollout 里的工作目录是 `…/p1/live/state/seats/codex`；Claude 的项目文件夹名以 `-p1-live-state-seats-claude` 结尾。也可以用活动文件里的 `sessionId` 精确对上。
+C. **识别 Codex 和 Claude 的 AI Room 会话**：Codex rollout 里的工作目录是 `…/AI Room/state/seats/codex（以前是 …/p1/live/state/seats/codex）`；Claude 的项目文件夹名以 `-p1-live-state-seats-claude` 结尾。也可以用活动文件里的 `sessionId` 精确对上。
 
 D. **给进度上报带上来源**（需要两边都改）：Pacer 的 MCP 进程读取环境变量 `AIROOM_SEAT`、`AIROOM_ROOM`、`AIROOM_OP`。AI Room 这边 Codex 席可以用 `-c mcp_servers.pacer_progress.env.AIROOM_SEAT="codex"` 传入；基米氖席可以把私有 HOME 里的插件从链接改成带环境变量的副本。Pacer 这边先支持，AI Room 再接。
 

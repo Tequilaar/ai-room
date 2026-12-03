@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { userInfo } from 'node:os'
 import { isAbsolute, join, normalize } from 'node:path'
+import { createWatchdog, turnIdleMs, turnMaxMs } from '../watchdog.mjs'
 
 export const efforts = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max'])
 // Full model IDs only. An alias such as "sonnet" resolves to another ID and would read as a silent change.
@@ -52,13 +53,19 @@ export function toolsOf(access, pacer = null) {
   return [...(files ? toolsFor(access.level) : []), ...(files && pacer ? [pacerTool] : []), ...(access?.web === true ? webTools : [])]
 }
 export const foldersOf = access => access?.folders?.length ? access.folders : access?.workspace ? [access.workspace] : []
+// Commands run in the CLI's own sandbox, which by itself only limits writing. Reading is limited too: nothing in
+// the home folder is readable to a command except the room's folders, ~/.gitconfig (git will not start
+// without it) and the CLI's own shell snapshots (every command first runs one: aliases, functions, options).
+// The CLI's own Read, Glob and Grep are held to the folders by the permission rules.
+export const sandboxReads = (access, home = userInfo().homedir) => ({ denyRead: [home],
+  allowRead: [...foldersOf(access), join(home, '.gitconfig'), join(home, '.claude', 'shell-snapshots')] })
 export function permissionSettings(access, pacer = null) {
   const scopes = foldersOf(access).map(folder => '/' + folder.replace(/\/+$/, '') + '/**')
   const allow = [...scopes.map(scope => 'Read(' + scope + ')'), ...(access.level === 'write' ? scopes.map(scope => 'Edit(' + scope + ')') : []), ...(pacer ? [pacerTool] : []),
     ...(access.web === true ? webTools : [])]
   const commands = access.level === 'write' || access.level === 'ask'
   return JSON.stringify({ permissions: { defaultMode: access.level === 'ask' ? 'default' : 'dontAsk', allow },
-    ...(commands ? { sandbox: { enabled: true, autoAllowBashIfSandboxed: access.level === 'write', allowUnsandboxedCommands: false } } : {}),
+    ...(commands ? { sandbox: { enabled: true, autoAllowBashIfSandboxed: access.level === 'write', allowUnsandboxedCommands: false, filesystem: sandboxReads(access) } } : {}),
     ...(pacer ? { hooks: { PreToolUse: [{ matcher: pacerTool, hooks: [{ type: 'command', command: pacer.hook }] }] } } : {}) })
 }
 // True when a path given by the CLI stays inside the room's working folder.
@@ -158,6 +165,8 @@ export function createTurnReader({ sessionId, model, allowOverage = false, onTex
     if (typeof frame.session_id === 'string' && frame.session_id !== sessionId) return stop('回执属于另一个会话')
     if (frame.type === 'system' && frame.subtype === 'init') {
       route.apiKeySource = typeof frame.apiKeySource === 'string' ? frame.apiKeySource : null
+      // Which CLI version answered, so a reply refused right after an update can be told apart.
+      if (typeof frame.claude_code_version === 'string') route.clientVersion = frame.claude_code_version.slice(0, 40)
       if (frame.model !== model) return stop('发送进程启动时的型号与手选不符（' + String(frame.model) + '）')
       if (route.apiKeySource !== 'none') return stop('发送进程报告了 API key 来源，不是订阅登录')
       const offered = Array.isArray(frame.tools) ? [...frame.tools].sort().join(',') : null
@@ -386,8 +395,13 @@ export async function preflight(session, { selection, access = { level: 'text' }
   }
   if (toolsFor(access.level).includes('Bash')) {
     const box = settings?.effective?.sandbox
-    facts.sandbox = box?.enabled === true && box.allowUnsandboxedCommands === false
-    if (!facts.sandbox) return { ok: false, facts, reason: '命令沙箱没有生效，不能让 Claude 运行命令' }
+    // The sandbox must be on, with no way out, and keep the home folder unreadable except the room's folders.
+    const wanted = sandboxReads(access)
+    const reads = box?.filesystem ?? {}
+    const has = (list, items) => Array.isArray(list) && items.every(item => list.includes(item))
+    facts.sandbox = box?.enabled === true && box.allowUnsandboxedCommands === false && has(reads.denyRead, wanted.denyRead) &&
+      Array.isArray(reads.allowRead) && reads.allowRead.every(item => wanted.allowRead.includes(item))
+    if (!facts.sandbox) return { ok: false, facts, reason: '命令沙箱没有按要求生效（要开着、不能绕开、只能读房间的文件夹），不能让 Claude 运行命令' }
   }
   const usage = (await session.control({ subtype: 'get_usage' }))?.response
   const limits = usage?.rate_limits
@@ -406,14 +420,15 @@ export const mediaBlocks = media => (media ?? []).map(item => item.image
   ? { type: 'image', source: { type: 'base64', media_type: item.image.type, data: item.image.data } }
   : { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: item.pdf.data }, title: String(item.name ?? '').slice(0, 200) })
 export function sendTurn(session, { selection, sessionId, prompt, signal, allowOverage = false, onText, onProgress, onStopped, onSuggestion,
-  access = { level: 'text' }, timeoutMs = 10 * 60 * 1000, approve, onSteerReady, pacer = null, media = [], suggestWaitMs = 20000 }) {
+  access = { level: 'text' }, timeoutMs = turnIdleMs, maxMs = turnMaxMs, approve, onSteerReady, pacer = null, media = [], suggestWaitMs = 20000 }) {
   return new Promise(resolve => {
     const files = access.level !== 'text' && access.workspace
     const ring = files && pacer
     const tools = toolsOf(access, ring)
     const reader = createTurnReader({ sessionId, model: selection.model, allowOverage, onText, onProgress, tools, servers: ring ? ['pacer'] : [], web: access.web === true })
-    let settled = false, ended = null, steering = null, timer
-    const arm = () => { clearTimeout(timer); timer = setTimeout(() => { ended = '等待回复超时，远端结果未知'; done() }, timeoutMs) }
+    let settled = false, ended = null, steering = null
+    // Given up after timeoutMs without a single frame from the CLI, or after maxMs in all (see watchdog.mjs).
+    const dog = createWatchdog({ idleMs: timeoutMs, maxMs, expire: reason => { ended = reason; done() } })
     // Permission prompts: outside the folder, or for a seat that may not ask, the answer is no.
     // Otherwise Yan decides; waiting on Yan does not count against the reply timeout.
     session.onRequest = async request => {
@@ -427,10 +442,10 @@ export function sendTurn(session, { selection, sessionId, prompt, signal, allowO
         reader.note('自动拒绝：' + summary)
         return { behavior: 'deny', message: outside ? '只能在房间的工作文件夹里操作。' : '这一席没有这项权限。' }
       }
-      clearTimeout(timer)
+      dog.pause()
       let allowed = false
       try { allowed = await approve({ tool: request.tool_name, kind: request.tool_name === 'Bash' ? 'command' : 'edit', summary }) === true } catch { allowed = false }
-      if (!settled) arm()
+      if (!settled) dog.start()
       reader.note((allowed ? '已允许：' : '已拒绝：') + summary)
       return allowed ? { behavior: 'allow', updatedInput: request.input }
         : { behavior: 'deny', message: 'Yan 拒绝了这一步。请换个做法，或说明为什么需要它。' }
@@ -446,7 +461,7 @@ export function sendTurn(session, { selection, sessionId, prompt, signal, allowO
     const done = () => {
       if (settled) return
       settled = true
-      clearTimeout(timer)
+      dog.stop()
       signal?.removeEventListener('abort', cancel)
       unlisten()
       session.close()
@@ -458,7 +473,7 @@ export function sendTurn(session, { selection, sessionId, prompt, signal, allowO
     // CLI sends its prediction of Yan's next message as a separate frame after the turn.
     const answerThenWait = () => {
       settled = true
-      clearTimeout(timer)
+      dog.stop()
       signal?.removeEventListener('abort', cancel)
       unlisten()
       session.onRequest = null
@@ -479,7 +494,7 @@ export function sendTurn(session, { selection, sessionId, prompt, signal, allowO
       if (settled) return
       ended = '本机已取消，远端结果未知'
       settled = true
-      clearTimeout(timer)
+      dog.stop()
       signal?.removeEventListener('abort', cancel)
       let confirmed = false
       const watch = session.listen(frame => { if (frame.type === 'result') confirmed = true })
@@ -492,9 +507,10 @@ export function sendTurn(session, { selection, sessionId, prompt, signal, allowO
       const outcome = reader.finish()
       resolve({ ok: false, reason: ended, route: outcome.route, activity: outcome.activity })
     }
-    arm()
+    dog.start()
     const unlisten = session.listen(frame => {
       if (frame.type === 'transport/closed') return done()
+      dog.touch()
       if (steering && frame.type === 'result') {
         const text = steering
         steering = null

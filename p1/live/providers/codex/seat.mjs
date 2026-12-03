@@ -7,13 +7,15 @@ import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { access, mkdir } from 'node:fs/promises'
 import { userInfo } from 'node:os'
-import { closeSync, openSync, readFileSync, readSync } from 'node:fs'
+import { closeSync, existsSync, openSync, readFileSync, readSync } from 'node:fs'
 import { isAbsolute, join, normalize } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { compose } from '../prompt.mjs'
+import { seatDirectory as seatFolderOf } from '../../paths.mjs'
+import { createWatchdog, turnIdleMs, turnMaxMs } from '../watchdog.mjs'
 
 export const defaultBinary = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'
-const seatDirectory = fileURLToPath(new URL('../../state/seats/codex/', import.meta.url))
+// The seat's own folder, beside the room ledgers (see paths.mjs).
+const seatDirectory = seatFolderOf('codex')
 // Every thread of this seat starts in one fixed folder outside any repository, so the Codex app lists them
 // together under one project ("AI Room 席位") instead of mixing them with your own work. The room's working
 // folder is added as the writable root; the fixed folder itself stays empty.
@@ -45,8 +47,24 @@ export function configuredMcpServers(file = join(userInfo().homedir, '.codex', '
 // Desktop memory: with the seat's switch on, Codex's memories feature is left on so a thread uses the memory
 // summary Yan's Codex desktop app already made (~/.codex/memories), and making new memories is switched off
 // for this process, so it starts no memory jobs (those are model calls of their own). Off, the feature is off.
-export const argumentsFor = (level = 'text', servers = configuredMcpServers(), web = false, memory = false) => Object.freeze([
-  '-c', 'forced_login_method="chatgpt"', '-c', 'model_provider="openai"', '-c', 'notify=[]',
+// What commands may read and write, when the seat works with files. Codex's plain sandboxes only limit writing:
+// a "read-only" command could still read any file of Yan's. So the seat runs under a permission profile of its
+// own, defined on the command line: the system's own files (":minimal"), the temporary folder, Homebrew and
+// /usr/local (where the usual tools are), Yan's ~/.gitconfig (git will not start without it), and the room's
+// folders, read only or writable by the seat's level. Everything else in the home folder is unreadable.
+export const seatProfile = 'airoom'
+export function profileEntries(level, folders = [], home = userInfo().homedir, exists = existsSync) {
+  const mode = level === 'read' ? 'read' : 'write'
+  return { ':minimal': 'read', ':tmpdir': 'write',
+    ...Object.fromEntries(['/opt/homebrew', '/usr/local', join(home, '.gitconfig')].filter(path => exists(path)).map(path => [path, 'read'])),
+    ...Object.fromEntries(folders.map(folder => [folder, mode])) }
+}
+const tomlString = value => '"' + String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\x00-\x1f\x7f]/g, ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0')) + '"'
+const profileArguments = (level, folders) => level === 'text' || !folders.length ? []
+  : ['-c', 'default_permissions=' + tomlString(seatProfile), '-c', 'permissions.' + seatProfile + '.filesystem={' +
+    Object.entries(profileEntries(level, folders)).map(([path, mode]) => tomlString(path) + '=' + tomlString(mode)).join(',') + '}']
+export const argumentsFor = (level = 'text', servers = configuredMcpServers(), web = false, memory = false, folders = []) => Object.freeze([
+  '-c', 'forced_login_method="chatgpt"', '-c', 'model_provider="openai"', '-c', 'notify=[]', ...profileArguments(level, folders),
   '-c', 'check_for_update_on_startup=false', '-c', 'web_search="' + (web ? 'live' : 'disabled') + '"',
   ...(memory ? ['-c', 'memories.generate_memories=false', '-c', 'memories.use_memories=true'] : []),
   ...servers.filter(name => !allowedMcp.includes(name)).flatMap(name => ['-c', 'mcp_servers.' + name + '.enabled=false']),
@@ -84,11 +102,12 @@ const memoryNote = '这一席带着 Yan 在 Codex 桌面端的记忆，用得上
 // A text-only seat also runs with "untrusted", so any command or file change must be asked for first; the
 // seat declines every such request itself, nothing runs, and Codex goes on answering in text.
 const policyFor = level => level === 'ask' || level === 'text' ? 'untrusted' : 'never'
-const writable = level => level === 'write' || level === 'ask'
 // The one MCP call let through: the user's own Pacer progress report (a percentage shown in the Pacer app).
 const pacerReport = item => item?.type === 'mcpToolCall' && /pacer/i.test(String(item.server)) && item.tool === 'report_progress'
 const changeVerb = kind => ({ add: '新建', delete: '删除', update: '修改' })[kind?.type] ?? '改动'
 const blocked = (code, reason, facts = {}) => ({ provider: 'codex', state: 'blocked', code, reason, facts })
+// The CLI's own version out of its user agent ("…/0.98.0 (…)"); null when it has none.
+export const versionIn = agent => /\/(\d+\.\d+[\w.+-]*)/.exec(String(agent ?? ''))?.[1]?.slice(0, 40) ?? null
 
 // The folder a thread was created in, from the first line (session metadata) of its own record file. On resume
 // Codex reports the folder it is given now, not that one. Only the first 256 KB are read; null when unknown.
@@ -208,7 +227,7 @@ const routeOf = (plan, before, after, extra = {}) => ({
 })
 
 export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd = seatDirectory, project = codexProject, rpcTimeoutMs = 20000,
-  turnTimeoutMs = 10 * 60 * 1000, offline = () => process.env.AIROOM_OFFLINE === '1', predictTimeoutMs = 30000 } = {}) {
+  turnTimeoutMs = turnIdleMs, turnMaxMs: turnLimitMs = turnMaxMs, offline = () => process.env.AIROOM_OFFLINE === '1', predictTimeoutMs = 30000 } = {}) {
 
   // The project the seat's threads are put in (see codexProjectName). Looked up once per run of AI Room; a failure
   // only means the thread is not filed under the project, never that the turn stops.
@@ -256,12 +275,14 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
     try {
       await mkdir(cwd, { recursive: true, mode: 0o700 })
       if (signal?.aborted) return blocked('probe_cancelled', '已中止本机 Codex 检查。')
-      const child = spawnFn(binary, argumentsFor(files.level, configuredMcpServers(), files.web === true, files.desktopMemory === true), { cwd, shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnvironment() })
+      const child = spawnFn(binary, argumentsFor(files.level, configuredMcpServers(), files.web === true, files.desktopMemory === true, files.folders ?? []), { cwd, shell: false, stdio: ['pipe', 'pipe', 'ignore'], env: cleanEnvironment() })
       link = connect(child, rpcTimeoutMs)
       signal?.addEventListener('abort', () => link.close(), { once: true })
       // Projects, prediction mode and reading a thread's memory are part of the app-server's experimental interface.
-      await link.call('initialize', { clientInfo: { name: 'ai_room', title: 'AI Room', version: '1' }, capabilities: { experimentalApi: true } })
+      const hello = await link.call('initialize', { clientInfo: { name: 'ai_room', title: 'AI Room', version: '1' }, capabilities: { experimentalApi: true } })
       link.notify('initialized')
+      // Which Codex answered (from its user agent), so a reply refused right after an update can be told apart.
+      const clientVersion = versionIn(hello?.userAgent)
       const { account } = await link.call('account/read', { refreshToken: false })
       if (account?.type !== 'chatgpt') return stop('codex_not_chatgpt_login', '官方 CLI 当前不是 ChatGPT 登录，未发送。', { accountKind: typeof account?.type === 'string' ? account.type : null })
       const plan = typeof account.planType === 'string' ? account.planType : null
@@ -284,9 +305,17 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
         ? config.features?.memories === true && config.memories?.use_memories === true && config.memories?.generate_memories === false
         : config.features?.memories !== true
       if (!memorySet) return stop('codex_memory_not_set', memoryOn ? 'Codex 的记忆设置不是“只读、不生成”，未发送。' : 'Codex 的记忆功能没有关掉，未发送。')
+      // With file access, the permission profile must read back exactly as asked: these paths, these modes, nothing more.
+      if (files.level !== 'text') {
+        const { glob_scan_max_depth: _, ...seen } = config.permissions?.[seatProfile]?.filesystem ?? {}
+        const wanted = profileEntries(files.level, files.folders ?? [])
+        const same = config.default_permissions === seatProfile && Object.keys(seen).length === Object.keys(wanted).length &&
+          Object.entries(wanted).every(([path, mode]) => seen[path] === mode)
+        if (!same) return stop('codex_permissions_not_set', 'Codex 命令能读写的范围没有按房间的文件夹设好，未发送。')
+      }
       const before = limitsOf(await link.call('account/rateLimits/read', {}))
       const { creditsBalance, ...readings } = before
-      const facts = { loginChecked: true, login: 'chatgpt', plan, ...readings, useCredits: credits, quota: quotaOf(before), mcp: live, webSearch }
+      const facts = { loginChecked: true, login: 'chatgpt', plan, ...readings, useCredits: credits, quota: quotaOf(before), mcp: live, webSearch, ...(clientVersion ? { clientVersion } : {}) }
       if (before.limitReached !== false && !credits) {
         return stop('codex_limit_reached', '订阅额度窗口已接近用尽或无法读取，继续发送可能动用 credits，未发送。', facts)
       }
@@ -304,7 +333,7 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
       }
       // A cancelled turn may still be waiting for Codex to confirm the stop; the connection closes after that.
       const stopping = { done: null, predicting: null }
-      return { ...report, facts, authorize: input => authorize(link, plan, before, credits, files, input, stopping),
+      return { ...report, facts, authorize: input => authorize(link, plan, before, credits, { ...files, ...(clientVersion ? { clientVersion } : {}) }, input, stopping),
         // A prediction still being made keeps the connection; the room does not wait for it.
         dispose: async () => { await stopping.done; if (stopping.predicting) stopping.predicting.finally(() => link.close()); else link.close() } }
     } catch {
@@ -316,13 +345,13 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
   // Creates the native thread (still no model request). The CLI must echo the model and effort.
   async function authorize(link, plan, before, credits, files, { taskId, opId, selection, scope, resumeSessionId } = {}, stopping = {}) {
     if (offline() || !validSelection(selection) || link.closed) return null
-    // The sandbox is Codex's own: read-only, or writable only inside the room's working folder.
+    // Commands run in Codex's own sandbox under the seat's permission profile (see profileEntries).
     await mkdir(project, { recursive: true, mode: 0o700 })
     const where = !files.workspace ? '' : files.folders.length > 1
       ? '房间的工作文件夹是 ' + files.folders.join('、') + '（第一个是主文件夹，都不是当前目录）：读写文件和运行命令都用这些绝对路径，不要在当前目录里建文件。'
       : '房间的工作文件夹是 ' + files.workspace + '（不是当前目录）：读写文件和运行命令都用这个绝对路径，不要在当前目录里建文件。'
     const session = { model: selection.model, cwd: project, approvalPolicy: policyFor(files.level),
-      sandbox: writable(files.level) ? 'workspace-write' : 'read-only',
+      ...(files.level === 'text' ? { sandbox: 'read-only' } : { permissions: seatProfile }),
       developerInstructions: seatNotes[files.level] + where + (files.web ? webNote : '') + (files.desktopMemory ? memoryNote : ''),
       config: { model_reasoning_effort: selection.effort, web_search: files.web ? 'live' : 'disabled' } }
     let start = null, resumed = false
@@ -353,6 +382,9 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
     if (start.model !== selection.model || start.reasoningEffort !== selection.effort) {
       return blocked('codex_selection_mismatch', '官方 CLI 建立的会话是 ' + String(start.model) + ' / ' + String(start.reasoningEffort) + '，与手选不符，未发送。')
     }
+    if (files.level !== 'text' && start.activePermissionProfile?.id !== seatProfile) {
+      return blocked('codex_permissions_not_set', '官方 CLI 建立的会话没有用这一席的读写范围，未发送。')
+    }
     // What memory this thread will use, as Codex reports it (no model request; experimental, so only answered when
     // the connection asked for that). On, it must be readable. Off, the feature itself was checked off above, and
     // a summary that is readable anyway stops the seat.
@@ -361,7 +393,8 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
       if (files.desktopMemory) return blocked('codex_memory_unreadable', '没有从官方 Codex CLI 读到这次会话用的记忆，未发送。')
     }
     if (!files.desktopMemory && summary !== null) return blocked('codex_memory_not_set', '这一席没开桌面端记忆，但 Codex 会话里有记忆，未发送。')
-    const memoryRoute = files.desktopMemory ? { desktopMemory: true, memoryChars: typeof summary === 'string' ? summary.length : 0 } : {}
+    const memoryRoute = { ...(files.desktopMemory ? { desktopMemory: true, memoryChars: typeof summary === 'string' ? summary.length : 0 } : {}),
+      ...(files.clientVersion ? { clientVersion: files.clientVersion } : {}) }
     let used = false
     return {
       provider: 'codex', taskId, opId, model: selection.model, effort: selection.effort, nativeSessionId: threadId,
@@ -425,18 +458,19 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
     // What this turn's model calls used, added up from Codex's report after each call (cached input is counted apart).
     const spent = { calls: 0, input: 0, cached: 0, output: 0, reasoning: 0 }
     return new Promise(resolve => {
-      let turnId = null, answer = null, settled = false, liveItem = null, liveText = '', timer
+      let turnId = null, answer = null, settled = false, liveItem = null, liveText = ''
       const activity = []
       const pending = new Map()
-      const arm = () => { clearTimeout(timer); timer = setTimeout(() => finish('等待回复超时，远端结果未知'), turnTimeoutMs) }
+      // Given up after turnTimeoutMs without anything from Codex about this thread, or after turnLimitMs in all.
+      const dog = createWatchdog({ idleMs: turnTimeoutMs, maxMs: turnLimitMs, expire: reason => finish(reason) })
       // Approval requests: Yan decides at the ask level; anything outside the folder, any network request,
       // and every request at the other levels is declined here. Waiting on Yan does not count against the timeout.
       const decide = async (summary, kind) => {
         if (typeof approve !== 'function') { activity.push('自动拒绝：' + summary); return 'decline' }
-        clearTimeout(timer)
+        dog.pause()
         let ok = false
         try { ok = await approve({ kind, summary }) === true } catch { ok = false }
-        if (!settled) arm()
+        if (!settled) dog.start()
         activity.push((ok ? '已允许：' : '已拒绝：') + summary)
         return ok ? 'accept' : 'decline'
       }
@@ -473,7 +507,7 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
       const finish = async reason => {
         if (settled) return
         settled = true
-        clearTimeout(timer)
+        dog.stop()
         unlisten()
         link.onRequest = null
         signal?.removeEventListener('abort', cancel)
@@ -498,11 +532,12 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
           .then(() => new Promise(resolve => setTimeout(resolve, 1500)))
           .then(() => { watch(); onStopped?.(confirmed) })
       }
-      arm()
+      dog.start()
       const handle = (method, params) => {
         if (method === 'transport/closed') return finish('与官方 Codex CLI 的连接中断，远端结果未知')
         if (method === 'server/request') return finish('官方 CLI 请求审批或工具调用（' + params.method + '），已拒绝')
         if (params.threadId !== threadId) return
+        dog.touch()
         // How full the thread's context is, as Codex reports it after each model call.
         if (method === 'thread/tokenUsage/updated') {
           // One that arrives before the turn's id is known is looked at again once it is.
@@ -580,9 +615,7 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
       if (signal?.aborted) return cancel()
       signal?.addEventListener('abort', cancel, { once: true })
       link.call('turn/start', { threadId, model: selection.model, effort: selection.effort, approvalPolicy: policyFor(files.level),
-        sandboxPolicy: writable(files.level)
-          ? { type: 'workspaceWrite', writableRoots: folders, networkAccess: false, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
-          : { type: 'readOnly', networkAccess: false },
+        ...(files.level === 'text' ? { sandboxPolicy: { type: 'readOnly', networkAccess: false } } : { permissions: seatProfile }),
         input: [{ type: 'text', text: prompt, text_elements: [] }, ...images.map(path => ({ type: 'localImage', path }))] })
         .then(reply => {
           if (typeof reply?.turn?.id !== 'string') return finish('官方 CLI 没有返回轮次编号，远端结果未知')

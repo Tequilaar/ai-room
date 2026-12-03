@@ -19,6 +19,9 @@ import { validAttachment, uploadLimit } from './attachments.mjs'
 import { createShell, screenshot } from './shell.mjs'
 import { createPullRequest, pullRequest, repoInfo } from './git.mjs'
 import { extname } from 'node:path'
+import { logFile, moveLegacyState, stateDirectory, supportDirectory } from './paths.mjs'
+import { createBackups } from './backups.mjs'
+import { createServiceLog } from './log.mjs'
 
 const assets = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
@@ -35,7 +38,8 @@ const headers = {
   'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; frame-src http://localhost:* http://127.0.0.1:*; form-action 'none'; base-uri 'none'; frame-ancestors 'none'",
 }
 const limit = 64 * 1024
-export const stateDirectory = fileURLToPath(new URL('./state/',import.meta.url))
+// Where the rooms are kept: ~/Library/Application Support/AI Room/state (see paths.mjs).
+export { stateDirectory }
 const codex = createCodexSeat()
 const neon = createNeonSeat()
 export function openLocalRoom(directory = stateDirectory, onChange, profile, onRun) {
@@ -45,6 +49,11 @@ export function openLocalRoom(directory = stateDirectory, onChange, profile, onR
 // What each seat is doing is mirrored to an activity file other local apps can read (see activity.mjs):
 // for the real state folder in ~/Library/Application Support/AI Room/, otherwise beside the rooms.
 export async function openLocalRooms(directory = stateDirectory) {
+  // The real state folder used to sit beside the code; it moves once, by renaming, before anything is opened.
+  if (directory === stateDirectory) {
+    const moved = moveLegacyState()
+    if (moved.failed) throw Object.assign(new Error('没能把房间记录从 ' + moved.failed + ' 搬到 ' + stateDirectory + '（' + moved.reason + '）。房间没有打开，旧位置里的东西都还在。'), { code: 'STATE_MOVE' })
+  }
   const file = process.env.AIROOM_ACTIVITY_FILE || (directory === stateDirectory ? defaultActivityFile : join(directory, 'activity.json'))
   const writer = file === 'off' ? null : createActivityWriter(file, { stateDirectory: directory, process: { pid: process.pid, startedAt: new Date().toISOString() } })
   // Finished runs go to runs.jsonl beside the activity file, one line each (see runs.mjs).
@@ -55,12 +64,19 @@ export async function openLocalRooms(directory = stateDirectory) {
   const profile = openProfile(directory, rolePresets)
   set = await openRoomSet({ directory, open: (dir, entry) => openLocalRoom(dir, changed, profile, run => runs?.append(run, { room: entry })) })
   changed()
+  // A copy of every room's ledger once a day (see backups.mjs), for the real rooms only.
+  const log = createServiceLog(logFile)
+  const backups = directory === stateDirectory ? createBackups({ stateDirectory: directory, target: join(supportDirectory, 'backups'),
+    rooms: () => (set.list()?.list ?? []).map(entry => ({ id: entry.id, room: set.roomOf(entry.id) })).filter(item => item.room),
+    log: (kind, detail) => log.write(kind, detail) }) : null
+  const stopBackups = backups?.start()
   // Opening or creating a room changes what the file should show even before anything is recorded there.
   const { create, switchTo, close } = set
   const { snapshot } = set
   // A room in the background changes the file too; and the file says so when AI Room closes.
   return Object.assign(set, {
-    close: async () => { try { await close() } finally { writer?.close() } },
+    close: async () => { stopBackups?.(); try { await close() } finally { writer?.close() } },
+    backups,
     profile, shell: createShell(),
     snapshot: async () => ({ ...(await snapshot()), profile: profile.view() }),
     create: async name => { const result = await create(name); changed(); return result },

@@ -8,12 +8,12 @@
 // The secret is the one the room shows for the trigger. AI Room has to be running: the address of the running
 // room is looked up in its state folder (the port changes with every start). Exit code 0: fired; 1: AI Room
 // is not running; 2: the room refused (unknown or disabled trigger, or fired again within 5 seconds).
-import { fileURLToPath } from 'node:url'
+import { stateDirectory } from './paths.mjs'
 import { runningRoom } from './running.mjs'
 
 const [secret, given] = process.argv.slice(2)
 if (!secret || !/^[A-Za-z0-9_-]{24,64}$/.test(secret)) { console.error('用法：node trigger.mjs <触发的密钥> [文字 | -]'); process.exit(2) }
-const directory = process.env.AIROOM_STATE || fileURLToPath(new URL('./state/', import.meta.url))
+const directory = stateDirectory
 const running = runningRoom(directory)
 if (!running) { console.error('AI Room 没有在运行。'); process.exit(1) }
 let text = given ?? ''

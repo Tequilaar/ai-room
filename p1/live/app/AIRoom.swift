@@ -85,9 +85,12 @@ final class RoomApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
       FileManager.default.fileExists(atPath: url.appendingPathComponent("room.mjs").path)
   }
 
-  // The folder holding start.mjs: from the environment, a folder picked earlier, or the one recorded at build time.
-  // If none is there any more (the project moved), ask once and remember the answer.
+  // The folder holding start.mjs: from the environment (for trying out code in the project), otherwise the copy
+  // inside this app (made by build.sh), and only for an older build without one, a folder picked earlier or the
+  // project recorded at build time. If none is there any more (the project moved), ask once and remember it.
   private func projectFolder() -> URL? {
+    if let own = Bundle.main.resourceURL?.appendingPathComponent("live"), isRoomFolder(own),
+       ProcessInfo.processInfo.environment["AIROOM_LIVE_FOLDER"] == nil { return own }
     let configured = Bundle.main.object(forInfoDictionaryKey: "AIRoomLiveFolder") as? String
     let remembered = UserDefaults.standard.string(forKey: "AIRoomLiveFolder")
     let candidates = [ProcessInfo.processInfo.environment["AIROOM_LIVE_FOLDER"], remembered, configured].compactMap { $0 }

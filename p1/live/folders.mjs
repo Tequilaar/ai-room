@@ -12,6 +12,9 @@ export const folderLimit = 8
 const skipped = new Set(['.git', 'node_modules', '.DS_Store', '.next', '.nuxt', 'dist', 'build', 'target', '.venv', 'venv', '__pycache__', '.cache', '.turbo', 'DerivedData', 'Pods'])
 export const imageTypes = Object.freeze({ '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' })
 export const previewLimit = 1024 * 1024
+// Folders directly in the home folder that may never be a room's folder (see checkFolder).
+export const privateFolders = Object.freeze(['.ssh', '.gnupg', '.aws', '.azure', '.config', '.docker', '.kube', '.password-store', '.local',
+  '.codex', '.claude', '.gemini', '.agents', '.cursor', '.vscode', '.npm', '.Trash'])
 
 // A folder Yan names: inside the home folder, not the home folder itself and not ~/Library.
 export function checkFolder(path) {
@@ -23,6 +26,10 @@ export function checkFolder(path) {
   if (!real.startsWith(home + sep) || real.startsWith(join(home, 'Library') + sep) || real === join(home, 'Library')) {
     throw error('工作文件夹必须在你的用户目录里（不能是用户目录本身或“资源库”）：' + real)
   }
+  // These hold sign-ins, keys and the official clients' own records; a seat with file access must never be
+  // pointed at them, nor at anything inside them.
+  const top = real.slice(home.length + 1).split(sep)[0]
+  if (privateFolders.includes(top)) throw error('这个文件夹存放登录信息、密钥或各家客户端自己的记录，不能附给房间：' + join(home, top))
   return real
 }
 
