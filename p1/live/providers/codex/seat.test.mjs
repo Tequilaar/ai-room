@@ -564,35 +564,37 @@ test('desktop memory that is not set the way the switch says stops the seat befo
   assert.equal(older.result.text, '收到')
 })
 
-test('the seat files its threads under a project of their own: found by its folder, made once, kept on resume', async t => {
-  const server = fakeServer()
-  const seat = await seatWith(t, server)
+test('the seat never makes a project: without one for its folder threads start unfiled, and a project added later is used from the next thread on', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'airoom-codex-seat-'))
+  t.after(() => rm(cwd, { force: true, recursive: true }))
+  const project = join(cwd, 'AI Room 席位')
+  const projects = [{ id: 'proj-other', name: '别的', roots: [{ path: '/tmp/elsewhere' }] }]
+  const server = fakeServer({ projects })
+  const seat = createCodexSeat({ binary: process.execPath, spawnFn: server.spawnFn, cwd, project, rpcTimeoutMs: 500, offline: () => false })
   const first = await seat.probe({ selection })
   const permit = await first.authorize({ taskId: 'T', opId: 'T/codex', selection })
-  assert.equal(server.log.projectCreate.name, 'AI Room 席位')
-  assert.equal(server.log.projectCreate.roots.length, 1)
-  assert.match(server.log.projectCreate.roots[0].path, /AI Room 席位$/)
-  assert.equal(server.log.threadStart.projectId, 'proj-new')
+  assert.equal(server.log.projectCreate, undefined)
+  assert.equal(server.log.threadStart.projectId, undefined)
   assert.equal(server.log.metadata, undefined)
-  await permit.execute({ text: '测试', handoffs: [] })
+  assert.equal((await permit.execute({ text: '测试', handoffs: [] })).text, '收到')
   await first.dispose()
-  // Looked up once per run: the next turn uses the same project without asking again.
+  // Yan adds the folder as a project in the desktop app (an older copy with the same folder may still be there:
+  // the newest is the one used). Found once, it is kept for the rest of the run.
+  projects.push({ id: 'proj-old', name: 'AI Room 席位', roots: [{ path: project }], createdAt: 100 }, { id: 'proj-desktop', name: '席位', roots: [{ path: project }], createdAt: 200 })
   const second = await seat.probe({ selection })
   await second.authorize({ taskId: 'T2', opId: 'T2/codex', selection })
-  assert.equal(server.log.projectLists, 1)
-  assert.equal(server.log.threadStart.projectId, 'proj-new')
+  assert.equal(server.log.threadStart.projectId, 'proj-desktop')
   await second.dispose()
+  const lists = server.log.projectLists
+  const third = await seat.probe({ selection })
+  await third.authorize({ taskId: 'T3', opId: 'T3/codex', selection })
+  assert.equal(server.log.projectLists, lists)
+  assert.equal(server.log.threadStart.projectId, 'proj-desktop')
+  assert.equal(server.log.projectCreate, undefined)
+  await third.dispose()
 })
 
-test('an existing project with the seat folder is used; a resumed thread outside it is moved in; a missing project never stops the turn', async t => {
-  const found = fakeServer({ projects: [{ id: 'proj-other', name: '别的', roots: [{ path: '/tmp/elsewhere' }] }] })
-  const seat = await seatWith(t, found)
-  const report = await seat.probe({ selection })
-  await report.authorize({ taskId: 'T', opId: 'T/codex', selection })
-  assert.equal(found.log.projectCreate.name, 'AI Room 席位')
-  await report.dispose()
-
-  const server = fakeServer()
+test('a project for the seat folder is used; a resumed thread outside it is moved in; a missing project never stops the turn', async t => {
   const cwd = await mkdtemp(join(tmpdir(), 'airoom-codex-seat-'))
   t.after(() => rm(cwd, { force: true, recursive: true }))
   const project = join(cwd, 'AI Room 席位')
@@ -626,9 +628,21 @@ test('the Codex version comes from the handshake and rides along in the facts an
 })
 
 test('a one-off ask runs in a thread Codex never saves, and is not filed under the project', async t => {
-  const once = await turn(t, {}, undefined, { level: 'text', oneOff: true })
+  const cwd = await mkdtemp(join(tmpdir(), 'airoom-codex-seat-'))
+  t.after(() => rm(cwd, { force: true, recursive: true }))
+  const project = join(cwd, 'AI Room 席位')
+  const ask = async access => {
+    const server = fakeServer({ projects: [{ id: 'proj-seats', name: 'AI Room 席位', roots: [{ path: project }] }] })
+    const seat = createCodexSeat({ binary: process.execPath, spawnFn: server.spawnFn, cwd, project, rpcTimeoutMs: 500, offline: () => false })
+    const report = await seat.probe({ selection, access })
+    const permit = await report.authorize({ taskId: 'T', opId: 'T/codex', selection })
+    const result = await permit.execute({ text: '测试', handoffs: [] })
+    await report.dispose()
+    return { server, result }
+  }
+  const once = await ask({ level: 'text', oneOff: true })
   assert.equal(once.result.text, '收到')
   assert.deepEqual([once.server.log.threadStart.ephemeral, once.server.log.threadStart.projectId, once.server.log.metadata], [true, undefined, undefined])
-  const usual = await turn(t, {})
-  assert.deepEqual([usual.server.log.threadStart.ephemeral, usual.server.log.threadStart.projectId], [false, 'proj-new'])
+  const usual = await ask({ level: 'text' })
+  assert.deepEqual([usual.server.log.threadStart.ephemeral, usual.server.log.threadStart.projectId], [false, 'proj-seats'])
 })

@@ -3,7 +3,6 @@
 // sandbox, no plugins, apps, MCP servers or shell tool. Model and effort are stated when the thread
 // is created and must be echoed back by the CLI before any message is sent.
 import { spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { access, mkdir } from 'node:fs/promises'
 import { userInfo } from 'node:os'
@@ -16,13 +15,14 @@ import { createWatchdog, turnIdleMs, turnMaxMs } from '../watchdog.mjs'
 export const defaultBinary = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'
 // The seat's own folder, beside the room ledgers (see paths.mjs).
 const seatDirectory = seatFolderOf('codex')
-// Every thread of this seat starts in one fixed folder outside any repository, so the Codex app lists them
-// together under one project ("AI Room 席位") instead of mixing them with your own work. The room's working
-// folder is added as the writable root; the fixed folder itself stays empty.
+// Every thread of this seat starts in one fixed folder outside any repository, so they can be listed together
+// instead of mixed with your own work. The room's working folder is added as the writable root; the fixed folder
+// itself stays empty.
 export const codexProject = join(userInfo().homedir, 'Library', 'Application Support', 'AI Room', 'AI Room 席位')
-// The Codex app (inside ChatGPT) groups threads by the project they are assigned to, not by their folder, so the
-// seat's threads also go into a project of their own with that folder as its root: found by the folder, or made
-// once under this name. Yan may rename it; it is still found by its folder.
+// The ChatGPT desktop app only lists threads under projects it made itself (its own project list, matched to the
+// thread's folder); a project made by another program through the app-server is invisible there. So the seat
+// never makes one. Yan adds this folder once as a project in the desktop app (any name; this one is suggested),
+// and from then on the seat also files each new thread under that project, found by its folder.
 export const codexProjectName = 'AI Room 席位'
 const seatNotes = {
   text: '你在 AI Room 群聊里担任 Codex 席位。只用文字回复，不要运行命令、读写文件或调用任何工具。',
@@ -229,23 +229,26 @@ const routeOf = (plan, before, after, extra = {}) => ({
 export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd = seatDirectory, project = codexProject, rpcTimeoutMs = 20000,
   turnTimeoutMs = turnIdleMs, turnMaxMs: turnLimitMs = turnMaxMs, offline = () => process.env.AIROOM_OFFLINE === '1', predictTimeoutMs = 30000 } = {}) {
 
-  // The project the seat's threads are put in (see codexProjectName). Looked up once per run of AI Room; a failure
-  // only means the thread is not filed under the project, never that the turn stops.
+  // The project Yan made for the seat's folder in the desktop app (see codexProjectName), when there is one. Once
+  // found it is kept for this run of AI Room; until then each new thread looks again, so a project added while
+  // AI Room is open is used from the next thread on. Nothing is ever created here, and a failure only means the
+  // thread is not filed under the project, never that the turn stops.
   let projectId = null, lookingUp = null
-  async function findOrMakeProject(link) {
-    let cursor
+  async function findProject(link) {
+    let cursor, newest = null
     for (let page = 0; page < 20; page++) {
       const list = await link.call('project/list', { limit: 100, ...(cursor ? { cursor } : {}) })
-      const hit = (Array.isArray(list?.data) ? list.data : []).find(item => (item?.roots ?? []).some(root => typeof root?.path === 'string' && normalize(root.path) === normalize(project)))
-      if (hit?.id) return hit.id
+      for (const item of Array.isArray(list?.data) ? list.data : []) {
+        const ours = typeof item?.id === 'string' && (item.roots ?? []).some(root => typeof root?.path === 'string' && normalize(root.path) === normalize(project))
+        if (ours && (!newest || (Number(item.createdAt) || 0) > (Number(newest.createdAt) || 0))) newest = item
+      }
       cursor = list?.nextCursor
       if (typeof cursor !== 'string' || !cursor) break
     }
-    const made = await link.call('project/create', { idempotencyKey: 'ai-room-seats-' + randomUUID(), name: codexProjectName, roots: [{ path: project }] })
-    return typeof made?.project?.id === 'string' ? made.project.id : null
+    return newest?.id ?? null
   }
   const seatProject = link => projectId ? Promise.resolve(projectId)
-    : (lookingUp ??= findOrMakeProject(link).then(id => (projectId = id), () => null).finally(() => { lookingUp = null }))
+    : (lookingUp ??= findProject(link).then(id => (projectId = id), () => null).finally(() => { lookingUp = null }))
   // Files a thread under the project when it is not there yet (a thread from before, or one started without it).
   async function fileUnderProject(link, thread, id) {
     if (!id || !thread?.id || thread.projectId === id) return
