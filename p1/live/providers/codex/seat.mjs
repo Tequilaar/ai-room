@@ -269,7 +269,8 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
     const credits = allowCredits === true
     const files = { ...(access.level !== 'text' && access.workspace
       ? { level: access.level, workspace: access.workspace, folders: access.folders?.length ? [...access.folders] : [access.workspace] } : { level: 'text' }),
-      ...(access.web === true ? { web: true } : {}), ...(access.desktopMemory === true ? { desktopMemory: true } : {}), ...(access.suggest === true ? { suggest: true } : {}) }
+      ...(access.web === true ? { web: true } : {}), ...(access.desktopMemory === true ? { desktopMemory: true } : {}), ...(access.suggest === true ? { suggest: true } : {}),
+      ...(access.oneOff === true ? { oneOff: true } : {}) }
     let link
     const stop = (code, reason, facts) => { link?.close(); return blocked(code, reason, facts) }
     try {
@@ -369,14 +370,16 @@ export function createCodexSeat({ binary = defaultBinary, spawnFn = spawn, cwd =
         }
       } catch {}
     }
-    if (!start && filedUnder) {
+    // A one-off ask (routing, a room summary) runs in a thread that is never saved, so it is in no list.
+    const ephemeral = files.oneOff === true
+    if (!start && filedUnder && !ephemeral) {
       // A project that is gone (Yan deleted it) must not stop the turn: the thread then starts without one.
       try { start = await link.call('thread/start', { ...session, ephemeral: false, projectId: filedUnder }) } catch { projectId = null }
     }
     try {
-      start ??= await link.call('thread/start', { ...session, ephemeral: false })
+      start ??= await link.call('thread/start', { ...session, ephemeral })
     } catch { return blocked('codex_thread_unavailable', '官方 Codex CLI 没有建立会话，未发送。') }
-    await fileUnderProject(link, start?.thread, projectId && filedUnder)
+    if (!ephemeral) await fileUnderProject(link, start?.thread, projectId && filedUnder)
     const threadId = start?.thread?.id
     if (typeof threadId !== 'string' || !threadId) return blocked('codex_thread_unavailable', '官方 Codex CLI 没有返回会话编号，未发送。')
     if (start.model !== selection.model || start.reasoningEffort !== selection.effort) {

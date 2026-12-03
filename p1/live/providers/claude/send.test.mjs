@@ -460,3 +460,10 @@ test('desktop memory: the room folders\' Claude Code memory goes into the system
   assert.ok(!plainPrompt[plainPrompt.indexOf('--append-system-prompt') + 1].includes('只读地带进来'))
   assert.equal(plain.result.route.desktopMemory, undefined)
 })
+
+test('a one-off ask (routing, a room summary) is not saved by the CLI; ordinary turns are', () => {
+  const once = turnArguments({ selection, sessionId: 'S', access: { level: 'text', oneOff: true } })
+  assert.ok(once.includes('--no-session-persistence'))
+  assert.equal(once[once.indexOf('--session-id') + 1], 'S')
+  assert.ok(!turnArguments({ selection, sessionId: 'S' }).includes('--no-session-persistence'))
+})

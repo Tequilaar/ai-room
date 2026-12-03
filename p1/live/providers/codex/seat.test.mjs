@@ -624,3 +624,11 @@ test('the Codex version comes from the handshake and rides along in the facts an
   const plain = await turn(t, {})
   assert.equal(plain.result.route.clientVersion, undefined)
 })
+
+test('a one-off ask runs in a thread Codex never saves, and is not filed under the project', async t => {
+  const once = await turn(t, {}, undefined, { level: 'text', oneOff: true })
+  assert.equal(once.result.text, '收到')
+  assert.deepEqual([once.server.log.threadStart.ephemeral, once.server.log.threadStart.projectId, once.server.log.metadata], [true, undefined, undefined])
+  const usual = await turn(t, {})
+  assert.deepEqual([usual.server.log.threadStart.ephemeral, usual.server.log.threadStart.projectId], [false, 'proj-new'])
+})

@@ -556,6 +556,8 @@ function renderInspector(event) {
     target.append(link)
   }
   for (const attachment of event.attachments ?? []) {
+    // Older replies also kept their own text as an attachment; it is the same as the body above.
+    if (event.kind === 'artifact' && attachment.text === event.text) continue
     const attachmentPanel = elt('details')
     attachmentPanel.append(elt('summary', '', String(attachment.name ?? '附件')),
       elt('pre', 'raw', shown(attachment.text)))
@@ -1125,6 +1127,18 @@ function validate(data) {
   }
 }
 
+// An answer with only the newer records (eventsFrom) is joined to the ones this page has. False when they do
+// not line up (another room, or this page is out of step); the caller then reads the room in full.
+function withEarlier(data) {
+  if (!data || data.eventsFrom === undefined) return true
+  if (snapshot && data.roomId === snapshot.roomId && data.eventsFrom === snapshot.events.length && Array.isArray(data.events)) {
+    data.events = snapshot.events.concat(data.events)
+    delete data.eventsFrom
+    return true
+  }
+  return false
+}
+
 function apply(data, force = false) {
   validate(data)
   // Another room was opened: its record and revision start over.
@@ -1271,10 +1285,19 @@ async function refresh(explicit) {
   reading = true
   updateButtons()
   try {
-    const response = await fetch('/api/room', { cache: 'no-store', credentials: 'omit', redirect: 'error',
-      headers: { Authorization: 'Bearer ' + token } })
-    const payload = await readResponse(response)
-    if (busy) return
+    // Only the records after the ones this page already has; the rest of the room comes whole. When the newer
+    // records do not line up with these (another room is open now), the room is read again in full.
+    let payload = null
+    for (const whole of [false, true]) {
+      const known = snapshot && !whole ? '?since=' + snapshot.events.length + '&roomId=' + encodeURIComponent(snapshot.roomId ?? '') : ''
+      const response = await fetch('/api/room' + known, { cache: 'no-store', credentials: 'omit', redirect: 'error',
+        headers: { Authorization: 'Bearer ' + token } })
+      payload = await readResponse(response)
+      if (busy) return
+      if (withEarlier(payload)) break
+      payload = null
+    }
+    if (!payload) throw new Error('out of step')
     apply(payload)
     needRefresh = false
     if (explicit) notify('')

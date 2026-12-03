@@ -183,6 +183,25 @@ test('a reply refused right after the seat\'s client was updated says so; the ve
   assert.match(state.events.findLast(e => e.kind === 'interrupted').text, /官方客户端从 1\.0\.0 升级到了 1\.1\.0/)
 })
 
+test('routing a message and summarizing the room are one-off asks: the seat is told so', async t => {
+  const directory = await temporary(t)
+  const asked = []
+  const { providers } = seatsDouble({ reply: (seat, input) => input.text?.includes('分派员') ? '{"action":"single","seat":"codex","reason":"测试"}' : null })
+  for (const seat of seats) {
+    const probe = providers[seat].probe
+    providers[seat].probe = async input => { asked.push({ seat, access: input.access }); return probe(input) }
+  }
+  const room = await openRoom({ directory, providers })
+  t.after(() => room.close())
+  await choose(room)
+  await command(room, { type: 'router', seat: 'claude', model: 'test-claude', effort: 'test-high' })
+  await command(room, { type: 'route', text: '帮我看看这个' }); await room.whenIdle()
+  const routing = asked.find(item => item.access?.oneOff)
+  assert.equal(routing?.seat, 'claude')
+  // The seat that then answers works in its ordinary session.
+  assert.ok(asked.some(item => item.seat === 'codex' && !item.access?.oneOff))
+})
+
 test('checking by another seat: never the author, read only, the verdict is recorded, and work that failed goes back', async t => {
   const folder = await workFolder(t)
   const directory = await temporary(t)

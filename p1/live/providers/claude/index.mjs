@@ -39,7 +39,7 @@ export function createClaudeSeat({ binary = defaultBinary(), spawnFn, cwd = seat
     if (!subscriptionLogin(login)) return blocked('claude_not_subscription_login', '官方 CLI 当前不是订阅登录，未发送。', login)
     const files = { ...(access.level !== 'text' && access.workspace
       ? { level: access.level, workspace: access.workspace, folders: access.folders?.length ? [...access.folders] : [access.workspace] } : { level: 'text' }),
-      ...(access.web === true ? { web: true } : {}), ...(access.suggest === true ? { suggest: true } : {}) }
+      ...(access.web === true ? { web: true } : {}), ...(access.suggest === true ? { suggest: true } : {}), ...(access.oneOff === true ? { oneOff: true } : {}) }
     // Yan's Claude Code memory for the room's folders, read now and added to this process's system prompt.
     const memory = access.desktopMemory === true ? desktopMemoryOf(Array.isArray(access.memoryFolders) ? access.memoryFolders : []) : null
     const memoryRoute = memory ? { desktopMemory: true, memoryChars: memory.chars, memorySources: memory.sources.length } : {}

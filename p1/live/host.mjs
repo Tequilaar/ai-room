@@ -1,5 +1,6 @@
 import http from 'node:http'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
+import { gzipSync } from 'node:zlib'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { openRoom, rolePresets } from './room.mjs'
@@ -78,7 +79,7 @@ export async function openLocalRooms(directory = stateDirectory) {
     close: async () => { stopBackups?.(); try { await close() } finally { writer?.close() } },
     backups,
     profile, shell: createShell(),
-    snapshot: async () => ({ ...(await snapshot()), profile: profile.view() }),
+    snapshot: async options => ({ ...(await snapshot(options)), profile: profile.view() }),
     create: async name => { const result = await create(name); changed(); return result },
     switchTo: async id => { const result = await switchTo(id); changed(); return result },
   })
@@ -87,8 +88,8 @@ export async function openLocalRooms(directory = stateDirectory) {
 function asSet(target, profile = null) {
   if (typeof target?.current === 'function') return target
   return { current: () => target, profile, close: () => target.close(), shell: createShell(), search: null, hook: (secret, body) => target.hook?.(secret, body) ?? null,
-    roomOf: id => id === 'only' ? target : null, snapshotOf: async () => ({ ...(await target.snapshot()), roomId: 'only' }), list: () => null,
-    snapshot: async () => ({ ...(await target.snapshot()), ...(profile ? { profile: profile.view() } : {}) }),
+    roomOf: id => id === 'only' ? target : null, snapshotOf: async (id, options) => ({ ...(await target.snapshot(options)), roomId: 'only' }), list: () => null,
+    snapshot: async options => ({ ...(await target.snapshot(options)), ...(profile ? { profile: profile.view() } : {}) }),
     create: async () => { throw Object.assign(new Error('这个入口只有一个房间。'), {status:409}) },
     switchTo: async () => { throw Object.assign(new Error('这个入口只有一个房间。'), {status:409}) } }
 }
@@ -193,9 +194,13 @@ export function makeHandler(target, origin, token, profile = null, { remote = nu
     const there = id ? rooms.roomOf?.(id) : null
     return there ? { room: there, id } : { room: rooms.current(), id: currentId() }
   }
-  const remoteShown = async device => {
+  // `since` and `roomId`: what the page already has. Only the newer records come back when it is the same room.
+  // (Never a parameter called "room": that name is kept for the launch token, which only ever travels after #.)
+  const sinceFor = (url, id) => url && url.searchParams.get('roomId') === id ? Number(url.searchParams.get('since')) : null
+  const remoteShown = async (device, url = null) => {
     const { id } = roomFor(device)
-    const base = rooms.snapshotOf ? await rooms.snapshotOf(id) : await rooms.snapshot()
+    const since = sinceFor(url, id)
+    const base = rooms.snapshotOf ? await rooms.snapshotOf(id, { since }) : await rooms.snapshot({ since })
     return { ...base, ...(rooms.profile ? { profile: rooms.profile.view() } : {}), remote: { device: device.name } }
   }
   // Things Yan does from the page that are not room records: the terminal panel, the preview server,
@@ -225,7 +230,7 @@ export function makeHandler(target, origin, token, profile = null, { remote = nu
   }
   // What the page gets: the room, plus where a local script reaches this run's webhooks (the port changes with
   // every start, so scripts should use trigger.mjs, which looks the address up).
-  const shown = async () => ({ ...(await rooms.snapshot()), hooks: { base: origin + '/hook/', script: fileURLToPath(new URL('./trigger.mjs', import.meta.url)) },
+  const shown = async (url = null) => ({ ...(await rooms.snapshot({ since: sinceFor(url, currentId()) })), hooks: { base: origin + '/hook/', script: fileURLToPath(new URL('./trigger.mjs', import.meta.url)) },
     // While a phone may be changing the room, the Mac's page keeps looking.
     phone: control ? { running: control.running } : null })
   return async function handle({method, path, host, callerOrigin, authorization, contentType, body='', raw, peer}) {
@@ -356,11 +361,11 @@ export function makeHandler(target, origin, token, profile = null, { remote = nu
         return failure(Number.isInteger(code) && code >= 400 && code <= 599 ? code : 500, e.message || '操作没有完成。')
       }
     }
-    if (path !== '/api/room') return failure(404,'不存在的入口。')
+    if (url.pathname !== '/api/room') return failure(404,'不存在的入口。')
     if (!allowed()) return failure(401,refusal)
     if (!['GET','POST'].includes(method)) return failure(405,'不支持的操作。')
     try {
-      if (method === 'GET') return {status:200,type:'application/json',body:JSON.stringify(remote ? await remoteShown(device) : await shown())}
+      if (method === 'GET') return {status:200,type:'application/json',body:JSON.stringify(remote ? await remoteShown(device, url) : await shown(url))}
       if (callerOrigin !== here || contentType?.split(';')[0].trim() !== 'application/json') return failure(403,'只接受来自本房间的 JSON。')
       if (Buffer.byteLength(body) > limit) return failure(413,'命令过长。')
       let cmd
@@ -418,7 +423,12 @@ export async function serveBrowserRoom(room, { profile = null, remote = null } =
 // One HTTP server: reads the request (with a size limit by path) and answers with whatever handler is current.
 function makeServer(current) {
   const server=http.createServer(async(req,res)=>{
-    const send=(r)=>{res.writeHead(r.status,{...headers,'Content-Type':r.type});res.end(r.body)}
+    // Text answers over a kilobyte go compressed when the client takes that (browsers and the app's window do).
+    const send=(r)=>{
+      const packed = /gzip/.test(req.headers['accept-encoding'] ?? '') && /^(application\/json|text\/)/.test(r.type ?? '') && Buffer.byteLength(r.body ?? '') > 1024
+      res.writeHead(r.status,{...headers,'Content-Type':r.type,...(packed ? {'Content-Encoding':'gzip','Vary':'Accept-Encoding'} : {})})
+      res.end(packed ? gzipSync(r.body) : r.body)
+    }
     const handle = current()
     if (!handle) return send(failure(503,'房间正在启动。'))
     try {

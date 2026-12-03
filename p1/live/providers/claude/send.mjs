@@ -100,6 +100,8 @@ export function turnArguments({ selection, sessionId, resume = false, access = {
     // The host answers permission prompts over this same stdio channel (as the official SDK does for canUseTool).
     ...(files && access.level === 'ask' ? ['--permission-prompt-tool', 'stdio'] : []),
     '--append-system-prompt', (web && !files ? seatNotes.text.replace('这里没有工具，只用文字回复。', '只用文字回复。') : seatNotes[files ? access.level : 'text']) + (ring ? pacerNote : '') + (web ? webNote : '') + (typeof memory === 'string' ? memory : ''),
+    // A one-off ask (routing, a room summary) is not saved: nothing will continue it.
+    ...(access.oneOff === true ? ['--no-session-persistence'] : []),
     '--model', selection.model, '--effort', selection.effort, resume ? '--resume' : '--session-id', sessionId]
 }
 export const statusArguments = Object.freeze([...isolation, 'auth', 'status', '--json'])

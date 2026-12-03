@@ -250,6 +250,24 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
     return { provider: 'neon', state: 'ready', code: 'ready', reason: '官方 CLI · 本机 Google 登录', facts: { loginChecked: false } }
   }
 
+  // agy's own cleanup, in the seat's private home only (none of Yan's own Antigravity history is there).
+  const agyClean = (home, args) => new Promise(resolve => execFile(binary, ['conversations', 'clean', ...args, '--yes'],
+    { cwd, timeout: 60000, env: cleanEnvironment(home) }, failure => resolve(!failure)))
+  const forget = (home, ids) => ids.every(id => /^[0-9a-f-]{8,64}$/i.test(String(id))) ? agyClean(home, ids) : Promise.resolve(false)
+  // Once per run of AI Room: conversations untouched for thirty days go (the ten newest always stay; a room whose
+  // conversation went simply starts a new one), and agy's own log files older than fourteen days.
+  let tidied = null
+  const tidy = home => tidied ??= (async () => {
+    await agyClean(home, ['--older-than', '30d', '--keep-recent', '10'])
+    const logs = join(home, '.gemini', 'antigravity-cli', 'log')
+    const cutoff = Date.now() - 14 * 24 * 60 * 60 * 1000
+    for (const name of await readdir(logs).catch(() => [])) {
+      if (!/^cli-[\d_]+\.log$/.test(name)) continue
+      const path = join(logs, name)
+      try { const stat = await lstat(path); if (stat.isFile() && stat.mtimeMs < cutoff) await unlink(path) } catch {}
+    }
+  })().catch(() => {})
+
   // Called when the seat is addressed. Starts agy and waits for its start-up report; no message is written yet.
   async function probe({ selection, signal, allowCredits, resumeSessionId, access = { level: 'text' } } = {}) {
     const report = await inspect({ selection })
@@ -257,7 +275,7 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
     const credits = allowCredits === true
     const files = { ...(access.level !== 'text' && access.workspace
       ? { level: access.level, workspace: access.workspace, folders: access.folders?.length ? [...access.folders] : [access.workspace] } : { level: 'text' }),
-      ...(access.web === true ? { web: true } : {}) }
+      ...(access.web === true ? { web: true } : {}), ...(access.oneOff === true ? { oneOff: true } : {}) }
     let link, home, hooks = null, reading = { quota: null }
     const stopAll = () => { link?.close(); hooks?.close() }
     // Starts agy and waits for its start-up report. Nothing has been written to it at this point.
@@ -278,6 +296,7 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
     try {
       await mkdir(cwd, { recursive: true, mode: 0o700 })
       home = privateHome ? await preparePrivateHome(cwd) : userInfo().homedir
+      if (privateHome) setTimeout(() => tidy(home), 30000).unref?.()
       reading = await readQuota(home, selection.model, signal)
       hooks = await openGate()
       if (reading.fiveHour === 0 || reading.weekly === 0) {
@@ -507,6 +526,8 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
         }
         const missed = steers.splice(0)
         resolve(reason ? { ok: false, reason, route, activity, steerMissed: missed } : { ok: true, text, route, activity, steerMissed: missed })
+        // A one-off ask (routing, a room summary) leaves no conversation behind once agy has let go of it.
+        if (files.oneOff === true && home) setTimeout(() => forget(home, [conversationId]), 3000).unref?.()
       }
       // agy has no stop request in this mode; the process is ended. Whether the provider stopped is judged from
       // the plan windows: read again after the stop and once more a while later.

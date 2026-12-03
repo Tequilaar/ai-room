@@ -145,8 +145,9 @@ final class RoomApp: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
       DispatchQueue.main.async {
         guard let self, !self.stopping else { return }
         let reason = self.output.split(separator: "\n").filter { !$0.hasPrefix("AIROOM_ENTRY") && !$0.hasPrefix("http") }.joined(separator: "\n")
+        // The service says what went wrong (which process holds the ledger, for one); the log keeps the rest.
         self.showMessage("房间服务已停止", detail: (reason.isEmpty ? "退出码 \(ended.terminationStatus)。" : reason) +
-          "\n\n如果“AI Room.command”的终端窗口还开着，请先关掉它，再重新打开这个应用。")
+          "\n\n详细记录在 ~/Library/Application Support/AI Room/logs/service.log。")
       }
     }
     do { try process.run(); service = process }

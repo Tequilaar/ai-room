@@ -6,7 +6,8 @@ import path from 'node:path'
 import {spawn} from 'node:child_process'
 import {once} from 'node:events'
 import {fileURLToPath} from 'node:url'
-import {openLocalRoom,makeHandler} from './host.mjs'
+import {openLocalRoom,makeHandler,serveBrowserRoom} from './host.mjs'
+import http from 'node:http'
 import {openRoom} from './room.mjs'
 import {createRelayFixture,fixtureSelections} from './wire-test/relay-fixture.mjs'
 
@@ -152,4 +153,52 @@ test('ordinary Chinese terminal commands write a note and direct a task to Claud
     assert.equal(after.events.find(e=>e.kind==='original').text,'合成单席任务')
     assert.equal(after.events.filter(e=>e.kind==='dispatch').length,0)
   } finally {await rm(directory,{force:true,recursive:true})}
+})
+
+test('a page that already has the record gets only the newer entries; another room or a bad mark gets everything', async () => {
+  const directory = await prefix()
+  const room = await openLocalRoom(directory)
+  try {
+    const handle = makeHandler(room, origin, token)
+    for (const [i, text] of ['一', '二', '三'].entries()) {
+      assert.equal((await handle(post({ type: 'remember', revision: i, text: '记住' + text }))).status, 200)
+    }
+    const full = JSON.parse((await handle(request)).body)
+    assert.deepEqual([full.revision, full.events.length, full.eventsFrom], [3, 3, undefined])
+    await handle(post({ type: 'remember', revision: 3, text: '记住四' }))
+    const newer = JSON.parse((await handle({ ...request, path: '/api/room?since=3&roomId=only' })).body)
+    assert.deepEqual([newer.revision, newer.eventsFrom, newer.events.map(e => e.seq)], [4, 3, [4]])
+    // The rest of the room is whole: what the page shows besides the record is all there.
+    assert.equal(newer.memory.length, 4)
+    // Nothing new: an empty list, still marked.
+    const same = JSON.parse((await handle({ ...request, path: '/api/room?since=4&roomId=only' })).body)
+    assert.deepEqual([same.eventsFrom, same.events.length], [4, 0])
+    for (const query of ['?since=2&roomId=another', '?since=9&roomId=only', '?since=x&roomId=only', '?since=-1&roomId=only', '?since=0&roomId=only']) {
+      const answer = JSON.parse((await handle({ ...request, path: '/api/room' + query })).body)
+      assert.deepEqual([answer.eventsFrom, answer.events.length], [undefined, 4], query)
+    }
+  } finally { await room.close() }
+})
+
+test('larger answers go compressed to a client that takes it, plain to one that does not', async () => {
+  const directory = await prefix()
+  const room = await openLocalRoom(directory)
+  const server = await serveBrowserRoom(room)
+  try {
+    const entry = new URL(server.entry)
+    const secret = new URLSearchParams(entry.hash.slice(1)).get('room')
+    const get = encoding => new Promise((resolve, reject) => http.get({ host: entry.hostname, port: entry.port, path: '/api/room',
+      headers: { Authorization: 'Bearer ' + secret, ...(encoding ? { 'Accept-Encoding': encoding } : {}) } }, res => {
+      const chunks = []
+      res.on('data', chunk => chunks.push(chunk))
+      res.on('end', () => resolve({ headers: res.headers, body: Buffer.concat(chunks) }))
+    }).on('error', reject))
+    const packed = await get('gzip, deflate')
+    assert.equal(packed.headers['content-encoding'], 'gzip')
+    const { gunzipSync } = await import('node:zlib')
+    const plain = await get(null)
+    assert.equal(plain.headers['content-encoding'], undefined)
+    assert.deepEqual(JSON.parse(gunzipSync(packed.body)).revision, JSON.parse(plain.body).revision)
+    assert.ok(packed.body.length < plain.body.length)
+  } finally { await server.close() }
 })

@@ -1,5 +1,5 @@
 import {serveRoom,stateDirectory} from './host.mjs'
-import {announce,isAlive,runningRoom} from './running.mjs'
+import {announce,describeHolders,isAlive,lockHolders,runningRoom} from './running.mjs'
 import {spawn} from 'node:child_process'
 import {createServiceLog,installGuards} from './log.mjs'
 import {buildInfo,logFile,moveLegacyState} from './paths.mjs'
@@ -60,9 +60,11 @@ try {
     } else show(running.entry)
   } else {
     log.write('start-failed', e)
+    // A ledger held by a process that left no address (a script, a terminal entry, a stuck process): name it.
+    const held = /已有写入进程/.test(String(e?.message)) ? describeHolders(lockHolders(stateDirectory)) : null
     console.error(e.code==='STATE_MOVE' ? e.message : e.code==='EPERM' || e.code==='EACCES' ?
       '当前环境禁止监听本机回环地址。本次未启动房间。可使用同目录的 terminal.mjs 打开同一本地账本。' :
-      '无法打开房间。请检查是否已有窗口持有本地账本。')
+      held ?? '无法打开房间。请检查是否已有窗口持有本地账本。')
     process.exitCode=1
   }
 }
