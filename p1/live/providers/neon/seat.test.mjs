@@ -187,6 +187,20 @@ test('tools, errors, denied actions, another conversation, failure and silence n
   assert.match((await turn(t, { hang: true }, controller.signal)).result.stopped, /已取消/)
 })
 
+test('a failed model request agy retries by itself is noted, not taken for a tool; a turn that still fails says why', async t => {
+  const busy = { step_index: 1, state: 'DONE', step_type: 'error_message',
+    error: 'API error (attempt 1): transport error (Unavailable, HTTP 503): No capacity available for model gemini-4-neon-medium on the server: UNAVAILABLE (code 503)' }
+  // agy tries again and the reply comes: it is used, and the error is part of the record.
+  const recovered = await turn(t, { steps: [busy] })
+  assert.equal(recovered.result.text, '收到')
+  assert.ok(recovered.result.activity.some(line => /没有 gemini-4-neon-medium 的容量（503）.*自己重试/.test(line)))
+  // Every attempt fails: the reason names the error, never a tool.
+  const failed = await turn(t, { steps: [busy, { ...busy, step_index: 2 }], result: { status: 'ERROR' } })
+  assert.match(failed.result.stopped, /未成功：Google 服务端暂时没有 gemini-4-neon-medium 的容量（503），重试 2 次都没成功/)
+  assert.doesNotMatch(failed.result.stopped, /工具/)
+  assert.equal(failed.result.text, undefined)
+})
+
 test('reply text is passed on while it is generated', async t => {
   const double = fakeAgy()
   const { seat } = await seatWith(t, double)

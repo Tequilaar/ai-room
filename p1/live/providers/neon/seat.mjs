@@ -126,6 +126,16 @@ export const userMessage = text => JSON.stringify({ event: 'user', message: { ro
 const blocked = (code, reason, facts = {}) => ({ provider: 'neon', state: 'blocked', code, reason, facts })
 // system_message is the zero-length note agy inserts after the user's message when it continues a conversation.
 const plainSteps = ['user_input', 'agent_response', 'finish', 'system_message']
+// A model request that failed on Google's side (no capacity for the model, a network error) is a system step of
+// its own, "error_message"; agy then tries the request again by itself, and nothing has run. This is what the
+// room is told about it: the error in a few words, without anything from the conversation.
+export function agyErrorText(body) {
+  const raw = [body?.error, body?.error_message, body?.message, body?.text, body?.text_delta].find(value => typeof value === 'string' && value.trim()) ?? ''
+  const busy = raw.match(/No capacity available for model ([\w.-]+)/i)
+  if (busy) return 'Google 服务端暂时没有 ' + busy[1] + ' 的容量（503）'
+  const status = raw.match(/HTTP (\d{3})/)
+  return ('服务端返回错误' + (status ? '（' + status[1] + '）' : '') + (raw ? '：' + raw.replace(/^API error \(attempt \d+\):\s*/i, '').replace(/\s+/g, ' ') : '')).slice(0, 160)
+}
 // agy reports each tool as a step of type "tool". Only file tools are let through, and only inside the room's folder.
 const readTools = ['read_file', 'view_file', 'view_file_outline', 'list_dir', 'list_directory', 'find_by_name', 'grep_search', 'search_files']
 const writeTools = ['write_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'edit_file', 'create_file']
@@ -396,6 +406,8 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
       let settled = false, liveStep = null, liveText = ''
       // The text of each answer step so far. A reply that went on after a Stop hand-over has more than one.
       const said = []
+      // The last failed model request agy reported in this turn (see agyErrorText), and how many there were.
+      let lastError = null, errors = 0
       let continued = false
       // What each model call of this turn used, as agy reports it when the call's answer step is done. The usage
       // in the final result counts the whole conversation, so a continued conversation would be counted again.
@@ -559,7 +571,15 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
         if (body.conversation_id !== conversationId) return finish('回执属于另一个会话')
         if (frame.event === 'step_update') {
           if (body.state === 'DONE' && body.usage && typeof body.usage === 'object' && Number.isFinite(body.usage.input_tokens)) calls.push(body.usage)
-          if (body.state === 'ERROR' && body.step_type !== 'tool') return finish('官方 agy 报告本轮出错')
+          if (body.step_type === 'error_message') {
+            // Not a tool and not the end of the turn: agy retries the request itself. A reply that follows is used;
+            // a turn that still fails says why (see the result below).
+            lastError = agyErrorText(body)
+            errors++
+            activity.push(('官方 agy：' + lastError + (errors > 1 ? '（第 ' + errors + ' 次）' : '') + '，它会自己重试').slice(0, 300))
+            return
+          }
+          if (body.state === 'ERROR' && body.step_type !== 'tool') return finish('官方 agy 报告本轮出错' + (lastError ? '：' + lastError : ''))
           if (body.step_type === 'tool' && pacerReport(body)) {
             // The percentage goes to the room as well, so programs that cannot see this seat's own folder can show it.
             const percent = toolInfo(body.tool_info)?.parameters?.Arguments?.percent
@@ -610,14 +630,17 @@ export function createNeonSeat({ binary = defaultBinary(), spawnFn = spawn, cwd 
           }
           return
         }
-        if (body.status !== 'SUCCESS' || body.error) return finish('官方 agy 报告本轮未成功')
+        if (body.status !== 'SUCCESS' || body.error) {
+          const why = lastError ?? (typeof body.error === 'string' && body.error.trim() ? agyErrorText({ error: body.error }) : null)
+          return finish('官方 agy 报告本轮未成功' + (why ? '：' + why + (errors > 1 ? '，重试 ' + errors + ' 次都没成功' : '') : ''))
+        }
         // Requests agy refused never ran; they are part of the record.
         for (const denied of Array.isArray(body.denied_actions) ? body.denied_actions : []) {
           activity.push(('被拒绝：' + (typeof denied === 'string' ? denied : JSON.stringify(denied))).slice(0, 300))
         }
         // num_turns counts the whole conversation, so it grows when a conversation is continued. A second
         // model call inside one turn only happens around a tool step, which is decided above.
-        if (typeof body.response !== 'string' || !body.response.trim()) return finish('本轮结束但没有正文')
+        if (typeof body.response !== 'string' || !body.response.trim()) return finish('本轮结束但没有正文' + (lastError ? '（' + lastError + '）' : ''))
         // A reply that went on after Yan's added words: what was said before them belongs to the reply too.
         const last = body.response.trim()
         const earlier = continued ? said.filter(text => text && !last.includes(text)) : []
