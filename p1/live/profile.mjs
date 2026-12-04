@@ -40,7 +40,7 @@ export function openProfile(directory, rolePresets) {
   }
   const pictureOf = seat => {
     try { const own = readdirSync(pictures).find(name => name.startsWith(seat + '.')); if (own) return { path: join(pictures, own), own: true } } catch {}
-    return { path: join(defaultPictures, seat + '.webp'), own: false }
+    return { path: join(defaultPictures, seat + '.svg'), own: false }
   }
   return {
     names: () => ({ ...defaultNames, ...data.names }),

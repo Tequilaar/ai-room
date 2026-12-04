@@ -2,11 +2,11 @@
 // the room, files and tools panels, the task board and a file being edited, light and dark), from synthetic
 // records. Never sends to a real provider.
 // Usage: node web/desk-shots.mjs <output folder>
-import { mkdtemp, mkdir, readFile } from 'node:fs/promises'
+import { mkdtemp, mkdir } from 'node:fs/promises'
 import { writeFileSync } from 'node:fs'
+import { deflateSync } from 'node:zlib'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
 import { serveBrowserRoom } from '../host.mjs'
 import { openRoom, rolePresets } from '../room.mjs'
@@ -43,7 +43,15 @@ writeFileSync(join(folder, 'README.md'), '# 登录页\n')
 await act({ type: 'access', seat: 'claude', level: 'write' })
 await act({ type: 'ask', seat: 'claude', text: '把“记住我”改进登录逻辑，README 里写一句。' })
 await room.whenIdle()
-const picture = room.attachments.save('设计稿.webp', await readFile(fileURLToPath(new URL('./avatars/claude.webp', import.meta.url))))
+// A plain picture to attach: a small light-grey PNG drawn here, so the script needs no image file.
+const png = (width, height) => {
+  const crc = bytes => { let c = ~0; for (const b of bytes) { c ^= b; for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1)) } return ~c >>> 0 }
+  const chunk = (type, data) => { const body = Buffer.concat([Buffer.from(type), data]); const out = Buffer.alloc(12 + data.length); out.writeUInt32BE(data.length, 0); body.copy(out, 4); out.writeUInt32BE(crc(body), 8 + data.length); return out }
+  const header = Buffer.alloc(13); header.writeUInt32BE(width, 0); header.writeUInt32BE(height, 4); header[8] = 8; header[9] = 2
+  const rows = Buffer.alloc((width * 3 + 1) * height, 0xe6); for (let y = 0; y < height; y++) rows[y * (width * 3 + 1)] = 0
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', header), chunk('IDAT', deflateSync(rows)), chunk('IEND', Buffer.alloc(0))])
+}
+const picture = room.attachments.save('设计稿.png', png(320, 200))
 await act({ type: 'ask', seat: 'codex', text: '看看这张设计稿，登录按钮的位置合适吗？', attachments: [{ id: picture.id }] })
 await room.whenIdle()
 await act({ type: 'ask', seat: 'neon', text: '下一步做注册页，先给我计划。', plan: true })

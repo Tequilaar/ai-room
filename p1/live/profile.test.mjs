@@ -64,7 +64,7 @@ test('the page can apply a stored scene by id, rename a seat and upload a pictur
   assert.equal(JSON.parse(upload.body).profile.pictures.claude, true)
   const picture = await handle({ method: 'GET', path: '/avatars/claude?v=1', host: '127.0.0.1:9' })
   assert.deepEqual([picture.status, picture.type], [200, 'image/png'])
-  assert.equal((await handle({ method: 'GET', path: '/avatars/neon', host: '127.0.0.1:9' })).type, 'image/webp')
+  assert.equal((await handle({ method: 'GET', path: '/avatars/neon', host: '127.0.0.1:9' })).type, 'image/svg+xml')
   assert.equal((await handle({ method: 'POST', path: '/api/avatar?seat=claude', host: '127.0.0.1:9', callerOrigin: origin, authorization: 'Bearer wrong',
     contentType: 'image/png', raw: png })).status, 401)
   state = JSON.parse((await call({ type: 'say', text: '@白龙 看一下', revision: state.revision })).body)

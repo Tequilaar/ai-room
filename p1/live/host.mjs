@@ -172,7 +172,7 @@ export function checkCommand(cmd) {
 }
 
 // All browser paths go through this boundary. Only the local host selects the providers and storage.
-const pictureTypes = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp' }
+const pictureTypes = { png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp', svg: 'image/svg+xml' }
 const newId = () => 'u-' + randomBytes(5).toString('hex')
 // What a paired phone may do (see remote.mjs): read the room, talk, and decide what waits for Yan. Settings,
 // files, the terminal, git and anything that changes how the seats work stay on the Mac.
@@ -263,7 +263,7 @@ export function makeHandler(target, origin, token, profile = null, { remote = nu
     // Seat pictures: the one Yan uploaded, or the default that ships with the page.
     const picture = /^\/avatars\/(neon|claude|codex)(?:\?v=\d{1,16})?$/.exec(path)
     if (method === 'GET' && picture) {
-      const found = rooms.profile?.picture(picture[1]) ?? { path: fileURLToPath(new URL('./web/avatars/' + picture[1] + '.webp', import.meta.url)) }
+      const found = rooms.profile?.picture(picture[1]) ?? { path: fileURLToPath(new URL('./web/avatars/' + picture[1] + '.svg', import.meta.url)) }
       try { return { status:200, type:pictureTypes[found.path.split('.').pop()] ?? 'application/octet-stream', body:await readFile(found.path) } }
       catch { return failure(404,'没有这个头像。') }
     }
